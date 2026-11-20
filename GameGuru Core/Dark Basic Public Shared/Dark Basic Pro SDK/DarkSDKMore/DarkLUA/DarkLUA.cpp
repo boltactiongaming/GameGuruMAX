@@ -2910,6 +2910,7 @@ static int LUA_GETTOP(lua_State* L)
 		 }
 		 if (iEntityIndex > g.entityelementlist) g.entityelementlist = iEntityIndex;
 	 }
+	 return 0;
  }
 
  int SpawnNewEntityCore(int iEntityIndex)
@@ -3900,7 +3901,8 @@ int AICouldSee(lua_State *L )
 	if ( n < 4 ) return 0;
 
 #ifdef WICKEDENGINE
-	// No subsystem for AI in MAX
+	// No subsystem for AI in MAX: answer 0 as the other AI queries do (nothing pushed handed the caller its own 4th argument)
+	lua_pushinteger ( L , 0 );
 #else
 	lua_pushinteger ( L , AICouldSee ( lua_tonumber(L, 1) , lua_tonumber(L, 2) , lua_tonumber(L, 3) , lua_tonumber(L, 4) ) );
 #endif
@@ -4277,7 +4279,8 @@ int RDBlockNavMeshCore(lua_State* L,int iWithShape)
 								float fRelativeToCenterOfBlockerX = fSliceX - fX;
 								float fRelativeToCenterOfBlockerZ = fSliceZ - fZ;
 								float fRelativeDist = sqrt(fabs(fRelativeToCenterOfBlockerX * fRelativeToCenterOfBlockerX) + fabs(fRelativeToCenterOfBlockerZ * fRelativeToCenterOfBlockerZ));
-								float fFinalAngle = GGToDegree(atan2(fRelativeToCenterOfBlockerX, fRelativeToCenterOfBlockerZ)) + fAngle;
+								// into the blocker's space (turned by +fAngle)
+								float fFinalAngle = GGToDegree(atan2(fRelativeToCenterOfBlockerX, fRelativeToCenterOfBlockerZ)) - fAngle;
 								fRelativeToCenterOfBlockerX = NewXValue(0, fFinalAngle, fRelativeDist);
 								fRelativeToCenterOfBlockerZ = NewZValue(0, fFinalAngle, fRelativeDist);
 								if (fabs(fRelativeToCenterOfBlockerX) < fRadius && fabs(fRelativeToCenterOfBlockerZ) < fRadius2)
@@ -6034,6 +6037,35 @@ int IntersectCore (lua_State* L, int iMode)
 		else
 		{
 			tthitvalue = -1;
+
+			// terrain hit: look for an entity in front of it (modes 0 and 1) and store the point
+			// (trees are tested first, so only a ground hit is sure to be the nearest)
+			extern int g_iODERayTerrainHitTree;
+			float fGroundX = ODEGetRayCollisionX();
+			float fGroundY = ODEGetRayCollisionY();
+			float fGroundZ = ODEGetRayCollisionZ();
+			float fGroundNX = ODEGetRayNormalX();
+			float fGroundNY = ODEGetRayNormalY();
+			float fGroundNZ = ODEGetRayNormalZ();
+			int iNearerHit = 0;
+			if ((iMode == 0 || iMode == 1) && g_iODERayTerrainHitTree == 0)
+			{
+				iNearerHit = IntersectAllEx(g.entityviewstartobj, g.entityviewendobj, fX, fY, fZ, fGroundX, fGroundY, fGroundZ, iIgnoreObjNo, iMode, iIndexInIntersectDatabase, iLifeInMilliseconds, iIgnorePlayerCapsule, true);
+			}
+			if (iNearerHit > 0)
+			{
+				tthitvalue = iNearerHit;
+			}
+			else
+			{
+				g_pGlob->checklist[5].fvaluea = fGroundX;
+				g_pGlob->checklist[5].fvalueb = fGroundY;
+				g_pGlob->checklist[5].fvaluec = fGroundZ;
+				g_pGlob->checklist[6].fvaluea = fGroundNX;
+				g_pGlob->checklist[6].fvalueb = fGroundNY;
+				g_pGlob->checklist[6].fvaluec = fGroundNZ;
+				g_pGlob->checklistqty = 7;
+			}
 		}
 	}
 	bool bFullWickedAccuracy = true;

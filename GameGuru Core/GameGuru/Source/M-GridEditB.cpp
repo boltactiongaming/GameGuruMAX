@@ -15368,6 +15368,10 @@ void process_entity_library_v2(void)
 
 		static int iLargePreviewImageID = false;
 		static cFolderItem::sFolderFiles * pPreviewFile = NULL;
+		// a folder refresh deletes its files, so drop a stale preview
+		extern int g_iEntityFolderRefreshes;
+		static int iPreviewFileRefreshes = 0;
+		if (pPreviewFile && iPreviewFileRefreshes != g_iEntityFolderRefreshes) pPreviewFile = NULL;
 		static bool bStartAnimation = false;
 		static int iAnimationSet = 0;
 		static bool bAnimationAll = true;
@@ -17607,6 +17611,7 @@ void process_entity_library_v2(void)
 										//Refresh with new search.
 										//Load dbo and display large preview.
 										pPreviewFile = myfiles;
+										iPreviewFileRefreshes = g_iEntityFolderRefreshes;
 										bLargePreview = true;
 										bDoBackbufferUpdate = true;
 										bIsVisible = true;
@@ -19455,6 +19460,7 @@ void process_entity_library_v2(void)
 									if (ImGui::ImgBtn(KEY_MAXIMIZE, ImVec2(iImageSize, iImageSize), ImColor(0, 0, 0, 0), ImColor(255, 255, 255, 180), ImColor(255, 255, 255, 180), ImColor(255, 255, 255, 180), 0, 0, 0, 0, false, false, false, false, true, bBoostIconColors))
 									{
 										pPreviewFile = myfiles;
+										iPreviewFileRefreshes = g_iEntityFolderRefreshes;
 										bLargePreview = true;
 										bDoBackbufferUpdate = true;
 									}
@@ -19466,6 +19472,7 @@ void process_entity_library_v2(void)
 									if (bThumbHovered && ImGui::IsMouseDoubleClicked(0))
 									{
 										pPreviewFile = myfiles;
+										iPreviewFileRefreshes = g_iEntityFolderRefreshes;
 										bLargePreview = true;
 										bDoBackbufferUpdate = true;
 										iDelayedImgClick = 0; //Cancel last btn click.
@@ -19837,7 +19844,7 @@ void process_entity_library_v2(void)
 
 							//PE: Check if we need to generate a thumb or rotate a object in the thumb view.
 							bool bForceUpdate = false;
-							if (bCheckGotoPreview && pPreviewFile == myfiles)
+							if (bCheckGotoPreview && pPreviewFile == myfiles && iPreviewFileRefreshes == g_iEntityFolderRefreshes)
 								bForceUpdate = true;
 
 							if (!bBlockBackBufferUpdating || bForceUpdate)
@@ -52729,6 +52736,11 @@ bool Graphics_Performance_Settings(float fTabColumnWidth, bool bVisualUpdated)
 			if (iGFXMode == 0) visuals_shaderlevels_setlevel(1, true);
 			if (iGFXMode == 1) visuals_shaderlevels_setlevel(3, true);
 			if (iGFXMode == 2) visuals_shaderlevels_setlevel(4, true);
+			// the visuals a save writes take the mode too
+			t.gamevisuals.shaderlevels.entities = t.visuals.shaderlevels.entities;
+			t.gamevisuals.shaderlevels.terrain = t.visuals.shaderlevels.terrain;
+			t.gamevisuals.shaderlevels.vegetation = t.visuals.shaderlevels.vegetation;
+			g.projectmodified = 1;
 		}
 		if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose the ideal graphics mode for this level, or set custom settings");
 		ImGui::PopItemWidth();
