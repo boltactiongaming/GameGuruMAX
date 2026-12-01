@@ -42,6 +42,61 @@ void init_rpg_system(void)
 	g_collectionQuestList.clear();
 }
 
+// For Persistent GUID
+static bool ReadItemTSVLine(FILE* file, std::string& line)
+{
+	line.clear();
+
+	int ch;
+
+	while ((ch = fgetc(file)) != EOF)
+	{
+		if (ch == '\n')
+			break;
+
+		line.push_back(static_cast<char>(ch));
+	}
+
+	if (ch == EOF && line.empty())
+		return false;
+
+	if (!line.empty() && line.back() == '\r')
+		line.pop_back();
+
+	return true;
+}
+// unlike strtok, this preserves empty columns!
+static std::vector<std::string> SplitItemTSVLine(
+	const std::string& line)
+{
+	std::vector<std::string> fields;
+
+	size_t start = 0;
+
+	while (true)
+	{
+		size_t end = line.find('\t', start);
+
+		if (end == std::string::npos)
+		{
+			fields.push_back(line.substr(start));
+			break;
+		}
+
+		fields.push_back(
+			line.substr(start, end - start));
+
+		start = end + 1;
+	}
+
+	return fields;
+}
+
+static const char* RPG_DEFINITION_GUID_COLUMN =
+"definition_guid";
+
+/*
+// old function, removing but keeping for temporary validation
 bool load_rpg_system_items(char* name)
 {
 	// out of the box mandatory item labels
@@ -205,6 +260,243 @@ bool load_rpg_system_items(char* name)
 
 	// success
 	return true;
+}*/
+
+// new version, including GUID functionality and updated string maintenance.
+bool load_rpg_system_items(char* name)
+{
+	// Mandatory item labels retain their original order.
+	g_collectionLabels.clear();
+	g_collectionLabels.push_back("title");
+	g_collectionLabels.push_back("profile");
+	g_collectionLabels.push_back("image");
+	g_collectionLabels.push_back("description");
+	g_collectionLabels.push_back("cost");
+	g_collectionLabels.push_back("value");
+	g_collectionLabels.push_back("container");
+	g_collectionLabels.push_back("ingredients");
+	g_collectionLabels.push_back("style");
+
+	std::vector<collectionItemType> loadedItems;
+
+	timestampactivity(0, "loading in collection - items.tsv");
+
+	std::string collectionfilename =
+		std::string("projectbank\\") +
+		name +
+		"\\collection - items.tsv";
+
+	FILE* collectionFile =
+		GG_fopen((char*)collectionfilename.c_str(), "r");
+
+	if (collectionFile)
+	{
+		std::string line;
+		bool bPopulateLabels = true;
+
+		// Maps TSV columns to native collection fields.
+		// -1 = ignored column
+		// -2 = reserved definition GUID column
+		std::vector<int> columnMap;
+
+		while (ReadItemTSVLine(collectionFile, line))
+		{
+			if (line.empty())
+				continue;
+
+			std::vector<std::string> fields =
+				SplitItemTSVLine(line);
+
+			if (bPopulateLabels)
+			{
+				// Remove optional UTF-8 BOM.
+				if (!fields.empty() &&
+					fields[0].compare(
+						0, 3, "\xEF\xBB\xBF") == 0)
+				{
+					fields[0].erase(0, 3);
+				}
+
+				for (const auto& label : fields)
+				{
+					if (stricmp(
+						label.c_str(),
+						RPG_DEFINITION_GUID_COLUMN) == 0)
+					{
+						columnMap.push_back(-2);
+						continue;
+					}
+
+					if (label.empty())
+					{
+						columnMap.push_back(-1);
+						continue;
+					}
+
+					int labelIndex = -1;
+
+					for (int la = 0;
+						la < g_collectionLabels.size();
+						la++)
+					{
+						if (stricmp(
+							g_collectionLabels[la].Get(),
+							label.c_str()) == 0)
+						{
+							labelIndex = la;
+							break;
+						}
+					}
+
+					if (labelIndex == -1)
+					{
+						labelIndex =
+							(int)g_collectionLabels.size();
+
+						g_collectionLabels.push_back(
+							(char*)label.c_str());
+					}
+
+					columnMap.push_back(labelIndex);
+				}
+
+				bPopulateLabels = false;
+				continue;
+			}
+
+			collectionItemType item;
+			item.iEntityID = 0;
+			item.iEntityElementE = 0;
+
+			// Preserve original defaults.
+			item.collectionFields.push_back("none");
+			item.collectionFields.push_back("default");
+			item.collectionFields.push_back("default");
+			item.collectionFields.push_back("none");
+			item.collectionFields.push_back("10");
+			item.collectionFields.push_back("5");
+			item.collectionFields.push_back("shop");
+			item.collectionFields.push_back("none");
+			item.collectionFields.push_back("none");
+
+			while (item.collectionFields.size() <
+				g_collectionLabels.size())
+			{
+				item.collectionFields.push_back("none");
+			}
+
+			for (size_t col = 0;
+				col < fields.size() &&
+				col < columnMap.size();
+				col++)
+			{
+				int destination = columnMap[col];
+
+				if (destination == -2)
+				{
+					if (!fields[col].empty())
+					{
+						if (!PersistentGUIDFromString(
+							fields[col],
+							item.definitionGUID))
+						{
+							OutputDebugStringA(
+								"RPG: Invalid definition GUID\n");
+						}
+					}
+				}
+				else if (destination >= 0)
+				{
+					item.collectionFields[destination] =
+						(char*)fields[col].c_str();
+				}
+			}
+
+			// Ignore accidentally duplicated header rows.
+			if (stricmp(
+				item.collectionFields[0].Get(),
+				"title") == 0 &&
+				stricmp(
+					item.collectionFields[2].Get(),
+					"image") == 0)
+			{
+				continue;
+			}
+
+			// Preserve existing image repair behavior,
+			// but guard against short or empty strings.
+			const char* image =
+				item.collectionFields[2].Get();
+
+			size_t imageLength = strlen(image);
+
+			if (imageLength >= 4 &&
+				stricmp(
+					image + imageLength - 4,
+					".fpe") == 0)
+			{
+				item.collectionFields[2] = "default";
+			}
+
+			loadedItems.push_back(item);
+		}
+
+		bool readFailed = ferror(collectionFile) != 0;
+		fclose(collectionFile);
+
+		if (readFailed)
+		{
+			OutputDebugStringA(
+				"RPG: Collection TSV read failed\n");
+
+			return false;
+		}
+	}
+
+	// Validate stored identities before generating missing ones.
+	for (size_t i = 0; i < loadedItems.size(); i++)
+	{
+		if (IsPersistentGUIDEmpty(
+			loadedItems[i].definitionGUID))
+		{
+			continue;
+		}
+
+		for (size_t j = 0; j < i; j++)
+		{
+			if (IsEqualGUID(
+				loadedItems[i].definitionGUID,
+				loadedItems[j].definitionGUID))
+			{
+				OutputDebugStringA(
+					"RPG: Duplicate definition GUID\n");
+
+				return false;
+			}
+		}
+	}
+
+	// Assign identities to legacy definitions.
+	for (auto& item : loadedItems)
+	{
+		if (!EnsurePersistentGUID(item.definitionGUID))
+		{
+			OutputDebugStringA(
+				"RPG: Failed to generate definition GUID\n");
+
+			return false;
+		}
+	}
+
+	g_collectionMasterList.swap(loadedItems);
+	g_collectionList = g_collectionMasterList;
+
+	timestampactivity(0, "loading collection complete");
+
+	extern bool g_bRefreshGlobalList;
+	g_bRefreshGlobalList = true;
+
+	return true;
 }
 
 bool load_rpg_system_quests(char* name)
@@ -358,9 +650,12 @@ bool load_rpg_system_quests(char* name)
 
 bool load_rpg_system(char* name)
 {
-	load_rpg_system_items(name);
-	load_rpg_system_quests(name);
-	return true;
+	if (!load_rpg_system_items(name))
+		return false;
+
+	return load_rpg_system_quests(name);
+	// Bugfix for persistent GUID - The parent loader ignores the return values of both child loaders.
+	
 }
 
 bool save_rpg_system_items(char* name, bool bIncludeELEFile)
