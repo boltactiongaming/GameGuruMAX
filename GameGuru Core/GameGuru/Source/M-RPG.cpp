@@ -91,176 +91,152 @@ static std::vector<std::string> SplitItemTSVLine(
 
 	return fields;
 }
+// File corruption prevention vs tabs and newlines
+static bool IsValidItemTSVField(const std::string& field)
+{
+	return field.find_first_of("\t\r\n") ==
+		std::string::npos;
+}
 
 static const char* RPG_DEFINITION_GUID_COLUMN =
 "definition_guid";
 
-/*
-// old function, removing but keeping for temporary validation
-bool load_rpg_system_items(char* name)
+// Second line of defense. I hate file corruption!
+static bool ValidateItemCollectionForSave()
 {
-	// out of the box mandatory item labels
-	g_collectionLabels.clear();
-	g_collectionLabels.push_back("title");
-	g_collectionLabels.push_back("profile");
-	g_collectionLabels.push_back("image");
-	g_collectionLabels.push_back("description");
-	g_collectionLabels.push_back("cost");
-	g_collectionLabels.push_back("value");
-	g_collectionLabels.push_back("container");
-	g_collectionLabels.push_back("ingredients");
-	g_collectionLabels.push_back("style");
-
-	// load in collection file (contains all items in all game levels)
-	timestampactivity(0, "loading in collection - items.tsv");
-	std::vector<cstr> g_localCollectionLabels;
-	char collectionfilename[MAX_PATH];
-	strcpy(collectionfilename, "projectbank\\");
-	strcat(collectionfilename, name);
-	strcat(collectionfilename, "\\collection - items.tsv");
-	FILE* collectionFile = GG_fopen(collectionfilename, "r");
-	if (collectionFile)
+	// Validate all column labels.
+	for (auto& label : g_collectionLabels)
 	{
-		// read all lines in TAB DELIMITED FILE
-		bool bPopulateLabels = true;
-		while (!feof(collectionFile))
+		if (!IsValidItemTSVField(label.Get()))
 		{
-			// read a line
-			char theline[MAX_PATH];
-			strcpy(theline, "");
-			fgets(theline, MAX_PATH - 1, collectionFile);
-			if (strlen(theline) > 0 && theline[strlen(theline) - 1] == '\n')
-				theline[strlen(theline) - 1] = 0;
+			OutputDebugStringA(
+				"RPG: Invalid TSV column label\n");
 
-			//PE: Empty line \n at the bottom would always add the last item 1 additional time, growing the list.
-			timestampactivity(0, theline);
-			if (strlen(theline) > 0)
+			return false;
+		}
+
+		if (stricmp(
+			label.Get(),
+			RPG_DEFINITION_GUID_COLUMN) == 0)
+		{
+			OutputDebugStringA(
+				"RPG: Reserved GUID column in labels\n");
+
+			return false;
+		}
+	}
+
+	// Validate definitions and assign missing identities.
+	for (auto& item : g_collectionList)
+	{
+		if (item.collectionFields.empty())
+			continue;
+
+		if (!EnsurePersistentGUID(item.definitionGUID))
+		{
+			OutputDebugStringA(
+				"RPG: Failed to assign definition GUID\n");
+
+			return false;
+		}
+
+		if (item.collectionFields.size() >
+			g_collectionLabels.size())
+		{
+			OutputDebugStringA(
+				"RPG: Collection field count exceeds labels\n");
+
+			return false;
+		}
+
+		for (auto& field : item.collectionFields)
+		{
+			if (!IsValidItemTSVField(field.Get()))
 			{
-				// determine which list to fill
-				collectionItemType item;
-				item.iEntityID = 0;
-				item.iEntityElementE = 0;
-				if (bPopulateLabels == true)
-				{
-					// first line are all the labels
-					g_localCollectionLabels.clear();
-				}
-				else
-				{
-					// remaining lines are the collection, prepopulate with correct number of them
-					item.collectionFields.clear();
-					item.collectionFields.push_back("none");
-					item.collectionFields.push_back("default");
-					item.collectionFields.push_back("default");
-					item.collectionFields.push_back("none");
-					item.collectionFields.push_back("10");
-					item.collectionFields.push_back("5");
-					item.collectionFields.push_back("shop");
-					item.collectionFields.push_back("none");
-					item.collectionFields.push_back("none");
-					int iLAIndex = item.collectionFields.size();
-					while (iLAIndex < g_collectionLabels.size())
-					{
-						item.collectionFields.push_back("none");
-						iLAIndex++;
-					}
-				}
+				OutputDebugStringA(
+					"RPG: Invalid TSV collection field\n");
 
-				// go through tab delimited fields
-				int iColumnIndex = 0;
-				char pTab[2]; pTab[0] = 9; pTab[1] = 0;
-				const char* delimiter = pTab;
-				char* token = std::strtok(theline, delimiter);
-				while (token)
-				{
-					if (bPopulateLabels == true)
-					{
-						// record local order of the labels from the import
-						g_localCollectionLabels.push_back(token);
-
-						// add unique ones to end of labels list
-						bool bFoundThisOne = false;
-						for (int la = 0; la < g_collectionLabels.size(); la++)
-						{
-							if (stricmp(g_collectionLabels[la].Get(), token) == NULL)
-							{
-								bFoundThisOne = true;
-								break;
-							}
-						}
-						if (bFoundThisOne == false)
-						{
-							// add to end of main list of labels
-							g_collectionLabels.push_back(token);
-						}
-					}
-					else
-					{
-						// add to correct location in item collection fields (respect main labels list, not local import)
-						if (iColumnIndex < g_localCollectionLabels.size())
-						{
-							LPSTR pLabelAssociated = g_localCollectionLabels[iColumnIndex].Get();
-							iColumnIndex++;
-							for (int la = 0; la < g_collectionLabels.size(); la++)
-							{
-								if (stricmp(g_collectionLabels[la].Get(), pLabelAssociated) == NULL)
-								{
-									// populate correct place in item
-									item.collectionFields[la] = token;
-									break;
-								}
-							}
-						}
-					}
-					token = std::strtok(nullptr, delimiter);
-				}
-
-				// add populated item to collection list
-				if (bPopulateLabels == false && item.collectionFields.size() > 2)
-				{
-					if (stricmp(item.collectionFields[0].Get(), "title") == NULL && stricmp(item.collectionFields[2].Get(), "image") == NULL)
-					{
-						// seems we have duplicated the header row, so ignore (title, profile, image, etc)
-					}
-					else
-					{
-						// quick sanity check, reset any corrupt entries for image (might be FPE from old tabbed files)
-						LPSTR pImageEntry = item.collectionFields[2].Get();
-						if (strnicmp(pImageEntry + strlen(pImageEntry) - 4, ".fpe", 4) == NULL)
-						{
-							// restore to default, thank you!
-							item.collectionFields[2] = "default";
-						}
-
-						// Assign identity to legacy collection definitions.
-						if (!EnsurePersistentGUID(item.definitionGUID))
-						{
-							OutputDebugStringA(
-								"RPG: Failed to generate definition GUID\n");
-						}
-
-						// real entry, add it
-						g_collectionMasterList.push_back(item);
-					}
-				}
-				// first line over
-				bPopulateLabels = false;
+				return false;
 			}
 		}
-		fclose(collectionFile);
 	}
-	timestampactivity(0, "loading collection complete");
 
-	// make a copy to regular gaming list
-	g_collectionList = g_collectionMasterList;
+	// Ensure no two definitions share an identity.
+	for (size_t i = 0; i < g_collectionList.size(); i++)
+	{
+		if (g_collectionList[i].collectionFields.empty())
+			continue;
 
-	// trigger initial filling of global list (better location for this somewhere)
-	extern bool g_bRefreshGlobalList;
-	g_bRefreshGlobalList = true;
+		for (size_t j = 0; j < i; j++)
+		{
+			if (g_collectionList[j].collectionFields.empty())
+				continue;
 
-	// success
+			if (IsEqualGUID(
+				g_collectionList[i].definitionGUID,
+				g_collectionList[j].definitionGUID))
+			{
+				OutputDebugStringA(
+					"RPG: Duplicate definition GUID on save\n");
+
+				return false;
+			}
+		}
+	}
+
 	return true;
-}*/
+}
+
+static bool WriteItemCollectionTSV(FILE* file)
+{
+	// Write the existing collection labels.
+	std::string line;
+
+	for (size_t l = 0; l < g_collectionLabels.size(); l++)
+	{
+		if (l > 0)
+			line += '\t';
+
+		line += g_collectionLabels[l].Get();
+	}
+
+	// Append the reserved engine-managed column.
+	line += '\t';
+	line += RPG_DEFINITION_GUID_COLUMN;
+	line += '\n';
+
+	if (fputs(line.c_str(), file) == EOF)
+		return false;
+
+	// Write each collection definition.
+	for (auto& item : g_collectionList)
+	{
+		if (item.collectionFields.empty())
+			continue;
+
+		line.clear();
+
+		for (size_t l = 0; l < g_collectionLabels.size(); l++)
+		{
+			if (l > 0)
+				line += '\t';
+
+			if (l < item.collectionFields.size())
+				line += item.collectionFields[l].Get();
+			else
+				line += "none";
+		}
+
+		line += '\t';
+		line += PersistentGUIDToString(item.definitionGUID);
+		line += '\n';
+
+		if (fputs(line.c_str(), file) == EOF)
+			return false;
+	}
+
+	return ferror(file) == 0;
+}
 
 // new version, including GUID functionality and updated string maintenance.
 bool load_rpg_system_items(char* name)
@@ -663,7 +639,83 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
 	// nothing to save if no collection to save
 	if (g_collectionLabels.size() == 0)
 		return true;
+	// Validate collection data before touching the existing file.
+	if (!ValidateItemCollectionForSave())
+		return false;
 
+	timestampactivity(0, "saving collection - items.tsv");
+
+	char collectionfilename[MAX_PATH];
+
+	int pathLength = snprintf(
+		collectionfilename,
+		sizeof(collectionfilename),
+		"projectbank\\%s\\collection - items.tsv",
+		name);
+
+	if (pathLength < 0 ||
+		pathLength >= sizeof(collectionfilename))
+	{
+		OutputDebugStringA(
+			"RPG: Collection TSV path too long\n");
+
+		return false;
+	}
+
+	GG_GetRealPath(collectionfilename, 1);
+
+	// Write to a temporary file in the same directory.
+	std::string tempFilename =
+		std::string(collectionfilename) + ".tmp";
+
+	FILE* collectionFile =
+		GG_fopen((char*)tempFilename.c_str(), "w");
+
+	if (!collectionFile)
+	{
+		OutputDebugStringA(
+			"RPG: Unable to open temporary collection TSV\n");
+
+		return false;
+	}
+
+	bool writeSuccess =
+		WriteItemCollectionTSV(collectionFile);
+
+	if (fflush(collectionFile) != 0)
+		writeSuccess = false;
+
+	if (fclose(collectionFile) != 0)
+		writeSuccess = false;
+
+	if (!writeSuccess)
+	{
+		DeleteFileA(tempFilename.c_str());
+
+		OutputDebugStringA(
+			"RPG: Collection TSV write failed\n");
+
+		return false;
+	}
+
+	// Replace the original only after a successful write.
+	if (!MoveFileExA(
+		tempFilename.c_str(),
+		collectionfilename,
+		MOVEFILE_REPLACE_EXISTING |
+		MOVEFILE_WRITE_THROUGH))
+	{
+		DeleteFileA(tempFilename.c_str());
+
+		OutputDebugStringA(
+			"RPG: Collection TSV replacement failed\n");
+
+		return false;
+	}
+
+	timestampactivity(0, "DONE saving collection - items.tsv");
+
+	/* // Temporary removal of old code, replacement of function with all new rebuilt TSV functions and validation
 	// save master collection in file (contains all items in all game levels)
 	timestampactivity(0, "saving collection - items.tsv");
 	char collectionfilename[MAX_PATH];
@@ -728,7 +780,7 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
 		fclose(collectionFile);
 		timestampactivity(0, "DONE saving collection - items.tsv");
 
-	}
+	}*/
 
 	// also save an up to date copy of the needed elements
 	if (bIncludeELEFile == true)
