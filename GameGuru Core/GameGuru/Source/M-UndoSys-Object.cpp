@@ -46,6 +46,7 @@ void undosys_object_delete (int te, int waypointzoneindex, int editorfixed, int 
 	// create event data
 	sUndoSysEventObjectDelete* pEvent = new sUndoSysEventObjectDelete;
 	pEvent->e = te;
+	pEvent->persistentGUID = t.entityelement[te].persistentGUID; // added GUID
 	pEvent->gridentity = bankindex;
 	pEvent->grideleprof_trigger_waypointzoneindex = waypointzoneindex;
 	pEvent->gridentityeditorfixed = editorfixed;

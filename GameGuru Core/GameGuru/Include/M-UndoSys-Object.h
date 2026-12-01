@@ -41,6 +41,8 @@ void undosys_object_add (int iEntityElementIndex);
 struct sUndoSysEventObjectDelete
 {
 	int e;
+	// Adding persistent GUID
+	GUID persistentGUID = {};
 	int gridentity;
 	int grideleprof_trigger_waypointzoneindex;
 	int gridentityeditorfixed;

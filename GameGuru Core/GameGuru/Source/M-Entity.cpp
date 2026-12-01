@@ -8334,7 +8334,15 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 			t.gridentityscaley_f = pEvent->gridentityscaley_f + 100;
 			t.gridentityscalez_f = pEvent->gridentityscalez_f + 100;
 			t.gridentityoverwritemode = t.e;
-			entity_addentitytomap ();
+			entity_addentitytomap();
+
+			// Restore the original persistent entity identity.
+			if (!IsEqualGUID(pEvent->persistentGUID, GUID{}))
+			{
+				t.entityelement[pEvent->e].persistentGUID =
+					pEvent->persistentGUID;
+			}
+
 			t.gridentityoverwritemode = 0;
 			t.gridentity = 0;
 			t.e = store;
