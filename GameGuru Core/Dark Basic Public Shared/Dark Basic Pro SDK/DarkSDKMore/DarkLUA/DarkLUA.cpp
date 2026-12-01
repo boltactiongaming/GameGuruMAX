@@ -11936,6 +11936,39 @@ int lua_set_lut(lua_State* L)
 	return 0;
 }
 
+// Persistent Entity Identity - Lua interface
+int GetEntityGUID(lua_State* L)
+{
+	int e = (int)luaL_checkinteger(L, 1);
+
+	if (e <= 0 || e >= t.entityelement.size())
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+
+	const GUID& guid = t.entityelement[e].persistentGUID;
+
+	char buffer[37];
+
+	snprintf(buffer, sizeof(buffer),
+		"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		(unsigned long)guid.Data1,
+		(unsigned int)guid.Data2,
+		(unsigned int)guid.Data3,
+		(unsigned int)guid.Data4[0],
+		(unsigned int)guid.Data4[1],
+		(unsigned int)guid.Data4[2],
+		(unsigned int)guid.Data4[3],
+		(unsigned int)guid.Data4[4],
+		(unsigned int)guid.Data4[5],
+		(unsigned int)guid.Data4[6],
+		(unsigned int)guid.Data4[7]);
+
+	lua_pushstring(L, buffer);
+	return 1;
+}
+
 // 260 LUA Internal Commands (was in lua_loop_finish)
 enum eInternalCommandNames
 {
@@ -13353,8 +13386,11 @@ void addFunctions()
 	lua_register(lua, "SetExplosionHeight", SetExplosionHeight);
 	lua_register(lua, "SetExplosionDamage", SetExplosionDamage);
 	lua_register(lua, "SetCustomExplosion", SetCustomExplosion);
-	
-	
+
+	// Persistent GUID Functions
+	lua_register(lua, "GetEntityName", GetEntityName);
+	lua_register(lua, "GetEntityGUID", GetEntityGUID);
+
 	lua_register(lua, "GetEntityProjectGlobal", GetEntityProjectGlobal);
 	lua_register(lua, "GetEntityCollectable", GetEntityCollectable);
 	lua_register(lua, "GetEntityCollected", GetEntityCollected);
