@@ -28,6 +28,9 @@ using namespace wiGraphics;
 using namespace wiScene;
 using namespace wiECS;
 
+#include <objbase.h>
+#pragma comment(lib, "Ole32.lib")
+
 #define MAXREADYDECALS 5
 #define MAXUNIQUEDECALS 100
 uint32_t ready_decals[MAXUNIQUEDECALS][MAXREADYDECALS] = { 0 };
@@ -55,6 +58,15 @@ extern std::vector<int> g_ObjectHighlightList;
 extern std::vector<sRubberBandType> vEntityGroupList[MAXGROUPSLISTS];
 extern cstr sEntityGroupListName[MAXGROUPSLISTS];
 extern int GetGroupIndexFromName(cstr sLookFor);
+
+// Persistent Entity Identity GUID Functions
+static bool GenerateEntityGUID(GUID& guid)
+{
+	guid = GUID{};
+
+	return SUCCEEDED(CoCreateGuid(&guid));
+}
+
 
 // 
 //  ENTITY COMMON CODE (not game specific)
@@ -7943,6 +7955,9 @@ void entity_addentitytomap_core ( void )
 	// noticed newly created can have old garbage in them, clear to be safe
 	t.entityelement[t.e].collected = 0;
 
+	// Assign a unique identity to the new entity.
+	GenerateEntityGUID(t.entityelement[t.e].persistentGUID);
+
 	//  Fill entity element details
 	t.entityelement[t.e].editorfixed=t.gridentityeditorfixed;
 	t.entityelement[t.e].maintype=t.entitymaintype;
@@ -10147,6 +10162,8 @@ void entity_calculateeuleryfromquat (int e)
 		// otherwise we already have the euler values
 	}
 }
+
+
 
 #ifndef GGMAXEPIC
 #include "M-Workshop.h"

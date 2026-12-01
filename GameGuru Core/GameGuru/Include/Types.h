@@ -6592,6 +6592,9 @@ struct entityluastatestype
 //  Entity Elements Data (entityelement array)
 struct entitytype
 {
+	// Persistent entity identity
+	GUID persistentGUID = {};
+
 	float animspeedmod;
 	int isflak;
 	int spine;
