@@ -1018,6 +1018,9 @@
     <ClCompile Include="..\GameGuru\Source\M-DAINew.cpp">
       <Filter>GameGuruEngine\GameGuruSourceCode</Filter>
     </ClCompile>
+    <ClCompile Include="..\GameGuru\Source\PersistentItemRegistry.cpp">
+      <Filter>GameGuruEngine\GameGuruSourceCode</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <Image Include="small.ico">

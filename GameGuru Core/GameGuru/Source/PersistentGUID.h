@@ -13,9 +13,7 @@ inline bool IsPersistentGUIDEmpty(const GUID& guid)
 }
 
 inline bool GeneratePersistentGUID(GUID& guid)
-{
-    OutputDebugStringA(
-        "GUID DEBUG: Generating new persistent GUID\n");
+{ 
     guid = GUID{};
     return SUCCEEDED(CoCreateGuid(&guid));
 }
@@ -100,3 +98,32 @@ inline bool PersistentGUIDFromString(
     guid = parsed;
     return true;
 }
+
+struct PersistentGUIDHash
+{
+    std::size_t operator()(const GUID& guid) const noexcept
+    {
+        // FNV-1a hash across the native GUID bytes.
+        const auto* bytes =
+            reinterpret_cast<const unsigned char*>(&guid);
+
+        std::uint64_t hash = 14695981039346656037ULL;
+
+        for (std::size_t i = 0; i < sizeof(GUID); ++i)
+        {
+            hash ^= bytes[i];
+            hash *= 1099511628211ULL;
+        }
+
+        return static_cast<std::size_t>(hash);
+    }
+};
+
+struct PersistentGUIDEqual
+{
+    bool operator()(const GUID& lhs,
+        const GUID& rhs) const noexcept
+    {
+        return IsEqualGUID(lhs, rhs);
+    }
+};

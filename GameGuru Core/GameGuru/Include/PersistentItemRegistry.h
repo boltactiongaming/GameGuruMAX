@@ -1,0 +1,70 @@
+#pragma once
+
+#include "PersistentGUID.h"
+#include <unordered_map>
+
+enum class ItemLocationType : std::uint8_t
+{
+    World = 0,
+    Container = 1,
+    Destroyed = 2
+};
+
+struct ItemLocation
+{
+    ItemLocationType type = ItemLocationType::World;
+
+    GUID levelGUID = {};
+    GUID containerGUID = {};
+
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+
+    float rx = 0.0f;
+    float ry = 0.0f;
+    float rz = 0.0f;
+
+    int slot = -1;
+};
+
+struct PersistentItemInstance
+{
+    GUID instanceGUID = {};
+    GUID definitionGUID = {};
+
+    int quantity = 1;
+
+    ItemLocation location;
+};
+
+class PersistentItemRegistry
+{
+public:
+
+    bool Register(const PersistentItemInstance& item);
+
+    const PersistentItemInstance* Find(
+        const GUID& instanceGUID) const;
+
+    bool Contains(const GUID& instanceGUID) const;
+
+    std::size_t Count() const;
+
+    void Clear();
+
+private:
+
+    static bool Validate(
+        const PersistentItemInstance& item);
+
+    std::unordered_map<
+        GUID,
+        PersistentItemInstance,
+        PersistentGUIDHash,
+        PersistentGUIDEqual
+    > m_items;
+};
+
+// Native game-session registry.
+extern PersistentItemRegistry g_persistentItemRegistry;

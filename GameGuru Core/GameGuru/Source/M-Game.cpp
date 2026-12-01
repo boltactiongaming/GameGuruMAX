@@ -4033,6 +4033,7 @@ void game_init ( void )
 
 	//  Last thing before main game loop
 	physics_beginsimulation ( );
+	extern bool RunPersistentItemRegistrySelfTest();
 
 	//  Reset game checkpoint
 	t.playercheckpoint.stored=1;
