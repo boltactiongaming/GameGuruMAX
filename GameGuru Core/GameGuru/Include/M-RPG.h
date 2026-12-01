@@ -12,6 +12,7 @@ struct collectionItemType
 {
 	int iEntityID; // points to present levels ENTID
 	int iEntityElementE; // holds the cloned identical details of this modified collectable object in ELEPROF
+	GUID definitionGUID = {};
 	std::vector<cstr> collectionFields; // all attribute fields
 };
 struct collectionQuestType

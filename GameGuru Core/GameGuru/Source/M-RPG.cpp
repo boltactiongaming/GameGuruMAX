@@ -8,6 +8,8 @@
 #include "stdafx.h"
 #include "gameguru.h"
 #include "M-RPG.h"
+// For Persistent GUID, of course.
+#include "PersistentGUID.h"
 
 #ifdef OPTICK_ENABLE
 #include "optick.h"
@@ -173,6 +175,13 @@ bool load_rpg_system_items(char* name)
 						{
 							// restore to default, thank you!
 							item.collectionFields[2] = "default";
+						}
+
+						// Assign identity to legacy collection definitions.
+						if (!EnsurePersistentGUID(item.definitionGUID))
+						{
+							OutputDebugStringA(
+								"RPG: Failed to generate definition GUID\n");
 						}
 
 						// real entry, add it
@@ -613,6 +622,15 @@ bool fill_rpg_item_defaults_passedin(collectionItemType* pItem, int entid, int e
 	}
 	if (iAddThisItem > 0)
 	{
+		// Assign a persistent identity to new definitions.
+		// Preserve identity if initializing an existing definition.
+		if (!EnsurePersistentGUID(pItem->definitionGUID))
+		{
+			OutputDebugStringA(
+				"RPG: Failed to generate definition GUID\n");
+			return false;
+		}
+
 		pItem->iEntityID = entid;
 		pItem->iEntityElementE = e;
 		if (iAddThisItem == 5) pItem->iEntityElementE = 0;
