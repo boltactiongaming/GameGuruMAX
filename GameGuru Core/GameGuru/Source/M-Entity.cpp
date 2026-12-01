@@ -67,6 +67,71 @@ static bool GenerateEntityGUID(GUID& guid)
 	return SUCCEEDED(CoCreateGuid(&guid));
 }
 
+static const char* ENTITY_GUID_PREFIX = "ENTITY_GUID:";
+
+static std::string SerializeEntityGUID(const GUID& guid)
+{
+	if (IsEqualGUID(guid, GUID{}))
+		return "";
+
+	char buffer[37];
+
+	snprintf(buffer, sizeof(buffer),
+		"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		(unsigned long)guid.Data1,
+		(unsigned int)guid.Data2,
+		(unsigned int)guid.Data3,
+		(unsigned int)guid.Data4[0],
+		(unsigned int)guid.Data4[1],
+		(unsigned int)guid.Data4[2],
+		(unsigned int)guid.Data4[3],
+		(unsigned int)guid.Data4[4],
+		(unsigned int)guid.Data4[5],
+		(unsigned int)guid.Data4[6],
+		(unsigned int)guid.Data4[7]);
+
+	return std::string(ENTITY_GUID_PREFIX) + buffer;
+}
+
+static bool DeserializeEntityGUID(
+	const char* value, GUID& guid)
+{
+	guid = GUID{};
+
+	if (!value)
+		return false;
+
+	const size_t prefixLength = strlen(ENTITY_GUID_PREFIX);
+
+	if (strncmp(value, ENTITY_GUID_PREFIX, prefixLength) != 0)
+		return false;
+
+	const char* text = value + prefixLength;
+
+	if (strlen(text) != 36)
+		return false;
+
+	wchar_t buffer[39] = {};
+
+	buffer[0] = L'{';
+
+	for (int i = 0; i < 36; i++)
+		buffer[i + 1] = (wchar_t)text[i];
+
+	buffer[37] = L'}';
+
+	GUID parsed = {};
+
+	if (FAILED(CLSIDFromString(buffer, &parsed)))
+		return false;
+
+	if (IsEqualGUID(parsed, GUID{}))
+		return false;
+
+	guid = parsed;
+
+	return true;
+}
 
 // 
 //  ENTITY COMMON CODE (not game specific)
@@ -4979,6 +5044,8 @@ void c_entity_loadelementsdata ( void )
 							t.entityelement[t.e].specialentityloadflag = 123;
 					}
 					if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
+					// Clear identity before loading a new entity record for GUID
+					t.entityelement[t.e].persistentGUID = GUID{};
 					//  actual file data
 					if (  t.versionnumberload >= 101 ) 
 					{
@@ -5586,7 +5653,25 @@ void c_entity_loadelementsdata ( void )
 							t.entityelement[t.e].eleprof.systemwide_lua = 0;
 						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.isobjective_alwaysactive = t.a;
 						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.isProjectGlobal = t.a;
-						t.a_s = c_ReadString(1); sFiller = t.a_s;
+
+						// Persistent entity identity (first reserved v340 string).
+						t.a_s = c_ReadString(1);
+
+						if (g_iAddEntityElementsMode == 0)
+						{
+							if (!DeserializeEntityGUID(
+								t.a_s.Get(),
+								t.entityelement[t.e].persistentGUID))
+							{
+								if (strlen(t.a_s.Get()) > 0)
+								{
+									OutputDebugStringA(
+										"ELE: Unrecognized or invalid GUID field\n");
+								}
+							}
+						}
+
+						// Remaining reserved fields.
 						t.a_s = c_ReadString(1); sFiller = t.a_s;
 						t.a_s = c_ReadString(1); sFiller = t.a_s;
 					}
@@ -5634,6 +5719,17 @@ void c_entity_loadelementsdata ( void )
 							}
 							// go to next element in ELE sequence
 							continue;
+						}
+					}
+
+					// Assign identity to legacy entities and additive imports for GUID
+					if (t.entityelement[t.e].bankindex > 0 &&
+						IsEqualGUID(t.entityelement[t.e].persistentGUID, GUID{}))
+					{
+						if (!GenerateEntityGUID(t.entityelement[t.e].persistentGUID))
+						{
+							OutputDebugStringA(
+								"ELE: Failed to generate persistent entity GUID\n");
 						}
 					}
 
@@ -6638,6 +6734,27 @@ void entity_saveelementsdata (bool bForCollectionELE)
 	//  Save entity element list
 	t.versionnumbersave = 342;
 
+	// Ensure all valid map entities have persistent identities
+	// before entering the two-pass serialization process.
+	// It's important to have a safety net :)
+	if (!bForCollectionELE)
+	{
+		for (int ent = 1; ent <= g.entityelementlist; ent++)
+		{
+			if (t.entityelement[ent].bankindex > 0 &&
+				IsEqualGUID(
+					t.entityelement[ent].persistentGUID, GUID{}))
+			{
+				if (!GenerateEntityGUID(
+					t.entityelement[ent].persistentGUID))
+				{
+					OutputDebugStringA(
+						"ELE: Failed to generate GUID before save\n");
+				}
+			}
+		}
+	}
+
 	EntityWriter writer;
 
 	// write in two passes, first adds up total data size, second pass allocates and writes to the buffer
@@ -7203,7 +7320,18 @@ void entity_saveelementsdata (bool bForCollectionELE)
 					writer.WriteLong(t.entityelement[ent].eleprof.systemwide_lua);
 					writer.WriteLong(t.entityelement[ent].eleprof.isobjective_alwaysactive);
 					writer.WriteLong(t.entityelement[ent].eleprof.isProjectGlobal);
-					writer.WriteString("");
+
+					// Store instance identity, but never in collection templates - GUID related
+					std::string guidString;
+
+					if (!bForCollectionELE &&
+						t.entityelement[ent].bankindex > 0)
+					{
+						guidString = SerializeEntityGUID(
+							t.entityelement[ent].persistentGUID);
+					}
+
+					writer.WriteString((char*)guidString.c_str());
 					writer.WriteString("");
 					writer.WriteString("");
 				}
