@@ -23,6 +23,7 @@
 #include <string.h>
 #include <vector>
 #include "M-RPG.h"
+#include "PersistentGUID.h"
 
 // DarkLUA needs access to the T global (but could be in two locations)
 #include "..\..\..\..\GameGuru\Include\gameguru.h"
@@ -8526,6 +8527,32 @@ int GetCollectionItemAttribute(lua_State* L)
 	return 1;
 }
 
+int GetCollectionItemGUID(lua_State* L)
+{
+	lua_Integer index = luaL_checkinteger(L, 1);
+
+	if (index <= 0 ||
+		static_cast<size_t>(index) > g_collectionList.size())
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+
+	const GUID& guid =
+		g_collectionList[index - 1].definitionGUID;
+
+	if (IsPersistentGUIDEmpty(guid))
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+
+	std::string guidString = PersistentGUIDToString(guid);
+
+	lua_pushstring(L, guidString.c_str());
+	return 1;
+}
+
 // Collection Quests
 
 int GetCollectionQuestAttributeQuantity(lua_State* L)
@@ -14460,7 +14487,9 @@ void addFunctions()
 	lua_register(lua, "GetCollectionAttributeQuantity", GetCollectionAttributeQuantity);
 	lua_register(lua, "GetCollectionAttributeLabel", GetCollectionAttributeLabel);
 	lua_register(lua, "GetCollectionItemQuantity", GetCollectionItemQuantity);
-	lua_register(lua, "GetCollectionItemAttribute", GetCollectionItemAttribute);	
+	lua_register(lua, "GetCollectionItemAttribute", GetCollectionItemAttribute);
+	// Persistent GUID command
+	lua_register(lua, "GetCollectionItemGUID", GetCollectionItemGUID);
 	lua_register(lua, "GetCollectionQuestAttributeQuantity", GetCollectionQuestAttributeQuantity);
 	lua_register(lua, "GetCollectionQuestAttributeLabel", GetCollectionQuestAttributeLabel);
 	lua_register(lua, "GetCollectionQuestQuantity", GetCollectionQuestQuantity);
