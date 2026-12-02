@@ -16,6 +16,8 @@
 //Persistent Game Registry/GUID
 #include "PersistentItemRegistry.h"
 
+#include "M-RPG.h"
+
 //PE: GameGuru IMGUI.
 #include "..\Imgui\imgui.h"
 #include "..\Imgui\imgui_impl_win32.h"
@@ -3525,6 +3527,174 @@ void game_loadinleveldata ( void )
 
 float GetWAVtoLIPProgress(void);
 
+// Register physical collectibles in the persistent registry.
+// Shadow mode: does not modify existing gameplay entities.
+static void RegisterLevelPersistentItems()
+{
+	if (IsPersistentGUIDEmpty(g_currentLevelGUID))
+	{
+		OutputDebugStringA(
+			"PERSISTENT ITEMS: Missing level GUID\n");
+		return;
+	}
+
+	int registered = 0;
+	int existing = 0;
+	int proxies = 0;
+	int unresolved = 0;
+	int rejected = 0;
+
+	for (int e = 1;
+		e <= g.entityelementlist &&
+		e < t.entityelement.size();
+		e++)
+	{
+		auto& entity = t.entityelement[e];
+
+		// Ignore vacant or invalid entity slots.
+		int entid = entity.bankindex;
+
+		if (entid <= 0 ||
+			entid >= t.entityprofile.size())
+			continue;
+
+		// Ignore non-collectible entities.
+		if (entity.eleprof.iscollectable <= 0)
+			continue;
+
+		// Ignore hidden collection template entities.
+		if (entity.x == -99999 &&
+			entity.y == -99999 &&
+			entity.z == -99999)
+		{
+			proxies++;
+			continue;
+		}
+
+		// Ignore entities already collected or consumed.
+		if (entity.collected != 0 ||
+			entity.consumed != 0)
+			continue;
+
+		// Ignore entities not spawned at level start.
+		if (entity.eleprof.spawnatstart == 0)
+			continue;
+
+		// Physical instances must have valid identities.
+		if (IsPersistentGUIDEmpty(entity.persistentGUID))
+		{
+			rejected++;
+			continue;
+		}
+
+		// Never overwrite an existing persistent record.
+		if (g_persistentItemRegistry.Contains(
+			entity.persistentGUID))
+		{
+			existing++;
+			continue;
+		}
+
+		// Resolve collection using existing engine semantics.
+		int collectionID = 0;
+
+		if (t.entityprofile[entid].isweapon > 0)
+		{
+			collectionID = find_rpg_collectionindex(
+				t.entityprofile[entid].isweapon_s.Get());
+		}
+
+		if (collectionID == 0)
+		{
+			collectionID = find_rpg_collectionindex(
+				entity.eleprof.name_s.Get());
+		}
+
+		// Collection IDs are one-based.
+		if (collectionID <= 0 ||
+			collectionID > g_collectionList.size())
+		{
+			unresolved++;
+
+			std::string message =
+				"PERSISTENT ITEMS: Unresolved definition: ";
+
+			message += entity.eleprof.name_s.Get();
+			message += "\n";
+
+			OutputDebugStringA(message.c_str());
+			continue;
+		}
+
+		const auto& definition =
+			g_collectionList[collectionID - 1];
+
+		if (IsPersistentGUIDEmpty(
+			definition.definitionGUID))
+		{
+			rejected++;
+			continue;
+		}
+
+		// Construct the persistent record.
+		PersistentItemInstance item;
+
+		item.instanceGUID = entity.persistentGUID;
+		item.definitionGUID = definition.definitionGUID;
+
+		item.quantity = entity.eleprof.quantity;
+
+		if (item.quantity <= 0)
+			item.quantity = 1;
+
+		item.location.type = ItemLocationType::World;
+		item.location.levelGUID = g_currentLevelGUID;
+
+		item.location.x = entity.x;
+		item.location.y = entity.y;
+		item.location.z = entity.z;
+
+		item.location.rx = entity.rx;
+		item.location.ry = entity.ry;
+		item.location.rz = entity.rz;
+
+		// Register without changing the physical entity.
+		if (g_persistentItemRegistry.Register(item))
+		{
+			registered++;
+		}
+		else
+		{
+			rejected++;
+		}
+	}
+
+	// Registration summary for this level.
+	std::string levelMessage =
+		"PERSISTENT ITEMS: Level ";
+
+	levelMessage += PersistentGUIDToString(
+		g_currentLevelGUID);
+	levelMessage += "\n";
+
+	OutputDebugStringA(levelMessage.c_str());
+
+	char summary[512];
+
+	snprintf(summary, sizeof(summary),
+		"PERSISTENT ITEMS: New: %d | Existing: %d"
+		" | Proxies: %d | Unresolved: %d"
+		" | Rejected: %d | Registry total: %zu\n",
+		registered,
+		existing,
+		proxies,
+		unresolved,
+		rejected,
+		g_persistentItemRegistry.Count());
+
+	OutputDebugStringA(summary);
+}
+
 void game_preparelevel ( void )
 {
 	// need the latest refreshed gunlist for each new level
@@ -3668,6 +3838,9 @@ void game_preparelevel ( void )
 	timestampactivity(0, t.screenprompt_s.Get());
 	decal_loadonlyactivedecals ( );
 	if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
+
+	// Register authored physical collectibles.
+	RegisterLevelPersistentItems();
 
 	// load required scripts
 	void GunInitAnimationSettings(void);
