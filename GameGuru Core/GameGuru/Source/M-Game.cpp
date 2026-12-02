@@ -1016,6 +1016,9 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 		}
 	}
 
+	// Resolve the current level's persistent identity.
+	mapfile_loadlevelguid();
+
 	// reload gunspecs
 	if (g.reloadWeaponGunspecs == 1)
 	{

@@ -3,6 +3,12 @@
 //----------------------------------------------------
 
 #include "cstr.h"
+//Persistent GUID info
+#include <guiddef.h>
+
+extern GUID g_currentLevelGUID;
+
+void mapfile_loadlevelguid(void);
 
 void mapfile_emptyebesfromtestmapfolder ( bool bIgnoreValidTextureFiles );
 void mapfile_emptyterrainfilesfromtestmapfolder(void);

@@ -6,6 +6,9 @@
 #include "stdafx.h"
 #include "gameguru.h"
 
+//Persistent GUID
+#include "PersistentGUID.h"
+
 #include "GGTerrain\GGTerrainFile.h"
 #include "GGTerrain\GGTerrain.h"
 #include "GGTerrain\GGTrees.h"
@@ -164,6 +167,9 @@ void AddWPETextures(char* filename);
 // 
 //  MAP FILE FORMAT
 // 
+
+//Persistent GUID
+GUID g_currentLevelGUID = {};
 
 // MapFile Globals
 int g_mapfile_iStage = 0;
@@ -1425,8 +1431,63 @@ void mapfile_loadproject_fpm ( void )
 	}
 }
 
+void mapfile_loadlevelguid(void)
+{
+	// Never inherit the previous level's identity.
+	g_currentLevelGUID = GUID{};
+
+	cstr headerPath =
+		g.mysystem.levelBankTestMap_s + "header.dat";
+
+	if (FileExist(headerPath.Get()) == 1)
+	{
+		OpenToRead(1, headerPath.Get());
+
+		int major = ReadLong(1);
+		int minor = ReadLong(1);
+
+		if (major == 1 && minor >= 1)
+		{
+			uint32_t parts[4] = {};
+
+			for (int i = 0; i < 4; i++)
+				parts[i] = static_cast<uint32_t>(ReadLong(1));
+
+			static_assert(sizeof(GUID) == sizeof(parts),
+				"Unexpected GUID size");
+
+			memcpy(&g_currentLevelGUID, parts, sizeof(GUID));
+		}
+
+		CloseFile(1);
+	}
+
+	// Legacy maps do not yet contain a GUID.
+	if (!EnsurePersistentGUID(g_currentLevelGUID))
+	{
+		OutputDebugStringA(
+			"LEVEL GUID: Generation failed\n");
+		return;
+	}
+
+	// Temporary Phase 3C.1 diagnostic.
+	std::string message =
+		"LEVEL GUID: " +
+		PersistentGUIDToString(g_currentLevelGUID) +
+		"\n";
+
+	OutputDebugStringA(message.c_str());
+}
+
 void mapfile_newmap ( void )
 {
+	// Assign identity to a newly created level.
+	if (!GeneratePersistentGUID(g_currentLevelGUID))
+	{
+		OutputDebugStringA(
+			"LEVEL GUID: New map generation failed\n");
+	}
+
 	//  Defaults
 	t.layermax=20 ; t.maxx=500 ; t.maxy=500;
 	t.olaylistmax=100;
@@ -1437,6 +1498,9 @@ void mapfile_newmap ( void )
 
 void mapfile_loadmap ( void )
 {
+	//Persistent GUID
+	mapfile_loadlevelguid();
+
 	// Load header data (need main mapdata for visdata)
 	t.filename_s=t.levelmapptah_s+"header.dat";
 	if (  FileExist(t.filename_s.Get()) == 1 ) 
@@ -1461,6 +1525,14 @@ void mapfile_loadmap ( void )
 
 void mapfile_savemap ( void )
 {
+	// Ensure this level has an identity before saving.
+	if (!EnsurePersistentGUID(g_currentLevelGUID))
+	{
+		OutputDebugStringA(
+			"LEVEL GUID: Cannot generate identity for save\n");
+		return;
+	}
+
 	// Store old folder
 	t.old_s=GetDir();
 
@@ -1477,6 +1549,17 @@ void mapfile_savemap ( void )
 	// Version 1.0 = GameGuru DX11 (new obstacle data save fixes)
 	t.versionmajor = 1; WriteLong ( 1, t.versionmajor );
 	t.versionminor = 0; WriteLong ( 1, t.versionminor );
+
+	// Serialize persistent level GUID.
+	uint32_t parts[4] = {};
+
+	static_assert(sizeof(GUID) == sizeof(parts),
+		"Unexpected GUID size");
+
+	memcpy(parts, &g_currentLevelGUID, sizeof(GUID));
+
+	for (int i = 0; i < 4; i++)
+		WriteLong(1, static_cast<int>(parts[i]));
 
 	// end of header
 	CloseFile (  1 );
