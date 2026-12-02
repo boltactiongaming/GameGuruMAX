@@ -44,6 +44,25 @@ public:
 
     bool Register(const PersistentItemInstance& item);
 
+    // Item ownership and location transactions.
+    bool MoveToContainer(
+        const GUID& instanceGUID,
+        const GUID& containerGUID,
+        int slot);
+
+    bool MoveToWorld(
+        const GUID& instanceGUID,
+        const GUID& levelGUID,
+        float x, float y, float z,
+        float rx, float ry, float rz);
+
+    bool SetQuantity(
+        const GUID& instanceGUID,
+        int quantity);
+
+    bool Destroy(
+        const GUID& instanceGUID);
+
     const PersistentItemInstance* Find(
         const GUID& instanceGUID) const;
 
@@ -64,6 +83,10 @@ private:
         PersistentGUIDHash,
         PersistentGUIDEqual
     > m_items;
+
+    // Validate and commit a replacement item state.
+    bool CommitMutation(
+        const PersistentItemInstance& candidate);
 };
 
 // Native game-session registry.

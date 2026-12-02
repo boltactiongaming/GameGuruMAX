@@ -568,6 +568,7 @@
     <ClInclude Include="..\GameGuru\Include\M-Widget.h" />
     <ClInclude Include="..\GameGuru\Include\M-Workshop.h" />
     <ClInclude Include="..\GameGuru\Include\miniz.h" />
+    <ClInclude Include="..\GameGuru\Include\PersistentItemRegistry.h" />
     <ClInclude Include="..\GameGuru\Include\preprocessor-moreflags.h" />
     <ClInclude Include="..\GameGuru\Include\Types.h" />
     <ClInclude Include="..\GameGuru\WickedPlaceholders\GGPlaceholders.h" />
