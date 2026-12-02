@@ -1469,14 +1469,6 @@ void mapfile_loadlevelguid(void)
 			"LEVEL GUID: Generation failed\n");
 		return;
 	}
-
-	// Temporary Phase 3C.1 diagnostic.
-	std::string message =
-		"LEVEL GUID: " +
-		PersistentGUIDToString(g_currentLevelGUID) +
-		"\n";
-
-	OutputDebugStringA(message.c_str());
 }
 
 void mapfile_newmap ( void )
@@ -1547,8 +1539,9 @@ void mapfile_savemap ( void )
 
 	// Version 0.0 = Reloaded
 	// Version 1.0 = GameGuru DX11 (new obstacle data save fixes)
-	t.versionmajor = 1; WriteLong ( 1, t.versionmajor );
-	t.versionminor = 0; WriteLong ( 1, t.versionminor );
+	// Version 1.1 = Persistent level identity
+	t.versionmajor = 1; WriteLong(1, t.versionmajor);
+	t.versionminor = 1; WriteLong(1, t.versionminor);
 
 	// Serialize persistent level GUID.
 	uint32_t parts[4] = {};
