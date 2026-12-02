@@ -13,6 +13,8 @@
 #include <fstream>
 #include <iterator>
 #include "master.h"
+//Persistent Game Registry/GUID
+#include "PersistentItemRegistry.h"
 
 //PE: GameGuru IMGUI.
 #include "..\Imgui\imgui.h"
@@ -2968,6 +2970,9 @@ void game_masterroot_gameloop_afterloopcode(int iUseVRTest)
 
 bool game_masterroot_levelloop_initcode(int iUseVRTest)
 {
+	// Initialize persistent item state for a new game session.
+	g_persistentItemRegistry.Clear();
+
 	// first hide rendering of 3D while we set up
 	SyncMaskOverride ( 0 );
 
@@ -4033,7 +4038,6 @@ void game_init ( void )
 
 	//  Last thing before main game loop
 	physics_beginsimulation ( );
-	extern bool RunPersistentItemRegistrySelfTest();
 
 	//  Reset game checkpoint
 	t.playercheckpoint.stored=1;
@@ -4062,6 +4066,9 @@ void game_init ( void )
 
 void game_freegame ( void )
 {
+	// Release persistent item state at game-session termination.
+	g_persistentItemRegistry.Clear();
+
 	// Ensure we are switched back to full res
 	t.bHiResMode = true;
 	t.bOldHiResMode = true;
