@@ -259,3 +259,5 @@ CLAUDE.md
 AI-CompileBuildDeployEXEOnly-OLDPATHSDONOTUSE.bat
 AI-CompileBuildDeployJustUPLOAD-OLDPATHSDONOTUSE.bat
 .vs/ 
+# Persistent GUID helpers belong exclusively in Include.
+/GameGuru Core/GameGuru/Source/PersistentGUID.h
