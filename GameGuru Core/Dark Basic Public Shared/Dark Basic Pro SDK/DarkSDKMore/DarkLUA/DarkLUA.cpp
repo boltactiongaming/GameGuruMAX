@@ -26,6 +26,7 @@
 #include "M-RPG.h"
 #include "PersistentGUID.h"
 #include "PersistentContainerRegistry.h"
+extern GUID g_currentLevelGUID; // needed for persistence
 
 // DarkLUA needs access to the T global (but could be in two locations)
 #include "..\..\..\..\GameGuru\Include\gameguru.h"
@@ -8623,29 +8624,105 @@ int FindInventoryIndex (LPSTR pNameOfInventory)
 	}
 	return bothplayercontainers;
 }
-int MakeInventoryContainer (lua_State* L)
+
+int MakeInventoryContainer(lua_State* L)
 {
 	int containerindex = -1;
-	char pNameOfInventory[512];
-	strcpy(pNameOfInventory, lua_tostring(L, 1));
-	for (int n = 0; n < t.inventoryContainers.size(); n++)
+
+	// Validate the supplied container name.
+	const char* requestedName = lua_tostring(L, 1);
+
+	if (!requestedName ||
+		requestedName[0] == '\0' ||
+		strlen(requestedName) >= 512)
 	{
-		if (stricmp(t.inventoryContainers[n].Get(), pNameOfInventory) == NULL)
-		{
-			containerindex = n;
-			break;
-		}
+		lua_pushnumber(L, -1);
+		return 1;
 	}
+
+	char pNameOfInventory[512];
+	strcpy(pNameOfInventory, requestedName);
+
+	// Preserve existing case-insensitive lookup.
+	containerindex = FindInventoryIndex(pNameOfInventory);
+
 	if (containerindex == -1)
 	{
-		// create new container
+		// Prevent access beyond the inventory array.
+		if (t.inventoryContainers.size() >=
+			MAX_INVENTORY_CONTAINERS)
+		{
+			OutputDebugStringA(
+				"INVENTORY: Maximum container count reached\n");
+
+			lua_pushnumber(L, -1);
+			return 1;
+		}
+
+		// Preserve existing container creation behavior.
 		t.inventoryContainers.push_back(pNameOfInventory);
-		containerindex = t.inventoryContainers.size() - 1;
+
+		containerindex =
+			static_cast<int>(t.inventoryContainers.size()) - 1;
+
 		t.inventoryContainer[containerindex].clear();
 	}
+
+	// Resolve the persistent identity using the
+	// existing engine's container ownership conventions.
+	ContainerScope scope = ContainerScope::Level;
+	GUID ownerGUID = g_currentLevelGUID;
+
+	if (stricmp(pNameOfInventory, "inventory:player") == 0 ||
+		stricmp(pNameOfInventory, "inventory:hotkeys") == 0)
+	{
+		scope = ContainerScope::Player;
+		ownerGUID = g_persistentPlayerGUID;
+	}
+
+	const bool wasAlreadyBound =
+		!IsPersistentGUIDEmpty(
+			GetRuntimeInventoryContainerGUID(containerindex));
+
+	// Shadow-mode persistent identity binding.
+	if (!BindRuntimeInventoryContainer(
+		containerindex,
+		scope,
+		ownerGUID,
+		pNameOfInventory))
+	{
+		std::string debug =
+			"PERSISTENT CONTAINERS: Binding failed for " +
+			std::string(pNameOfInventory) + "\n";
+
+		OutputDebugStringA(debug.c_str());
+	}
+	else if (!wasAlreadyBound)
+	{
+		// Temporary diagnostic output.
+		std::string debug =
+			"PERSISTENT CONTAINERS: Bound " +
+			std::string(pNameOfInventory) +
+			" | Index=" +
+			std::to_string(containerindex) +
+			" | Scope=" +
+			std::to_string(static_cast<int>(scope)) +
+			" | GUID=" +
+			PersistentGUIDToString(
+				GetRuntimeInventoryContainerGUID(containerindex)) +
+			" | Total=" +
+			std::to_string(
+				g_persistentContainerRegistry.Count()) +
+			"\n";
+
+		OutputDebugStringA(debug.c_str());
+	}
+
+	// Preserve the original Lua return value.
 	lua_pushnumber(L, containerindex);
 	return 1;
 }
+
 int GetInventoryTotal(lua_State* L)
 {
 	int iQty = t.inventoryContainers.size();
