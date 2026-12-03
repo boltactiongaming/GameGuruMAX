@@ -1209,6 +1209,58 @@ static int LUA_GETTOP(lua_State* L)
 	 t.entityelement[iIndex].eleprof.iscollectable = lua_tonumber(L, 2);
 	 return 0;
  }
+ // Bind an inventory entry to its existing physical entity identity.
+// Never generate a new identity during an inventory operation.
+ static bool BindInventoryItemIdentity(inventoryContainerType& item)
+ {
+	 if (item.e <= 0 ||
+		 item.e >= t.entityelement.size())
+	 {
+		 return false;
+	 }
+
+	 const auto& entity = t.entityelement[item.e];
+
+	 if (entity.bankindex <= 0 ||
+		 IsPersistentGUIDEmpty(entity.persistentGUID))
+	 {
+		 return false;
+	 }
+
+	 // Never replace an established identity.
+	 if (!IsPersistentGUIDEmpty(item.persistentGUID))
+	 {
+		 return IsEqualGUID(
+			 item.persistentGUID,
+			 entity.persistentGUID);
+	 }
+
+	 item.persistentGUID = entity.persistentGUID;
+
+	 return true;
+ }
+ static void DebugPersistentInventoryItem(
+	 const char* operation,
+	 int containerIndex,
+	 const inventoryContainerType& item)
+ {
+	 std::string message =
+		 std::string("PERSISTENT INVENTORY: ") +
+		 operation +
+		 " | Container=" +
+		 std::to_string(containerIndex) +
+		 " | Entity=" +
+		 std::to_string(item.e) +
+		 " | Collection=" +
+		 std::to_string(item.collectionID) +
+		 " | Slot=" +
+		 std::to_string(item.slot) +
+		 " | GUID=" +
+		 PersistentGUIDToString(item.persistentGUID) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+ }	
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
@@ -1408,9 +1460,24 @@ static int LUA_GETTOP(lua_State* L)
 						}
 
 						// finally add to list
+						// finally add to list
 						if (iReturnSlot != -1)
 						{
+							if (item.e > 0)
+							{
+								if (!BindInventoryItemIdentity(item))
+								{
+									OutputDebugStringA(
+										"PERSISTENT INVENTORY: "
+										"Collection identity binding failed\n");
+								}
+							}
+
 							t.inventoryContainer[containerindex].push_back(item);
+
+							DebugPersistentInventoryItem(
+								"Collect", containerindex, item);
+
 							bRemoveEntityFromGame = true;
 						}
 
@@ -9082,10 +9149,16 @@ int MoveInventoryItem (lua_State* L)
 					}
 					if (bMatch==true)
 					{
-						// create item
-						inventoryContainerType item;
+						// create item (DEPRECIATED)
+						/*inventoryContainerType item;
 						item.e = t.inventoryContainer[bothplayercontainersfrom][n].e;
 						item.collectionID = t.inventoryContainer[bothplayercontainersfrom][n].collectionID;
+						item.slot = slotindex;*/
+
+						// Copy the existing item, preserving its persistent identity.
+						inventoryContainerType item =
+							t.inventoryContainer[bothplayercontainersfrom][n];
+
 						item.slot = slotindex;
 						if (item.slot == -1)
 						{
@@ -9133,10 +9206,13 @@ int MoveInventoryItem (lua_State* L)
 								}
 							}
 						}
-						if (bWeAddedToQuantityOfAnother == false )
+						if (bWeAddedToQuantityOfAnother == false)
 						{
 							// add new item to dest
 							t.inventoryContainer[bothplayercontainersto].push_back(item);
+
+							DebugPersistentInventoryItem(
+								"Transfer", bothplayercontainersto, item);
 						}
 						// ensure activate and deactivate entity as it passes from player/hotkeys to shop/chest/etc
 						if (item.e > 0)
@@ -9231,7 +9307,21 @@ int AddInventoryItem (lua_State* L)
 		item.e = newe;
 		item.collectionID = collectionindex;
 		item.slot = slotindex;
+
+		if (item.e > 0)
+		{
+			if (!BindInventoryItemIdentity(item))
+			{
+				OutputDebugStringA(
+					"PERSISTENT INVENTORY: "
+					"Add item identity binding failed\n");
+			}
+		}
+
 		t.inventoryContainer[bothplayercontainersto].push_back(item);
+
+		DebugPersistentInventoryItem(
+			"Add", bothplayercontainersto, item);
 		// ensure activate and deactivate entity as it passes from player/hotkeys to shop/chest/etc
 		if (bothplayercontainersto == 0 || bothplayercontainersto == 1)
 			t.entityelement[item.e].active = 1;
