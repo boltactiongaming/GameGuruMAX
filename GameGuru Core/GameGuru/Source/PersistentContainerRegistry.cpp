@@ -5,6 +5,32 @@
 PersistentContainerRegistry
 g_persistentContainerRegistry;
 
+GUID g_persistentPlayerGUID = {};
+GUID g_persistentProjectGUID = {};
+
+bool InitializePersistentContainerOwners()
+{
+    GUID playerGUID = g_persistentPlayerGUID;
+    GUID projectGUID = g_persistentProjectGUID;
+
+    if (!EnsurePersistentGUID(playerGUID))
+        return false;
+
+    if (!EnsurePersistentGUID(projectGUID))
+        return false;
+
+    g_persistentPlayerGUID = playerGUID;
+    g_persistentProjectGUID = projectGUID;
+
+    return true;
+}
+
+void ClearPersistentContainerOwners()
+{
+    g_persistentPlayerGUID = GUID{};
+    g_persistentProjectGUID = GUID{};
+}
+
 std::string PersistentContainerRegistry::NormalizeName(
     const std::string& name)
 {
@@ -531,3 +557,76 @@ bool RunPersistentContainerRegistrySelfTest()
 
     return true;
 }
+
+static std::unordered_map<int, GUID>
+g_runtimeContainerBindings;
+
+bool BindRuntimeInventoryContainer(
+    int runtimeIndex,
+    ContainerScope scope,
+    const GUID& ownerGUID,
+    const std::string& name)
+{
+    if (runtimeIndex < 0)
+        return false;
+
+    // An already-bound index must not silently change identity.
+    auto existing = g_runtimeContainerBindings.find(
+        runtimeIndex);
+
+    if (existing != g_runtimeContainerBindings.end())
+    {
+        const auto* container =
+            g_persistentContainerRegistry.FindByOwner(
+                scope,
+                ownerGUID,
+                name);
+
+        return container &&
+            IsEqualGUID(
+                existing->second,
+                container->containerGUID);
+    }
+
+    GUID containerGUID = {};
+
+    if (!g_persistentContainerRegistry.ResolveOrCreate(
+        scope,
+        ownerGUID,
+        name,
+        containerGUID))
+    {
+        return false;
+    }
+
+    // Prevent two runtime indices from claiming
+    // the same logical container.
+    for (const auto& binding : g_runtimeContainerBindings)
+    {
+        if (IsEqualGUID(binding.second, containerGUID))
+            return false;
+    }
+
+    g_runtimeContainerBindings.emplace(
+        runtimeIndex,
+        containerGUID);
+
+    return true;
+}
+
+GUID GetRuntimeInventoryContainerGUID(
+    int runtimeIndex)
+{
+    auto it = g_runtimeContainerBindings.find(
+        runtimeIndex);
+
+    if (it == g_runtimeContainerBindings.end())
+        return GUID{};
+
+    return it->second;
+}
+
+void ClearRuntimeInventoryContainerBindings()
+{
+    g_runtimeContainerBindings.clear();
+}   

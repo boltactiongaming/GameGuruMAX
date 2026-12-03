@@ -22,8 +22,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+// Persistent GUID addons
 #include "M-RPG.h"
 #include "PersistentGUID.h"
+#include "PersistentContainerRegistry.h"
 
 // DarkLUA needs access to the T global (but could be in two locations)
 #include "..\..\..\..\GameGuru\Include\gameguru.h"
@@ -9023,6 +9025,8 @@ int DeleteAllInventoryContainers (lua_State* L)
 		t.inventoryContainer[c].clear();
 	}
 	t.inventoryContainers.clear();
+	ClearRuntimeInventoryContainerBindings();
+
 	return 0;
 }
 int AddInventoryItem (lua_State* L)

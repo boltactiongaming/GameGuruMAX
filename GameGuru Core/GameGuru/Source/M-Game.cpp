@@ -2978,7 +2978,16 @@ bool game_masterroot_levelloop_initcode(int iUseVRTest)
 {
 	// Initialize persistent item state for a new game session.
 	g_persistentItemRegistry.Clear();
+	ClearRuntimeInventoryContainerBindings();
 	g_persistentContainerRegistry.Clear();
+
+	ClearPersistentContainerOwners();
+
+	if (!InitializePersistentContainerOwners())
+	{
+		OutputDebugStringA(
+			"PERSISTENT CONTAINERS: Owner initialization failed\n");
+	}
 
 	// first hide rendering of 3D while we set up
 	SyncMaskOverride ( 0 );
@@ -4246,7 +4255,10 @@ void game_freegame ( void )
 {
 	// Release persistent item state at game-session termination.
 	g_persistentItemRegistry.Clear();
+	ClearRuntimeInventoryContainerBindings();
 	g_persistentContainerRegistry.Clear();
+
+	ClearPersistentContainerOwners();
 
 	// Ensure we are switched back to full res
 	t.bHiResMode = true;

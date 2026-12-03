@@ -85,5 +85,22 @@ private:
     > m_ownerIndex;
 };
 
+bool BindRuntimeInventoryContainer(
+    int runtimeIndex,
+    ContainerScope scope,
+    const GUID& ownerGUID,
+    const std::string& name);
+
+GUID GetRuntimeInventoryContainerGUID(
+    int runtimeIndex);
+
+void ClearRuntimeInventoryContainerBindings();
+
 extern PersistentContainerRegistry
 g_persistentContainerRegistry;
+
+extern GUID g_persistentPlayerGUID;
+extern GUID g_persistentProjectGUID;
+
+bool InitializePersistentContainerOwners();
+void ClearPersistentContainerOwners();
