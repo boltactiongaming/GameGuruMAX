@@ -60,6 +60,10 @@ int g_iActivelyUsingVRNow = 0;
 int g_iInGameMenuState = 0;
 extern Master master;
 bool g_bResetHasForLevelGeneration = false;
+// True during the initial level preparation of a game session.
+// Note for Lee: t.game.levelplrstatsetup = 0 is explicitly reset during level prep despite comments to opposite
+// I didn't want to cause regressive bugs, so I just added my own global to track
+bool g_bPersistentInitialLevelSetup = false;
 
 // 
 //  Game Module to manage all game flow
@@ -1314,6 +1318,9 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 	void printscreenprompt(char*);
 	printscreenprompt(pProgressStr);
 	game_preparelevel_finally ( );
+
+	// Subsequent level preparations are not initial session setup.
+	g_bPersistentInitialLevelSetup = false;
 
 	//PE: Disable collision.
 	for (t.e = 1; t.e <= g.entityelementlist; t.e++)
@@ -2976,6 +2983,7 @@ void game_masterroot_gameloop_afterloopcode(int iUseVRTest)
 
 bool game_masterroot_levelloop_initcode(int iUseVRTest)
 {
+	g_bPersistentInitialLevelSetup = true; //See header for details
 	// Initialize persistent item state for a new game session.
 	g_persistentItemRegistry.Clear();
 	ClearRuntimeInventoryContainerBindings();
@@ -4253,6 +4261,7 @@ void game_init ( void )
 
 void game_freegame ( void )
 {
+	g_bPersistentInitialLevelSetup = false; //See header for details
 	// Release persistent item state at game-session termination.
 	g_persistentItemRegistry.Clear();
 	ClearRuntimeInventoryContainerBindings();

@@ -1256,7 +1256,9 @@ static int LUA_GETTOP(lua_State* L)
 		 " | Slot=" +
 		 std::to_string(item.slot) +
 		 " | GUID=" +
-		 PersistentGUIDToString(item.persistentGUID) +
+		 (IsPersistentGUIDEmpty(item.persistentGUID)
+			 ? std::string("<unbound>")
+			 : PersistentGUIDToString(item.persistentGUID)) +
 		 "\n";
 
 	 OutputDebugStringA(message.c_str());
