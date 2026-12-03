@@ -3,6 +3,7 @@
 --
 cursorControl = require "scriptbank\\huds\\cursorcontrol"
 local U = require "scriptbank\\utillib"
+local shopStock = require "scriptbank\\dungeoneer_shop_stock"
 
 g_liveHudScreen = 0
 g_CraftingClass = ""
@@ -24,7 +25,10 @@ hud0_pulledoutofslotfromX = 0
 hud0_pulledoutofslotfromY = 0
 
 hud0_freezeforpointer = 0
-
+-- Dungeoneer Addition
+local hud0_armor_slots = { [1]="head", [4]="chest", [6]="hands", [8]="offhand", [10]="legs", [13]="feet" }		
+local dungeoneer_hud_safe = false	  
+																										  
 hud0_updatePlayerLimits = 0
 
 hud0_playercontainer_screenID = 0
@@ -77,6 +81,7 @@ hud0_quest_image = {}
 hud0_buttonPressed = 0
 
 function hud0.init()
+ shopStock.resetSession()
  -- initialise all globals
  InitScreen("HUD0")
  -- create resources for HUD
@@ -161,11 +166,53 @@ function hud0.refreshHUD()
 				local inventorycontainer = panelname
 				local thisitemindexoffset = 0
 				local itemcount = totalinrow*totalincolumn
+				-- DUNGEONEER CUSTOM INVENTORY CODE
+				--[[
 				if panelname == "inventory:player" then 
 					playercontainer = 1 
 					thisitemindexoffset = hud0_itemindexscrolloffset
 					if hud0_itemindexmaxslotused > itemcount then itemcount = hud0_itemindexmaxslotused end
+				elseif panelname == "inventory:hotkeys" then playercontainer = 2
+				elseif panelname == "inventory:container" then playercontainer = 3 inventorycontainer = "inventory:"..g_UserGlobalContainer
+				elseif panelname == "inventory:armor" or panelname == "inventory:magic" or panelname == "inventory:clothing" or panelname == "inventory:light" then
+					playercontainer = 4 
+					inventorycontainer = panelname
+					MakeInventoryContainer(inventorycontainer)
+				end]]--
+				
+				-- =========================================================================
+				-- TARGETED SAFETY GATE FOR DUNGEONEER PANELS
+				-- Keep standard blocks running natively, only guard the auxiliary allocations
+				-- =========================================================================
+				if panelname == "inventory:player" then 
+					playercontainer = 1 
+					thisitemindexoffset = hud0_itemindexscrolloffset
+					if hud0_itemindexmaxslotused > itemcount then itemcount = hud0_itemindexmaxslotused end
+					
+					elseif panelname == "inventory:hotkeys" then 
+					playercontainer = 2
+					
+					elseif panelname == "inventory:container" then 
+					playercontainer = 3 
+					inventorycontainer = "inventory:"..g_UserGlobalContainer
+    
+				elseif panelname == "inventory:armor" or panelname == "inventory:magic" or panelname == "inventory:clothing" or panelname == "inventory:light" then
+					-- ONLY wrap the container registration in a protected call
+					local container_exists, _ = pcall(function()
+						MakeInventoryContainer(panelname)
+					end)
+
+					if container_exists then
+						playercontainer = 4 
+						inventorycontainer = panelname
+					else
+						-- If the map doesn't support this panel, abort this iteration 
+						-- but keep the main loop running for the player inventory!
+						playercontainer = 0
+					end
 				end
+				
+				-----------------------------------------
 				if panelname == "inventory:hotkeys" then playercontainer = 2 end
 				if panelname == "inventory:container" then playercontainer = 3 inventorycontainer = "inventory:"..g_UserGlobalContainer end
 				if playercontainer > 0 then
@@ -189,6 +236,13 @@ function hud0.refreshHUD()
 						local tcollectione = GetInventoryItemID(inventorycontainer,tinventoryindex)
 						local tslotindex = GetInventoryItemSlot(inventorycontainer,tinventoryindex)
 						local titemimg = GetCollectionItemAttribute(tcollectionindex,"image")
+						--local modglob = ""
+						-- Dungeoneer Specific variable
+						--local wvar = GetCollectionItemAttribute(tcollectionindex,"weight")						
+						--local wtotal = _G["g_UserGlobal['".."CarryCurrent".."']"]
+						--modglob = "CarryCurrent" _G["g_UserGlobal['"..modglob.."']"] = wtotal + wvar
+						--_G["g_UserGlobal['".."CarryCurrent".."']"] = wtotal
+						--PromptDuration("DEBUG WVAR : " ..tostring(wvar) .. " WTOTAL: " .. tostring(wtotal),  3000)
 						if string.len(titemimg) > 0 then
 							for findifexist = 0, itemcount, 1 do
 								if findifexist == tslotindex and hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][gridi][findifexist] == tcollectionindex and hud0_playercontainer_e[hud0_playercontainer_screenID][gridi][findifexist] == tcollectione then
@@ -242,11 +296,135 @@ function hud0.refreshHUD()
 	if interestingtodebug > "" then PromptDuration("refreshHUD:"..interestingtodebug,4000) end
 end
 
+
+function hud0.processGearValidation(panelTo, collectionIndex, slotIndex)
+	-- Dungeoneer function 
+    if panelTo == "inventory:light" then
+        return slotIndex == 0
+            and collectionIndex ~= nil and collectionIndex > 0
+            and GetInventoryQuantity("inventory:light") == 0
+            and GetCollectionItemAttribute(collectionIndex, "type") == "light"
+            and GetCollectionItemAttribute(collectionIndex, "location") == "light"
+    end
+
+    if panelTo == "inventory:clothing" then
+        return slotIndex == 0
+            and collectionIndex ~= nil and collectionIndex > 0
+            and GetInventoryQuantity("inventory:clothing") == 0
+            and GetCollectionItemAttribute(collectionIndex, "type") == "clothing"
+            and GetCollectionItemAttribute(collectionIndex, "location") == "outfit"
+    end
+
+    if collectionIndex == nil or collectionIndex == -1 then return true end
+    
+    local itemType = GetCollectionItemAttribute(collectionIndex, "type")
+	local itemLocation = GetCollectionItemAttribute(collectionIndex, "location")
+    
+    -- Armor Logic
+    if panelTo == "inventory:armor" then
+        local requiredLoc = hud0_armor_slots[slotIndex]
+        if itemLocation ~= requiredLoc then
+            Prompt("This item belongs in the " .. tostring(requiredLoc) .. " slot!")
+            return false
+        end
+    end
+    
+    -- Future: Magic Logic
+    if panelTo == "inventory:magic" then
+        if itemType ~= "spell" and itemType ~= "scroll" then 
+            Prompt("Only magic items can go here!")
+            return false 
+        end
+    end
+
+    return true
+end
+
+-- Player-owned containers that contribute to carry weight.
+local carryContainers = {
+    "inventory:player", "inventory:hotkeys", "inventory:armor",
+    "inventory:clothing", "inventory:magic", "inventory:light"
+}
+local lastGearCounts = {}
+local lastEquipmentSignature = nil
+local armorContainers = { "inventory:armor", "inventory:clothing" }
+
+-- Detect replacements even if the number of equipped items does not change.
+-- Only inspect the small equipment panels; full stat totals are rebuilt on change.
+local signatureContainers = { "inventory:armor", "inventory:clothing", "inventory:light" }
+local function equipmentSignature()
+    local parts = {}
+    for _, container in ipairs(signatureContainers) do
+        parts[#parts + 1] = container
+        for i = 1, GetInventoryQuantity(container) do
+            parts[#parts + 1] = tostring(GetInventoryItem(container, i))
+                .. ":" .. tostring(GetInventoryItemSlot(container, i))
+        end
+    end
+    return table.concat(parts, "|")
+end
+
+function hud0.refreshinventory()
+    local totalWeight, totalWarmth = 0, 0
+    for _, container in ipairs(carryContainers) do
+        local contributesWarmth = container == "inventory:armor" or container == "inventory:clothing"
+        local qty = GetInventoryQuantity(container)
+        for i = 1, qty do
+            local collectionIndex = GetInventoryItem(container, i)
+            if collectionIndex and collectionIndex > 0 then
+                totalWeight = totalWeight + (tonumber(GetCollectionItemAttribute(collectionIndex, "weight")) or 0)
+                if contributesWarmth then
+                    totalWarmth = totalWarmth + (tonumber(GetCollectionItemAttribute(collectionIndex, "thermalvalue")) or 0)
+                end
+            end
+        end
+    end
+
+    if _G.g_UserGlobal then
+        _G["g_UserGlobal['CarryCurrent']"] = totalWeight
+        _G["g_UserGlobal['pWarmth']"] = totalWarmth
+    end
+end
+
+function hud0.updateArmorStats()
+    local totalAbsorb, totalMitigation, totalToughness = 0, 0, 0
+    for _, container in ipairs(armorContainers) do
+        for i = 1, GetInventoryQuantity(container) do
+            local index = GetInventoryItem(container, i)
+            if index and index > 0 then
+                totalAbsorb = totalAbsorb + math.max(0, tonumber(GetCollectionItemAttribute(index, "absorb")) or 0)
+                totalMitigation = totalMitigation + math.max(0, tonumber(GetCollectionItemAttribute(index, "armorvalue")) or 0)
+                -- Legacy display metadata only. Durability does not affect protection.
+                totalToughness = totalToughness + math.max(0, tonumber(GetCollectionItemAttribute(index, "durability")) or 0)
+            end
+        end
+    end
+    local signature = equipmentSignature()
+    if type(g_ArmorState) ~= "table" then
+        g_ArmorState = { signature = "", toughness_cur = 0, toughness_max = 100,
+            wasEquipped = false, pieces = {} }
+    end
+    if g_ArmorState.signature ~= signature then
+        g_ArmorState.toughness_cur = totalToughness
+    else
+        g_ArmorState.toughness_cur = math.min(tonumber(g_ArmorState.toughness_cur) or 0, totalToughness)
+    end
+    g_ArmorState.signature = signature
+    g_ArmorState.toughness_max = 100 -- retained for legacy consumers, not damage scaling
+    _G["g_UserGlobal['PlayerArmorAbsorb']"] = totalAbsorb
+    _G["g_UserGlobal['PlayerArmorMitigation']"] = totalMitigation
+    _G["g_UserGlobal['MyArmourToughness']"] = totalToughness
+    _G["g_UserGlobal['ArmourHash']"] = signature
+end
+
 function hud0.main()
+ if not IsPlayerInGame() then shopStock.pause() end
 
  -- trigger creation of all chests and containers each time enter new level (so can be populated)
  if g_gameloop_AnotherInit == 1 then
 	hud0_populateallcontainers = 1
+	lastGearCounts = {}
+    lastEquipmentSignature = nil
 	g_gameloop_AnotherInit = 0
  end
 
@@ -263,6 +441,7 @@ function hud0.main()
 
  -- This section controls which HUD screens are shown to the player whilst in-game (not paused or in a menu screen)
  if IsPlayerInGame() then
+  shopStock.tick()
 
   if hud0_populateallcontainers == 0 then  
     if g_UserGlobalContainer ~= "" then
@@ -286,14 +465,26 @@ function hud0.main()
 			else
 				tcontainername = tcontainernameunparsed
 			end
-			local tcontainerfullname = "inventory:"
+			--[[local tcontainerfullname = "inventory:"
 			tcontainerfullname = tcontainerfullname .. tcontainername
-			MakeInventoryContainer(tcontainerfullname)
+			MakeInventoryContainer(tcontainerfullname)]]--
+			-- Ignore unassigned container attributes.
+			local normalizedname = tcontainername:match("^%s*(.-)%s*$")
+
+			if normalizedname ~= "" and
+			   normalizedname:lower() ~= "none" then
+
+				local tcontainerfullname = "inventory:" .. tcontainername
+				MakeInventoryContainer(tcontainerfullname)
+			end
 		end
 		hud0_populateallcontainersfilled[tcollectionindex] = 0
 	end
 	hud0_populateallcontainers = 0
  end
+  if hud0_populateallcontainers == 2 and shopStock.open(hud0_populateallcontainersfillshop) then
+      hud0_populateallcontainers = 0
+  else
  if hud0_populateallcontainers == 2 and hud0_populateallcontainersfillshop ~= "" then 
 	-- fill shop items from collection for this level
 	local tcollectionmax = GetCollectionItemQuantity()
@@ -307,7 +498,7 @@ function hud0.main()
 				if i ~= nil then
 					tcontainername = string.sub(tcontainernameunparsed,1,i-1)
 					local qty = string.sub(tcontainernameunparsed,i+1,-1)
-					applyqty = tonumber(tqty)
+					applyqty = tonumber(qty) or -1
 				else
 					tcontainername = tcontainernameunparsed
 				end
@@ -343,6 +534,8 @@ function hud0.main()
 	hud0_populateallcontainers = 0
   end
  
+  end
+
   -- Some screens can be toggled on/off with a key press, if the required key press is detected then that screen will be set to the current screen and appear in-game
   CheckScreenToggles()
   
@@ -353,16 +546,34 @@ function hud0.main()
 	hud0_playercontainer_screenID = 0
   end
   
+  shopStock.view(g_UserGlobalContainer, GetCurrentScreen())
+
   -- detect any inventory changes
   local tinventory0qty = GetInventoryQuantity("inventory:player")
   local tinventory1qty = GetInventoryQuantity("inventory:hotkeys")
-  if tinventory0qty ~= hud0_lastgoodplayerinventory0qty[hud0_playercontainer_screenID] or tinventory1qty ~= hud0_lastgoodplayerinventory1qty[hud0_playercontainer_screenID] or g_UserGlobalContainerRefresh == 1 then
+  local refreshRequested = tinventory0qty ~= hud0_lastgoodplayerinventory0qty[hud0_playercontainer_screenID]
+    or tinventory1qty ~= hud0_lastgoodplayerinventory1qty[hud0_playercontainer_screenID]
+    or g_UserGlobalContainerRefresh == 1
+  local gearCountChanged = false
+  for i = 3, #carryContainers do
+    local count = GetInventoryQuantity(carryContainers[i])
+    if lastGearCounts[i] ~= count then
+      lastGearCounts[i] = count
+      gearCountChanged = true
+    end
+  end
+  local currentEquipmentSignature = equipmentSignature()
+  local equipmentChanged = currentEquipmentSignature ~= lastEquipmentSignature
+  if refreshRequested or gearCountChanged or equipmentChanged then
 	hud0_lastgoodplayerinventory0qty[hud0_playercontainer_screenID] = tinventory0qty
 	hud0_lastgoodplayerinventory1qty[hud0_playercontainer_screenID] = tinventory1qty
 	hud0.refreshHUD()
 	hud0_gridSelected = 0
 	hud0_gridSelectedIndex = -1
 	g_UserGlobalContainerRefresh = 0
+	hud0.refreshinventory()
+    hud0.updateArmorStats()
+    lastEquipmentSignature = currentEquipmentSignature
   end
 
   -- flag mouse pointer drawing below
@@ -603,7 +814,14 @@ function hud0.main()
 												end
 											end
 										end	
-										
+										-- Dungeoneer code for canceling inventory stuff. might need ifcancelmove=0
+										if panelnameTo == "inventory:armor" or panelnameTo == "inventory:magic" or panelnameTo == "inventory:clothing" or panelnameTo == "inventory:light" then
+											local findcollectionindex = hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
+											if not hud0.processGearValidation(panelnameTo, findcollectionindex, placedatitemindex) then
+												cancelmove = 1
+												Prompt("That item does not fit in this slot!")
+											end
+										end
 										-- shuffled inside hotkey, handle weapons
 										if cancelmove == 0 and (panelnameFrom == "inventory:hotkeys" or panelnameTo == "inventory:hotkeys") then
 											local panelname = panelnameFrom
@@ -650,7 +868,13 @@ function hud0.main()
 												local inventorycontainerTo = panelnameTo
 												if inventorycontainerFrom == "inventory:container" then inventorycontainerFrom = "inventory:"..g_UserGlobalContainer end
 												if inventorycontainerTo == "inventory:container" then inventorycontainerTo = "inventory:"..g_UserGlobalContainer end
-												MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex)
+												-- Restored collection-only items have entity ID zero. Identify
+                                                -- them by collection ID, just as the shop transfer path does.
+                                                if entityindex ~= nil and entityindex > 0 then
+                                                    MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex)
+                                                else
+                                                    MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,collectionindex,0,placedatitemindex)
+                                                end
 												g_UserGlobalContainerRefresh = 1
 											else
 												-- add to new location as we removed it above
@@ -1131,6 +1355,13 @@ function hud0.main()
 												SetEntityCollected(entityindex,0,0)
 												ResetPosition(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
 												Show(entityindex)
+
+												-- Synchronize genuine non-resource world drops.
+												if GetEntityCollectable(entityindex) ~= 2 then
+													if CommitPersistentItemDrop ~= nil then
+														CommitPersistentItemDrop(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
+													end
+												end
 											end
 										end
 									end
@@ -1223,6 +1454,7 @@ function hud0.main()
 												end
 												g_UserGlobalContainerRefresh = 1
 											end
+                                        shopStock.capture("inventory:" .. g_UserGlobalContainer)
 										end
 									end
 									break
@@ -1766,35 +1998,109 @@ function hud0.main()
 	hud0_mapView_ImageY = hud0_mapView_WindowY - ((hud0_mapView_ImageH-hud0_mapView_WindowH)/2) - hud0_mapView_ScrollY
    end
   end
-	
+
+
+
+--[[
+DUNGEONEER RPG MODIFIED STATS
+Strength --> Carry capacity = 10% / point 
+Body --> 100 hp / point
+     --> exhaustion + 8% / point 
+Int --> Mana max 
+Dex --> Stamina Max
+
+Additional code:
+Added max level check. 
+
+]]--	
   -- handle any adjustments to player limits and maximums	
+--  local localmaxlevel = _G["g_UserGlobal['".."MaxLevel".."']"]
+  local currentplayerlevel = 1 if _G["g_UserGlobal['".."MyPlayerLevel".."']"] ~= nil then currentplayerlevel = _G["g_UserGlobal['".."MyPlayerLevel".."']"] end
+	if currentplayerlevel < 1 then currentplayerlevel = 1 end
+  local localmaxlevel = _G["g_UserGlobal['".."MaxLevel".."']"] or 0
   if hud0_updatePlayerLimits == 1 then
-	-- these can be amended via custom scripts for more sophisticated mechanics
-	local modifyglobal = ""
-	-- strength increases max health
-	local newhealthmax = 0
-	if _G["g_UserGlobal['".."MyHealthInitial".."']"] ~= nil then
-		local currentstrength = 0 if _G["g_UserGlobal['".."MyStrength".."']"] ~= nil then currentstrength = _G["g_UserGlobal['".."MyStrength".."']"] end
-		local initialhealthmax = _G["g_UserGlobal['".."MyHealthInitial".."']"]
-		newhealthmax = initialhealthmax + (currentstrength*100)
-	else
-		newhealthmax = g_PlayerStartStrength
-	end
-	SetGamePlayerControlStartStrength(newhealthmax)
-	g_gameloop_StartHealth = newhealthmax
-	-- intelligence increases max mana
-	if _G["g_UserGlobal['".."MyManaInitial".."']"] ~= nil then 
-		local currentintelligence = 0 if _G["g_UserGlobal['".."MyIntelligence".."']"] ~= nil then currentintelligence = _G["g_UserGlobal['".."MyIntelligence".."']"] end
-		local initialmanamax = _G["g_UserGlobal['".."MyManaInitial".."']"]
-		modifyglobal = "MyManaMax" _G["g_UserGlobal['"..modifyglobal.."']"] = initialmanamax + (currentintelligence*100)
-	end
-	-- dexterity increases stamina
-	if _G["g_UserGlobal['".."MyStaminaInitial".."']"] ~= nil then
-		local currentdexterity = 0 if _G["g_UserGlobal['".."MyDexterity".."']"] ~= nil then currentdexterity = _G["g_UserGlobal['".."MyDexterity".."']"] end
-		local initialstaminamax = _G["g_UserGlobal['".."MyStaminaInitial".."']"]
-		modifyglobal = "MyStaminaMax" _G["g_UserGlobal['"..modifyglobal.."']"] = initialstaminamax + (currentdexterity*100)
-	end
+  	if currentplayerlevel < localmaxlevel then 
+	--PromptDuration("DEBUG: " .. drawMousePointer, 3000)
+		local modifyglobal = "" -- Generic global modification variable used as needed. 
+		local modifyglobal2 = ""
+		local modifyglobal3 = ""
+		local modifyglobal4 = "" 
+		local modifyglobal5 = "" -- for futureproofing 
+		local newhealthmax = 0
+		-- Body score controls Health now 
+		-- Body should add 100 hp per level of Bod Score or less. 
+		-- Exhaustion, + 8% per level up to 40% increase in total exhaustion. 
+		-- Resistance to toxins: 10% per level up to 50%. 
+		
+		if _G["g_UserGlobal['".."MyHealthInitial".."']"] ~= nil then
+			local currentbody = 0 if _G["g_UserGlobal['".."MyBody".."']"] ~= nil then currentbody = _G["g_UserGlobal['".."MyBody".."']"] end
+			local initialhealthmax = _G["g_UserGlobal['".."MyHealthInitial".."']"]
+			local initialex = _G["g_UserGlobal['".."InitialExhaustion".."']"]
+			newhealthmax = initialhealthmax + (currentbody*100)
+			modifyglobal = "MaxExhaustion" _G["g_UserGlobal['"..modifyglobal.."']"] = initialex + (currentbody * 8)
+			modifyglobal2 = "ToxDmgRes" _G["g_UserGlobal['"..modifyglobal2.."']"] = currentbody * 10 
+		else
+			newhealthmax = g_PlayerStartStrength
+		end
+		SetGamePlayerControlStartStrength(newhealthmax)
+		g_gameloop_StartHealth = newhealthmax
+
+		-- Strength modified to change carry capacity
+		-- Melee Damage = Strength*10 / 100 + 1 (to make a modifier of up to 1.5)
+		-- General damage resistance = 1+((strength*2)/100) (up to 10%)
+		-- Athletic Feats - hard threshhold, checked by other code. 
+		if _G["g_UserGlobal['".."InitialCarryMax".."']"] ~= nil then 
+			local currentstrength = 0 if _G["g_UserGlobal['".."MyStrength".."']"] ~= nil then currentstrength = _G["g_UserGlobal['".."MyStrength".."']"] end
+			local initialcarrymax = _G["g_UserGlobal['".."InitialCarryMax".."']"]
+			modifyglobal = "CarrySoftMax" _G["g_UserGlobal['"..modifyglobal.."']"] = initialcarrymax + (currentstrength * 10)
+			modifyglobal2 = "CarryMax" _G["g_UserGlobal['"..modifyglobal2.."']"] = (initialcarrymax + (currentstrength * 10))*1.4
+			modifyglobal3 = "MelDmgMod" _G["g_UserGlobal['"..modifyglobal3.."']"] = (currentstrength * 10) / 100 + 1
+			--[[ simple validation of percentage
+			local testnum = 0 
+			testnum = (currentstrength * 10) / 100 + 1
+			Prompt(tostring(testnum))]]--
+			modifyglobal4 = "GenDmgRes" _G["g_UserGlobal['"..modifyglobal4.."']"] = currentstrength * 2 
+			
+		end	
+		-- intelligence increases max mana
+		-- +0-25% exp 
+		-- Magic power 0-25%
+		-- intellectual feats - hard threshhold checked by other code 
+		if _G["g_UserGlobal['".."MyManaInitial".."']"] ~= nil then 
+			local currentintelligence = 0 if _G["g_UserGlobal['".."MyIntelligence".."']"] ~= nil then currentintelligence = _G["g_UserGlobal['".."MyIntelligence".."']"] end
+			local initialmanamax = _G["g_UserGlobal['".."MyManaInitial".."']"]
+			modifyglobal = "MyManaMax" _G["g_UserGlobal['"..modifyglobal.."']"] = initialmanamax + (currentintelligence*100)
+			modifyglobal2 = "MagDmgMod" _G["g_UserGlobal['"..modifyglobal2.."']"] = (currentintelligence * 5) / 100 + 1
+			modifyglobal3 = "ExpBonus" _G["g_UserGlobal['"..modifyglobal3.."']"] = currentintelligence*5
+		end
+		-- dexterity increases stamina
+		-- future: increase movement speed by 0-10%
+		-- increase damage with ranged weapons 
+		-- dexterity feats checked in other code (lockpicking, traps, etc)
+		if _G["g_UserGlobal['".."MyStaminaInitial".."']"] ~= nil then
+			local currentdexterity = 0 if _G["g_UserGlobal['".."MyDexterity".."']"] ~= nil then currentdexterity = _G["g_UserGlobal['".."MyDexterity".."']"] end
+			local initialstaminamax = _G["g_UserGlobal['".."MyStaminaInitial".."']"]
+			-- Stamina maximum is synchronized below, including at the level cap.
+			modifyglobal2 = "MoveSpeedBonus" _G["g_UserGlobal['"..modifyglobal2.."']"] = currentdexterity * 2 
+			modifyglobal3 = "RngDmgMod" _G["g_UserGlobal['"..modifyglobal3.."']"] = (currentdexterity * 5) / 100 + 1
+			
+		end 
+--	else
+--		PromptDuration("DEBUG2: ", 3000)
+	end	
   end
+
+
+  -- Keep stamina limits valid even at the level cap. Preserve the filled
+  -- percentage on stat changes; never refill on ordinary HUD refreshes.
+  local staminaInitial = tonumber(_G["g_UserGlobal['MyStaminaInitial']"])
+  if staminaInitial ~= nil then
+      local staminaDex = math.max(0, math.min(5, tonumber(_G["g_UserGlobal['MyDexterity']"]) or 0))
+      local staminaModule = require "scriptbank\\gameplayerspeed"
+      staminaModule.syncmaximum(staminaInitial + staminaDex * 45)
+  end
+
+
 
   -- draw mouse pointer last
   if drawMousePointer == 1 then
@@ -1827,7 +2133,7 @@ function hud0.main()
   _G["g_UserGlobal['".."MyMana".."']"] = currentmana
   
   -- handle awarding of XP points
-  local maximumXP = 0 if _G["g_UserGlobal['".."MyXPMax".."']"] ~= nil then maximumXP = _G["g_UserGlobal['".."MyXPMax".."']"] end
+  --[[local maximumXP = 0 if _G["g_UserGlobal['".."MyXPMax".."']"] ~= nil then maximumXP = _G["g_UserGlobal['".."MyXPMax".."']"] end
   if maximumXP > 0 then
 	local currentXP = 0
 	if _G["g_UserGlobal['".."MyXP".."']"] ~= nil then currentXP = _G["g_UserGlobal['".."MyXP".."']"] end
@@ -1860,9 +2166,112 @@ function hud0.main()
 		maximumXP = playerlevel * 500
 	end
 	modifyglobal = "MyXP" _G["g_UserGlobal['"..modifyglobal.."']"] = currentXP
-	modifyglobal = "MyXPMax" _G["g_UserGlobal['"..modifyglobal.."']"] = maximumXP
-  end
+	--modifyglobal = "MyXPMax" _G["g_UserGlobal['"..modifyglobal.."']"] = maximumXP	
+	--DUNGEONEER MODIFICATION 
+	local currint = 0 if _G["g_UserGlobal['".."MyIntelligence".."']"] ~= nil then currentintelligence = _G["g_UserGlobal['".."MyIntelligence".."']"] end
+  	local newXP = maximumXP
+	currint = _G["g_UserGlobal['".."MyIntelligence".."']"]
+	newXP = maximumXP * (1 - (currint * .01))
+	if newXP >= (_G["g_UserGlobal['".."MyXPMax".."']"]  * (1 - (currint * .01))) then
+		maximumXP = newXP 
+		modifyglobal = "MyXPMax" _G["g_UserGlobal['"..modifyglobal.."']"] = maximumXP
+	end 
+	PromptDuration("Debug MaximumXP: " .. tostring(maximumXP) .. " currint: " .. tostring(currint) .. " _G " .. tostring(_G["g_UserGlobal['".."MyXPMax".."']"] ),3000)
+	]]--
+	-- 1. Initial Load of Global Variables
+	local maximumXP = 0 
+	if _G["g_UserGlobal['".."MyXPMax".."']"] ~= nil then 
+		maximumXP = _G["g_UserGlobal['".."MyXPMax".."']"] 
+	end	
+
+	local playerlevel = 1 
+	if _G["g_UserGlobal['".."MyPlayerLevel".."']"] ~= nil then 
+		playerlevel = _G["g_UserGlobal['".."MyPlayerLevel".."']"] 
+	end
+
+	local currentXP = 0
+	if _G["g_UserGlobal['".."MyXP".."']"] ~= nil then 
+		currentXP = _G["g_UserGlobal['".."MyXP".."']"] 
+	end
+
+	local currint = 0
+	if _G["g_UserGlobal['".."MyIntelligence".."']"] ~= nil then 
+		currint = _G["g_UserGlobal['".."MyIntelligence".."']"] 
+	end
+
+	-- 2. CORE LOGIC FIX: Determine the BASE (undiscounted) XP needed
+	-- This base value is always constant for the current level (e.g., Level 1 = 500, Level 2 = 1000)
+	--local BASE_maximumXP = playerlevel * 500
+	local BASE_maximumXP = playerlevel * (playerlevel * 500)
+
+	-- 3. Calculate the new MAXIMUM XP, always based on the BASE value
+	-- Assuming you meant 5% per INT point for 5 INT to be 25% (as per your example: 5 * 5% = 25%)
+	local discountRate = 0.05 -- Use 0.05 for 5% per point
+	local discountPercent = currint * discountRate
+	local new_calculated_maximumXP = BASE_maximumXP * (1 - discountPercent)
+
+	-- Safety minimum for XP
+	if new_calculated_maximumXP < 50 then 
+		new_calculated_maximumXP = 500 
+	end
+
+	-- 4. Update the stored maximumXP IF it's different from the calculated value
+	-- This prevents continuous saving if Intelligence hasn't changed.
+	if maximumXP ~= new_calculated_maximumXP then
+		maximumXP = new_calculated_maximumXP
+		_G["g_UserGlobal['".."MyXPMax".."']"] = maximumXP
+	end
+
+	-- 5. XP Gain Check (Only runs when an entity is destroyed)
+	local entitykilled = GetNearestEntityDestroyed(0)
+
+	if entitykilled > 0 then
+		local allegiance = GetEntityAllegiance(entitykilled) 
+		if allegiance == 0 then -- Enemy killed
+			local scoredXP = 25
+			currentXP = currentXP + scoredXP
+		end
+	end
+
+	-- 6. Level Up Check
+	if currentXP >= maximumXP then
+		-- levelling up!
+		triggerElementPrompt = "MyLevelUpText"
+		triggerElementPromptText = "YOU'VE LEVELLED UP!"
+		triggerElementPromptTimer = Timer()
+		if GetGlobalSoundExist(hud0_sounds_levelup) == 1 then PlayGlobalSound(hud0_sounds_levelup) end
+    
+		-- reset current XP (rollover excess XP)
+		currentXP = currentXP - maximumXP
+    
+		-- increase new points available
+		local pointavailable = 0 
+		if _G["g_UserGlobal['".."MyNewPoints".."']"] ~= nil then 
+			pointavailable = _G["g_UserGlobal['".."MyNewPoints".."']"] 
+		end
+		_G["g_UserGlobal['".."MyNewPoints".."']"] = pointavailable + 2
+    
+		-- increase player level and save
+		playerlevel = playerlevel + 1
+		_G["g_UserGlobal['".."MyPlayerLevel".."']"] = playerlevel
+    
+		-- IMPORTANT: Re-calculate the maximum XP immediately for the NEW level
+		-- This relies on the new playerlevel being updated above.
+		BASE_maximumXP = playerlevel * 500
+		discountPercent = currint * discountRate
+		maximumXP = BASE_maximumXP * (1 - discountPercent)
+		-- if maximumXP < 500 then maximumXP = 500 end 
+		-- Save the new, discounted maximum XP global value
+		_G["g_UserGlobal['".."MyXPMax".."']"] = maximumXP
+	end
+
+-- 7. Final Save of Current XP
+	_G["g_UserGlobal['".."MyXP".."']"] = currentXP
+
+	--PromptDuration("Debug MaximumXP: " .. tostring(maximumXP) .. " currint: " .. tostring(currint) .. " Saved Global: " .. tostring(_G["g_UserGlobal['".."MyXPMax".."']"] ),3000)
   
+  
+  -- ************************************************************
   -- handle any general element text work
   if triggerElementPrompt ~= nil then
 	local telementqty = GetScreenElementsType("user defined global text")
