@@ -8,6 +8,106 @@ g_persistentContainerRegistry;
 GUID g_persistentPlayerGUID = {};
 GUID g_persistentProjectGUID = {};
 
+// Session-wide ownership declarations.
+// Independent of runtime container indices.
+static std::unordered_map<std::string, ContainerScope>
+g_inventoryContainerScopes;
+
+static std::string NormalizeInventoryScopeName(
+    const std::string& name)
+{
+    std::string normalized = name;
+
+    for (char& c : normalized)
+    {
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    }
+
+    return normalized;
+}
+
+bool ResolveInventoryContainerScope(
+    const std::string& name,
+    bool hasExplicitScope,
+    ContainerScope requestedScope,
+    ContainerScope& resolvedScope)
+{
+    if (name.empty() ||
+        name.find('\0') != std::string::npos)
+    {
+        return false;
+    }
+
+    // Entity ownership requires an owner-aware runtime API.
+    // Do not expose it through the legacy name-based API yet.
+    if (hasExplicitScope &&
+        requestedScope != ContainerScope::Player &&
+        requestedScope != ContainerScope::Level &&
+        requestedScope != ContainerScope::Project)
+    {
+        return false;
+    }
+
+    const std::string key =
+        NormalizeInventoryScopeName(name);
+
+    // Native inventories always belong to the player.
+    if (key == "inventory:player" ||
+        key == "inventory:hotkeys")
+    {
+        resolvedScope = ContainerScope::Player;
+
+        return !hasExplicitScope ||
+            requestedScope == ContainerScope::Player;
+    }
+
+    // Reuse an existing ownership declaration.
+    auto existing = g_inventoryContainerScopes.find(key);
+
+    if (existing != g_inventoryContainerScopes.end())
+    {
+        resolvedScope = existing->second;
+
+        return !hasExplicitScope ||
+            requestedScope == resolvedScope;
+    }
+
+    // New names default to level ownership unless
+    // the developer explicitly requests another scope.
+    resolvedScope = hasExplicitScope
+        ? requestedScope
+        : ContainerScope::Level;
+
+    return true;
+}
+
+bool DeclareInventoryContainerScope(
+    const std::string& name,
+    ContainerScope scope)
+{
+    ContainerScope resolvedScope;
+
+    if (!ResolveInventoryContainerScope(
+        name,
+        true,
+        scope,
+        resolvedScope))
+    {
+        return false;
+    }
+
+    const std::string key =
+        NormalizeInventoryScopeName(name);
+
+    auto result = g_inventoryContainerScopes.emplace(
+        key,
+        resolvedScope);
+
+    return result.second ||
+        result.first->second == resolvedScope;
+}
+
 bool InitializePersistentContainerOwners()
 {
     GUID playerGUID = g_persistentPlayerGUID;
@@ -29,6 +129,9 @@ void ClearPersistentContainerOwners()
 {
     g_persistentPlayerGUID = GUID{};
     g_persistentProjectGUID = GUID{};
+
+    // Ownership declarations belong to the game session.
+    g_inventoryContainerScopes.clear();
 }
 
 std::string PersistentContainerRegistry::NormalizeName(

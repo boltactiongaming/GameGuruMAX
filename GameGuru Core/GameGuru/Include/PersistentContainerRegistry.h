@@ -104,3 +104,16 @@ extern GUID g_persistentProjectGUID;
 
 bool InitializePersistentContainerOwners();
 void ClearPersistentContainerOwners();
+
+// Resolve the declared ownership of a named inventory.
+// An omitted scope reuses the existing declaration.
+bool ResolveInventoryContainerScope(
+    const std::string& name,
+    bool hasExplicitScope,
+    ContainerScope requestedScope,
+    ContainerScope& resolvedScope);
+
+// Record ownership after successful container binding.
+bool DeclareInventoryContainerScope(
+    const std::string& name,
+    ContainerScope scope);

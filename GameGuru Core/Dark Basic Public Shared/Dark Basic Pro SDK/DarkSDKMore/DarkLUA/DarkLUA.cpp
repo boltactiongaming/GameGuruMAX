@@ -8630,11 +8630,14 @@ int MakeInventoryContainer(lua_State* L)
 	int containerindex = -1;
 
 	// Validate the supplied container name.
-	const char* requestedName = lua_tostring(L, 1);
+	size_t nameLength = 0;
+	const char* requestedName =
+		lua_tolstring(L, 1, &nameLength);
 
 	if (!requestedName ||
-		requestedName[0] == '\0' ||
-		strlen(requestedName) >= 512)
+		nameLength == 0 ||
+		nameLength >= 512 ||
+		strlen(requestedName) != nameLength)
 	{
 		lua_pushnumber(L, -1);
 		return 1;
@@ -8643,12 +8646,94 @@ int MakeInventoryContainer(lua_State* L)
 	char pNameOfInventory[512];
 	strcpy(pNameOfInventory, requestedName);
 
-	// Preserve existing case-insensitive lookup.
+	// --------------------------------------------------
+	// Persistent container ownership
+	// --------------------------------------------------
+
+	const bool hasExplicitScope =
+		lua_gettop(L) >= 2 && !lua_isnil(L, 2);
+
+	ContainerScope requestedScope =
+		ContainerScope::Level;
+
+	if (hasExplicitScope)
+	{
+		const char* scopeName = lua_tostring(L, 2);
+
+		if (scopeName &&
+			stricmp(scopeName, "player") == 0)
+		{
+			requestedScope = ContainerScope::Player;
+		}
+		else if (scopeName &&
+			stricmp(scopeName, "level") == 0)
+		{
+			requestedScope = ContainerScope::Level;
+		}
+		else if (scopeName &&
+			stricmp(scopeName, "project") == 0)
+		{
+			requestedScope = ContainerScope::Project;
+		}
+		else
+		{
+			OutputDebugStringA(
+				"PERSISTENT CONTAINERS: Invalid scope\n");
+
+			lua_pushnumber(L, -1);
+			return 1;
+		}
+	}
+
+	ContainerScope scope = ContainerScope::Level;
+
+	if (!ResolveInventoryContainerScope(
+		pNameOfInventory,
+		hasExplicitScope,
+		requestedScope,
+		scope))
+	{
+		std::string debug =
+			"PERSISTENT CONTAINERS: Ownership conflict for " +
+			std::string(pNameOfInventory) + "\n";
+
+		OutputDebugStringA(debug.c_str());
+
+		lua_pushnumber(L, -1);
+		return 1;
+	}
+
+	GUID ownerGUID = {};
+
+	switch (scope)
+	{
+	case ContainerScope::Player:
+		ownerGUID = g_persistentPlayerGUID;
+		break;
+
+	case ContainerScope::Project:
+		ownerGUID = g_persistentProjectGUID;
+		break;
+
+	case ContainerScope::Level:
+		ownerGUID = g_currentLevelGUID;
+		break;
+
+	default:
+		lua_pushnumber(L, -1);
+		return 1;
+	}
+
+	// --------------------------------------------------
+	// Existing runtime inventory creation
+	// --------------------------------------------------
+
 	containerindex = FindInventoryIndex(pNameOfInventory);
+
+	bool createdNewContainer = false;
 
 	if (containerindex == -1)
 	{
-		// Prevent access beyond the inventory array.
 		if (t.inventoryContainers.size() >=
 			MAX_INVENTORY_CONTAINERS)
 		{
@@ -8659,32 +8744,24 @@ int MakeInventoryContainer(lua_State* L)
 			return 1;
 		}
 
-		// Preserve existing container creation behavior.
 		t.inventoryContainers.push_back(pNameOfInventory);
 
 		containerindex =
 			static_cast<int>(t.inventoryContainers.size()) - 1;
 
 		t.inventoryContainer[containerindex].clear();
+
+		createdNewContainer = true;
 	}
 
-	// Resolve the persistent identity using the
-	// existing engine's container ownership conventions.
-	ContainerScope scope = ContainerScope::Level;
-	GUID ownerGUID = g_currentLevelGUID;
-
-	if (stricmp(pNameOfInventory, "inventory:player") == 0 ||
-		stricmp(pNameOfInventory, "inventory:hotkeys") == 0)
-	{
-		scope = ContainerScope::Player;
-		ownerGUID = g_persistentPlayerGUID;
-	}
+	// --------------------------------------------------
+	// Persistent identity binding
+	// --------------------------------------------------
 
 	const bool wasAlreadyBound =
 		!IsPersistentGUIDEmpty(
 			GetRuntimeInventoryContainerGUID(containerindex));
 
-	// Shadow-mode persistent identity binding.
 	if (!BindRuntimeInventoryContainer(
 		containerindex,
 		scope,
@@ -8696,10 +8773,41 @@ int MakeInventoryContainer(lua_State* L)
 			std::string(pNameOfInventory) + "\n";
 
 		OutputDebugStringA(debug.c_str());
+
+		// Explicit ownership requests must not report
+		// success if their persistent binding failed.
+		if (hasExplicitScope)
+		{
+			if (createdNewContainer)
+			{
+				t.inventoryContainer[containerindex].clear();
+				t.inventoryContainers.pop_back();
+			}
+
+			lua_pushnumber(L, -1);
+			return 1;
+		}
+
+		// Legacy calls retain existing runtime behavior
+		// while persistence remains in shadow mode.
+		lua_pushnumber(L, containerindex);
+		return 1;
 	}
-	else if (!wasAlreadyBound)
+
+	// Record ownership only after successful binding.
+	if (!DeclareInventoryContainerScope(
+		pNameOfInventory,
+		scope))
 	{
-		// Temporary diagnostic output.
+		OutputDebugStringA(
+			"PERSISTENT CONTAINERS: Declaration failed\n");
+
+		lua_pushnumber(L, -1);
+		return 1;
+	}
+
+	if (!wasAlreadyBound)
+	{
 		std::string debug =
 			"PERSISTENT CONTAINERS: Bound " +
 			std::string(pNameOfInventory) +
