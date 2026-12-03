@@ -1373,7 +1373,132 @@ static int LUA_GETTOP(lua_State* L)
 
 	 return true;
  }
+ // Synchronize an explicitly completed world drop.
+// Shadow mode: never create a new item identity
+// or interfere with legacy gameplay.
+ static int CommitPersistentItemDrop(lua_State* L)
+ {
+	 lua = L;
 
+	 if (LUA_GETTOP(L) != 4)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const int e = lua_tonumber(L, 1);
+
+	 if (e <= 0 || e >= t.entityelement.size())
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& entity = t.entityelement[e];
+
+	 if (entity.bankindex <= 0 ||
+		 entity.collected != 0 ||
+		 entity.eleprof.iscollectable <= 0 ||
+		 entity.eleprof.iscollectable == 2)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const GUID itemGUID = entity.persistentGUID;
+
+	 const auto* current =
+		 g_persistentItemRegistry.Find(itemGUID);
+
+	 if (IsPersistentGUIDEmpty(itemGUID) || !current)
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT OWNERSHIP: Drop"
+			 " | Deferred: unregistered item\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // A genuine drop must originate from a container.
+	 if (current->location.type !=
+		 ItemLocationType::Container)
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT OWNERSHIP: Drop"
+			 " | Rejected: item not container-owned\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Confirm that legacy inventory no longer owns
+	 // this physical entity or persistent identity.
+	 for (int c = 0;
+		 c < t.inventoryContainers.size(); c++)
+	 {
+		 for (const auto& item : t.inventoryContainer[c])
+		 {
+			 if (item.e == e ||
+				 IsEqualGUID(item.persistentGUID, itemGUID))
+			 {
+				 OutputDebugStringA(
+					 "PERSISTENT OWNERSHIP: Drop"
+					 " | Rejected: item still in inventory\n");
+
+				 lua_pushboolean(L, false);
+				 return 1;
+			 }
+		 }
+	 }
+
+	 const ItemLocation previous = current->location;
+
+	 const float x = lua_tonumber(L, 2);
+	 const float y = lua_tonumber(L, 3);
+	 const float z = lua_tonumber(L, 4);
+
+	 const float rx = entity.rx;
+	 const float ry = entity.ry;
+	 const float rz = entity.rz;
+
+	 if (!g_persistentItemRegistry.MoveToWorld(
+		 itemGUID,
+		 g_currentLevelGUID,
+		 x, y, z,
+		 rx, ry, rz))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT OWNERSHIP: Drop"
+			 " | Rejected: registry mutation failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const std::string message =
+		 std::string("PERSISTENT OWNERSHIP: Drop") +
+		 " | GUID=" +
+		 PersistentGUIDToString(itemGUID) +
+		 " | From=Container:" +
+		 PersistentGUIDToString(previous.containerGUID) +
+		 "/Slot:" + std::to_string(previous.slot) +
+		 " | To=World:" +
+		 PersistentGUIDToString(g_currentLevelGUID) +
+		 " | Position=(" +
+		 std::to_string(x) + "," +
+		 std::to_string(y) + "," +
+		 std::to_string(z) + ")" +
+		 " | Rotation=(" +
+		 std::to_string(rx) + "," +
+		 std::to_string(ry) + "," +
+		 std::to_string(rz) + ")\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 lua_pushboolean(L, true);
+	 return 1;
+ }
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
@@ -13846,6 +13971,7 @@ void addFunctions()
 	lua_register(lua, "SetEntityObjective", SetEntityObjective);
 	lua_register(lua, "SetEntityCollectable", SetEntityCollectable);
 	lua_register(lua, "SetEntityCollected", SetEntityCollected);
+	lua_register(lua, "CommitPersistentItemDrop", CommitPersistentItemDrop);
 	lua_register(lua, "SetEntityCollectedForce", SetEntityCollectedForce);
 	lua_register(lua, "SetEntityUsed", SetEntityUsed);
 	lua_register(lua, "GetEntityObjective", GetEntityObjective);
