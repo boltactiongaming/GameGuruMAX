@@ -4219,6 +4219,19 @@ void game_freelevel ( void )
 
 void game_init ( void )
 {
+	extern bool RunPersistentResourceTransactionSelfTest();
+
+	if (RunPersistentResourceTransactionSelfTest())
+	{
+		OutputDebugStringA(
+			"PERSISTENT RESOURCE TRANSACTION SELF-TEST: PASS\n");
+	}
+	else
+	{
+		OutputDebugStringA(
+			"PERSISTENT RESOURCE TRANSACTION SELF-TEST: FAIL\n");
+	}
+
 	//  Machine independent speed
 	game_timeelapsed_init ( );
 

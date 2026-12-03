@@ -60,6 +60,16 @@ public:
         const GUID& instanceGUID,
         int quantity);
 
+    // Stack Transactions
+    bool MergeStacks(
+        const GUID& destinationGUID,
+        const GUID& sourceGUID);
+
+    bool SplitStack(
+        const GUID& sourceGUID,
+        const GUID& newInstanceGUID,
+        int quantity,
+        const ItemLocation& destination);
     bool Destroy(
         const GUID& instanceGUID);
 

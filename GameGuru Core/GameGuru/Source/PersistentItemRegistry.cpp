@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "PersistentItemRegistry.h"
 #include <cmath>
+#include <limits> // necessary for inv stacks and GUID
 
 // Authoritative native item registry.
 PersistentItemRegistry g_persistentItemRegistry;
@@ -167,6 +168,160 @@ bool PersistentItemRegistry::SetQuantity(
 
     return CommitMutation(candidate);
 }
+
+
+bool PersistentItemRegistry::MergeStacks(
+    const GUID& destinationGUID,
+    const GUID& sourceGUID)
+{
+    // Cannot merge an instance into itself.
+    if (IsEqualGUID(destinationGUID, sourceGUID))
+        return false;
+
+    auto destinationIt = m_items.find(destinationGUID);
+    auto sourceIt = m_items.find(sourceGUID);
+
+    if (destinationIt == m_items.end() ||
+        sourceIt == m_items.end())
+    {
+        return false;
+    }
+
+    const auto& destination = destinationIt->second;
+    const auto& source = sourceIt->second;
+
+    // Both instances must be alive.
+    if (destination.location.type ==
+        ItemLocationType::Destroyed ||
+        source.location.type ==
+        ItemLocationType::Destroyed)
+    {
+        return false;
+    }
+
+    // Only identical item definitions can merge.
+    if (!IsEqualGUID(
+        destination.definitionGUID,
+        source.definitionGUID))
+    {
+        return false;
+    }
+
+    if (destination.quantity <= 0 ||
+        source.quantity <= 0)
+    {
+        return false;
+    }
+
+    // Prevent integer overflow.
+    if (source.quantity >
+        (std::numeric_limits<int>::max)() -
+        destination.quantity)
+    {
+        return false;
+    }
+
+    // Prepare both candidate records.
+    PersistentItemInstance newDestination = destination;
+    PersistentItemInstance newSource = source;
+
+    newDestination.quantity += source.quantity;
+
+    // Retire the source identity permanently.
+    newSource.quantity = 0;
+    newSource.location = ItemLocation{};
+    newSource.location.type =
+        ItemLocationType::Destroyed;
+
+    // Validate both before modifying either.
+    if (!Validate(newDestination) ||
+        !Validate(newSource))
+    {
+        return false;
+    }
+
+    // Commit both records.
+    destinationIt->second = newDestination;
+    sourceIt->second = newSource;
+
+    return true;
+}
+
+
+bool PersistentItemRegistry::SplitStack(
+    const GUID& sourceGUID,
+    const GUID& newInstanceGUID,
+    int quantity,
+    const ItemLocation& destination)
+{
+    // A split requires a genuinely new identity.
+    if (IsPersistentGUIDEmpty(newInstanceGUID) ||
+        Contains(newInstanceGUID))
+    {
+        return false;
+    }
+
+    auto sourceIt = m_items.find(sourceGUID);
+
+    if (sourceIt == m_items.end())
+        return false;
+
+    const auto& source = sourceIt->second;
+
+    if (source.location.type ==
+        ItemLocationType::Destroyed)
+    {
+        return false;
+    }
+
+    // A complete stack transfer is not a split.
+    if (quantity <= 0 ||
+        quantity >= source.quantity)
+    {
+        return false;
+    }
+
+    if (destination.type ==
+        ItemLocationType::Destroyed)
+    {
+        return false;
+    }
+
+    // Prepare the updated source.
+    PersistentItemInstance newSource = source;
+    newSource.quantity -= quantity;
+
+    // Prepare the new logical instance.
+    PersistentItemInstance newItem = source;
+
+    newItem.instanceGUID = newInstanceGUID;
+    newItem.quantity = quantity;
+    newItem.location = destination;
+
+    // Validate both before committing.
+    if (!Validate(newSource) ||
+        !Validate(newItem))
+    {
+        return false;
+    }
+
+    // Insert first. If insertion fails, the original
+    // source remains completely unchanged.
+    if (!m_items.emplace(
+        newItem.instanceGUID, newItem).second)
+    {
+        return false;
+    }
+
+    // Insertion may rehash the unordered_map,
+    // invalidating the original iterator.
+    sourceIt = m_items.find(newSource.instanceGUID);
+
+    sourceIt->second = newSource;
+
+    return true;
+}
+
 
 bool PersistentItemRegistry::Destroy(
     const GUID& instanceGUID)
@@ -494,6 +649,226 @@ bool RunPersistentItemTransactionSelfTest()
         found->location.type != ItemLocationType::Destroyed ||
         found->quantity != 0 ||
         registry.Count() != 1)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+
+bool RunPersistentResourceTransactionSelfTest()
+{
+    PersistentItemRegistry registry;
+
+    PersistentItemInstance rockA;
+    GUID containerGUID = {};
+
+    if (!GeneratePersistentGUID(rockA.instanceGUID) ||
+        !GeneratePersistentGUID(rockA.definitionGUID) ||
+        !GeneratePersistentGUID(rockA.location.levelGUID) ||
+        !GeneratePersistentGUID(containerGUID))
+    {
+        return false;
+    }
+
+    rockA.quantity = 10;
+
+    PersistentItemInstance rockB = rockA;
+
+    if (!GeneratePersistentGUID(rockB.instanceGUID))
+        return false;
+
+    rockB.quantity = 5;
+
+    const GUID idA = rockA.instanceGUID;
+    const GUID idB = rockB.instanceGUID;
+
+    if (!registry.Register(rockA) ||
+        !registry.Register(rockB))
+    {
+        return false;
+    }
+
+    if (!registry.MoveToContainer(idA, containerGUID, 0))
+        return false;
+
+    // TEST 1: Reject self-merge.
+    if (registry.MergeStacks(idA, idA))
+        return false;
+
+    // TEST 2: Reject unknown source/destination.
+    if (registry.MergeStacks(idA, GUID{}) ||
+        registry.MergeStacks(GUID{}, idB))
+    {
+        return false;
+    }
+
+    // TEST 3: Successful merge.
+    if (!registry.MergeStacks(idA, idB))
+        return false;
+
+    const auto* a = registry.Find(idA);
+    const auto* b = registry.Find(idB);
+
+    if (!a || !b ||
+        a->quantity != 15 ||
+        a->location.type != ItemLocationType::Container ||
+        !IsEqualGUID(a->location.containerGUID, containerGUID) ||
+        a->location.slot != 0 ||
+        b->quantity != 0 ||
+        b->location.type != ItemLocationType::Destroyed ||
+        registry.Count() != 2)
+    {
+        return false;
+    }
+
+    // TEST 4: Reject reuse of destroyed source.
+    if (registry.MergeStacks(idA, idB) ||
+        registry.MergeStacks(idB, idA))
+    {
+        return false;
+    }
+
+    GUID idC = {};
+
+    if (!GeneratePersistentGUID(idC))
+        return false;
+
+    ItemLocation worldDestination = rockA.location;
+    worldDestination.x = 500.0f;
+    worldDestination.y = 50.0f;
+    worldDestination.z = 700.0f;
+
+    // TEST 5: Reject invalid split quantities.
+    if (registry.SplitStack(idA, idC, 0, worldDestination) ||
+        registry.SplitStack(idA, idC, -1, worldDestination) ||
+        registry.SplitStack(idA, idC, 15, worldDestination) ||
+        registry.SplitStack(idA, idC, 16, worldDestination))
+    {
+        return false;
+    }
+
+    // TEST 6: Reject existing or retired identities.
+    if (registry.SplitStack(idA, idA, 1, worldDestination) ||
+        registry.SplitStack(idA, idB, 1, worldDestination) ||
+        registry.SplitStack(idA, GUID{}, 1, worldDestination))
+    {
+        return false;
+    }
+
+    // TEST 7: Reject invalid destination.
+    ItemLocation invalidDestination;
+
+    if (registry.SplitStack(idA, idC, 1, invalidDestination))
+        return false;
+
+    // TEST 8: Failed operations preserved state.
+    a = registry.Find(idA);
+
+    if (!a || a->quantity != 15 ||
+        registry.Count() != 2 ||
+        registry.Contains(idC))
+    {
+        return false;
+    }
+
+    // TEST 9: Successful split.
+    if (!registry.SplitStack(idA, idC, 4, worldDestination))
+        return false;
+
+    a = registry.Find(idA);
+    const auto* c = registry.Find(idC);
+
+    if (!a || !c ||
+        a->quantity != 11 ||
+        c->quantity != 4 ||
+        a->location.type != ItemLocationType::Container ||
+        c->location.type != ItemLocationType::World ||
+        !IsEqualGUID(c->definitionGUID, rockA.definitionGUID) ||
+        !IsEqualGUID(c->location.levelGUID,
+            worldDestination.levelGUID) ||
+        c->location.x != 500.0f ||
+        c->location.y != 50.0f ||
+        c->location.z != 700.0f ||
+        registry.Count() != 3)
+    {
+        return false;
+    }
+
+    // TEST 10: Recollect and merge the split portion.
+    if (!registry.MergeStacks(idA, idC))
+        return false;
+
+    a = registry.Find(idA);
+    c = registry.Find(idC);
+
+    if (!a || !c ||
+        a->quantity != 15 ||
+        c->quantity != 0 ||
+        c->location.type != ItemLocationType::Destroyed)
+    {
+        return false;
+    }
+
+    // TEST 11: Reject splitting destroyed instances.
+    GUID idD = {};
+
+    if (!GeneratePersistentGUID(idD))
+        return false;
+
+    if (registry.SplitStack(idC, idD, 1, worldDestination))
+        return false;
+
+    // TEST 12: Reject different definitions.
+    PersistentItemInstance differentResource = rockA;
+    differentResource.instanceGUID = idD;
+
+    if (!GeneratePersistentGUID(
+        differentResource.definitionGUID))
+    {
+        return false;
+    }
+
+    if (!registry.Register(differentResource))
+        return false;
+
+    if (registry.MergeStacks(idA, idD))
+        return false;
+
+    // TEST 13: Reject quantity overflow.
+    if (!registry.SetQuantity(
+        idA, (std::numeric_limits<int>::max)()))
+    {
+        return false;
+    }
+
+    GUID idE = {};
+
+    if (!GeneratePersistentGUID(idE))
+        return false;
+
+    PersistentItemInstance overflowRock = rockA;
+    overflowRock.instanceGUID = idE;
+    overflowRock.quantity = 1;
+
+    if (!registry.Register(overflowRock))
+        return false;
+
+    if (registry.MergeStacks(idA, idE))
+        return false;
+
+    // TEST 14: Verify final state after rejection.
+    a = registry.Find(idA);
+    const auto* e = registry.Find(idE);
+    const auto* d = registry.Find(idD);
+
+    if (!a || !e || !d ||
+        a->quantity != (std::numeric_limits<int>::max)() ||
+        e->quantity != 1 ||
+        e->location.type != ItemLocationType::World ||
+        d->quantity != differentResource.quantity ||
+        registry.Count() != 5)
     {
         return false;
     }
