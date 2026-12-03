@@ -26,6 +26,7 @@
 #include "M-RPG.h"
 #include "PersistentGUID.h"
 #include "PersistentContainerRegistry.h"
+#include "PersistentItemRegistry.h"
 extern GUID g_currentLevelGUID; // needed for persistence
 
 // DarkLUA needs access to the T global (but could be in two locations)
@@ -1263,6 +1264,116 @@ static int LUA_GETTOP(lua_State* L)
 
 	 OutputDebugStringA(message.c_str());
  }	
+ // Synchronize successful legacy inventory operations
+// with the persistent item registry.
+//
+// Shadow mode: failures are diagnostic only.
+// Never create a new item identity here.
+ static bool SyncPersistentInventoryLocation(
+	 const char* operation,
+	 int containerIndex,
+	 const inventoryContainerType& item)
+ {
+	 const std::string prefix =
+		 std::string("PERSISTENT OWNERSHIP: ") +
+		 operation;
+
+	 // Legacy entries may not have an identity yet.
+	 if (IsPersistentGUIDEmpty(item.persistentGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: unbound item\n").c_str());
+
+		 return false;
+	 }
+
+	 const std::string itemGUID =
+		 PersistentGUIDToString(item.persistentGUID);
+
+	 // Only synchronize existing registered instances.
+	 const auto* current =
+		 g_persistentItemRegistry.Find(item.persistentGUID);
+
+	 if (!current)
+	 {
+		 OutputDebugStringA(
+			 (prefix +
+				 " | Deferred: unregistered item" +
+				 " | GUID=" + itemGUID + "\n").c_str());
+
+		 return false;
+	 }
+
+	 // Resolve the destination container.
+	 const GUID containerGUID =
+		 GetRuntimeInventoryContainerGUID(containerIndex);
+
+	 if (IsPersistentGUIDEmpty(containerGUID) ||
+		 !g_persistentContainerRegistry.Contains(containerGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix +
+				 " | Rejected: invalid container" +
+				 " | GUID=" + itemGUID + "\n").c_str());
+
+		 return false;
+	 }
+
+	 // Capture the previous location for diagnostics.
+	 const ItemLocation previous = current->location;
+
+	 // Commit the ownership change.
+	 if (!g_persistentItemRegistry.MoveToContainer(
+		 item.persistentGUID,
+		 containerGUID,
+		 item.slot))
+	 {
+		 OutputDebugStringA(
+			 (prefix +
+				 " | Rejected: registry mutation failed" +
+				 " | GUID=" + itemGUID + "\n").c_str());
+
+		 return false;
+	 }
+
+	 // Describe the previous location.
+	 std::string previousLocation;
+
+	 switch (previous.type)
+	 {
+	 case ItemLocationType::World:
+		 previousLocation =
+			 "World:" +
+			 PersistentGUIDToString(previous.levelGUID);
+		 break;
+
+	 case ItemLocationType::Container:
+		 previousLocation =
+			 "Container:" +
+			 PersistentGUIDToString(previous.containerGUID) +
+			 "/Slot:" + std::to_string(previous.slot);
+		 break;
+
+	 case ItemLocationType::Destroyed:
+		 previousLocation = "Destroyed";
+		 break;
+	 }
+
+	 // Record the successful ownership transaction.
+	 const std::string message =
+		 prefix +
+		 " | GUID=" + itemGUID +
+		 " | From=" + previousLocation +
+		 " | To=Container:" +
+		 PersistentGUIDToString(containerGUID) +
+		 "/Slot:" + std::to_string(item.slot) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 return true;
+ }
+
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
@@ -1476,9 +1587,19 @@ static int LUA_GETTOP(lua_State* L)
 							}
 
 							t.inventoryContainer[containerindex].push_back(item);
-
 							DebugPersistentInventoryItem(
 								"Collect", containerindex, item);
+
+							// Synchronize ordinary entity-backed collection.
+							// Forced restoration and resource transactions
+							// are handled separately.
+							if (!bForceMode &&
+								item.e > 0 &&
+								t.entityelement[item.e].eleprof.iscollectable != 2)
+							{
+								SyncPersistentInventoryLocation(
+									"Pickup", containerindex, item);
+							}
 
 							bRemoveEntityFromGame = true;
 						}
@@ -9007,7 +9128,17 @@ int SetInventoryItemSlot(lua_State* L)
 		if (iInventoryIndex > 0 && iInventoryIndex <= t.inventoryContainer[bothplayercontainers].size())
 		{
 			int iNewSlotIndex = lua_tonumber(L, 3);
-			t.inventoryContainer[bothplayercontainers][iInventoryIndex - 1].slot = iNewSlotIndex;
+			auto& item =
+				t.inventoryContainer[bothplayercontainers][iInventoryIndex - 1];
+
+			item.slot = iNewSlotIndex;
+
+			if (item.e > 0 &&
+				t.entityelement[item.e].eleprof.iscollectable != 2)
+			{
+				SyncPersistentInventoryLocation(
+					"SetSlot", bothplayercontainers, item);
+			}
 		}
 	}
 	return 0;
@@ -9117,7 +9248,17 @@ int MoveInventoryItem (lua_State* L)
 						{
 							if (t.inventoryContainer[bothplayercontainersfrom][n].e == entityindex)
 							{
-								t.inventoryContainer[bothplayercontainersfrom][n].slot = slotindex;
+								auto& item =
+									t.inventoryContainer[bothplayercontainersfrom][n];
+
+								item.slot = slotindex;
+
+								if (item.e > 0 &&
+									t.entityelement[item.e].eleprof.iscollectable != 2)
+								{
+									SyncPersistentInventoryLocation(
+										"Reposition", bothplayercontainersfrom, item);
+								}
 								break;
 							}
 						}
@@ -9125,7 +9266,17 @@ int MoveInventoryItem (lua_State* L)
 						{
 							if (t.inventoryContainer[bothplayercontainersfrom][n].collectionID == collectionindex)
 							{
-								t.inventoryContainer[bothplayercontainersfrom][n].slot = slotindex;
+								auto& item =
+									t.inventoryContainer[bothplayercontainersfrom][n];
+
+								item.slot = slotindex;
+
+								if (item.e > 0 &&
+									t.entityelement[item.e].eleprof.iscollectable != 2)
+								{
+									SyncPersistentInventoryLocation(
+										"Reposition", bothplayercontainersfrom, item);
+								}
 								break;
 							}
 						}
@@ -9215,6 +9366,15 @@ int MoveInventoryItem (lua_State* L)
 
 							DebugPersistentInventoryItem(
 								"Transfer", bothplayercontainersto, item);
+
+							// Resource ownership and quantity transactions
+							// will be integrated separately.
+							if (item.e > 0 &&
+								t.entityelement[item.e].eleprof.iscollectable != 2)
+							{
+								SyncPersistentInventoryLocation(
+									"Transfer", bothplayercontainersto, item);
+							}
 						}
 						// ensure activate and deactivate entity as it passes from player/hotkeys to shop/chest/etc
 						if (item.e > 0)
