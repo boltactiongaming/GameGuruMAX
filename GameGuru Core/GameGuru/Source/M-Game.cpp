@@ -15,6 +15,7 @@
 #include "master.h"
 //Persistent Game Registry/GUID
 #include "PersistentItemRegistry.h"
+#include "PersistentContainerRegistry.h"
 
 #include "M-RPG.h"
 
@@ -2977,6 +2978,7 @@ bool game_masterroot_levelloop_initcode(int iUseVRTest)
 {
 	// Initialize persistent item state for a new game session.
 	g_persistentItemRegistry.Clear();
+	g_persistentContainerRegistry.Clear();
 
 	// first hide rendering of 3D while we set up
 	SyncMaskOverride ( 0 );
@@ -4244,6 +4246,7 @@ void game_freegame ( void )
 {
 	// Release persistent item state at game-session termination.
 	g_persistentItemRegistry.Clear();
+	g_persistentContainerRegistry.Clear();
 
 	// Ensure we are switched back to full res
 	t.bHiResMode = true;
