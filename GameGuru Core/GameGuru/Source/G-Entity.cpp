@@ -6,6 +6,9 @@
 #include "gameguru.h"
 #include "CObjectsC.h"
 
+//Persistent Items
+#include "PersistentItemRegistry.h"
+
 #include "..\Imgui\imgui.h"
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
 #define IMGUI_DEFINE_MATH_OPERATORS
@@ -27,6 +30,81 @@ extern GGRecastDetour g_RecastDetour;
 
 // Globals
 std::vector<int> g_iDestroyedEntitiesList;
+
+// Necessary for Persistency
+
+static void SyncPersistentItemDestruction(int e)
+{
+	if (e <= 0 || e >= t.entityelement.size())
+		return;
+
+	const auto& entity = t.entityelement[e];
+
+	if (entity.bankindex <= 0)
+		return;
+
+	const GUID itemGUID = entity.persistentGUID;
+
+	if (IsPersistentGUIDEmpty(itemGUID))
+		return;
+
+	// Only destroy known persistent item instances.
+	const auto* current =
+		g_persistentItemRegistry.Find(itemGUID);
+
+	if (!current)
+		return;
+
+	// Repeated destruction requests are harmless.
+	if (current->location.type ==
+		ItemLocationType::Destroyed)
+		return;
+
+	const ItemLocation previous = current->location;
+	const int previousQuantity = current->quantity;
+
+	if (!g_persistentItemRegistry.Destroy(itemGUID))
+	{
+		OutputDebugStringA(
+			("PERSISTENT OWNERSHIP: Destroy"
+				" | Rejected: registry mutation failed"
+				" | GUID=" +
+				PersistentGUIDToString(itemGUID) +
+				"\n").c_str());
+
+		return;
+	}
+
+	std::string previousLocation;
+
+	if (previous.type == ItemLocationType::Container)
+	{
+		previousLocation =
+			"Container:" +
+			PersistentGUIDToString(previous.containerGUID) +
+			"/Slot:" +
+			std::to_string(previous.slot);
+	}
+	else
+	{
+		previousLocation =
+			"World:" +
+			PersistentGUIDToString(previous.levelGUID);
+	}
+
+	const std::string message =
+		std::string("PERSISTENT OWNERSHIP: Destroy") +
+		" | Entity=" + std::to_string(e) +
+		" | GUID=" + PersistentGUIDToString(itemGUID) +
+		" | From=" + previousLocation +
+		" | To=Destroyed" +
+		" | Quantity=" +
+		std::to_string(previousQuantity) +
+		"->0\n";
+
+	OutputDebugStringA(message.c_str());
+}
+
 
 // 
 //  ENTITY GAME CODE
@@ -1903,6 +1981,10 @@ void entity_loop ( void )
 			// flag to destroy entity dead (can be set from LUA command or explosion trigger)
 			if ( t.entityelement[t.e].destroyme == 1 ) 
 			{
+				// Synchronize logical item destruction before
+				// removing its runtime representation.
+				SyncPersistentItemDestruction(t.e);
+
 				// mark as destroyed officially
 				t.entityelement[t.e].destroyme = 0;
 				entity_adddestroyevent(t.e);
