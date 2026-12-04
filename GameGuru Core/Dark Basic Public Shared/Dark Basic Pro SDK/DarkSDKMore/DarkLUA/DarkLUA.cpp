@@ -1264,6 +1264,205 @@ static int LUA_GETTOP(lua_State* L)
 
 	 OutputDebugStringA(message.c_str());
  }	
+ // Explicit registration of a newly created inventory item.
+// Do not use for save-game restoration or ownership transfers.
+ static int RegisterPersistentCreatedItem(lua_State* L)
+ {
+	 lua = L;
+
+	 if (LUA_GETTOP(L) != 1)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const int e = lua_tonumber(L, 1);
+
+	 if (e <= 0 || e >= t.entityelement.size())
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& entity = t.entityelement[e];
+
+	 if (entity.bankindex <= 0 ||
+		 entity.eleprof.iscollectable <= 0 ||
+		 entity.collected == 0 ||
+		 entity.consumed != 0 ||
+		 IsPersistentGUIDEmpty(entity.persistentGUID))
+	 {
+		 const std::string message =
+			 "PERSISTENT CREATE: Rejected | Invalid entity"
+			 " | Entity=" + std::to_string(e) +
+			 " | BankIndex=" +
+			 std::to_string(entity.bankindex) +
+			 " | Collectable=" +
+			 std::to_string(entity.eleprof.iscollectable) +
+			 " | Collected=" +
+			 std::to_string(entity.collected) +
+			 " | Consumed=" +
+			 std::to_string(entity.consumed) +
+			 " | Active=" +
+			 std::to_string(entity.active) +
+			 " | GUID=" +
+			 PersistentGUIDToString(entity.persistentGUID) +
+			 "\n";
+
+		 OutputDebugStringA(message.c_str());
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Never overwrite or resurrect an existing instance.
+	 if (g_persistentItemRegistry.Contains(
+		 entity.persistentGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Existing identity\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 int ownerCount = 0;
+	 int collectionID = -1;
+	 int slot = -1;
+	 GUID containerGUID = {};
+
+	 // Locate the item's actual inventory ownership.
+	 for (int c = 0;
+		 c < t.inventoryContainers.size();
+		 c++)
+	 {
+		 for (const auto& entry : t.inventoryContainer[c])
+		 {
+			 if (entry.e == e ||
+				 IsEqualGUID(
+					 entry.persistentGUID,
+					 entity.persistentGUID))
+			 {
+				 // Both physical and persistent identities
+				 // must agree.
+				 if (entry.e != e ||
+					 !IsEqualGUID(
+						 entry.persistentGUID,
+						 entity.persistentGUID))
+				 {
+					 OutputDebugStringA(
+						 "PERSISTENT CREATE: Rejected | "
+						 "Identity mismatch\n");
+
+					 lua_pushboolean(L, false);
+					 return 1;
+				 }
+
+				 ownerCount++;
+
+				 collectionID = entry.collectionID;
+				 slot = entry.slot;
+
+				 containerGUID =
+					 GetRuntimeInventoryContainerGUID(c);
+			 }
+		 }
+	 }
+
+	 // A newly created inventory item must have exactly
+	 // one valid owner.
+	 if (ownerCount != 1 ||
+		 slot < 0 ||
+		 IsPersistentGUIDEmpty(containerGUID) ||
+		 !g_persistentContainerRegistry.Contains(containerGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Invalid ownership\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Use the collection ID already resolved by the
+	 // engine's inventory collection logic.
+	 if (collectionID <= 0 ||
+		 collectionID > g_collectionList.size())
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Invalid definition\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& definition =
+		 g_collectionList[collectionID - 1];
+
+	 if (IsPersistentGUIDEmpty(definition.definitionGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Missing definition GUID\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 PersistentItemInstance item;
+
+	 item.instanceGUID = entity.persistentGUID;
+	 item.definitionGUID = definition.definitionGUID;
+
+	 item.quantity = entity.eleprof.quantity;
+
+	 if (item.quantity <= 0)
+	 {
+		 // Non-resource items may have no explicit quantity.
+		 if (entity.eleprof.iscollectable == 2)
+		 {
+			 OutputDebugStringA(
+				 "PERSISTENT CREATE: Rejected | Empty resource\n");
+
+			 lua_pushboolean(L, false);
+			 return 1;
+		 }
+
+		 item.quantity = 1;
+	 }
+
+	 item.location.type = ItemLocationType::Container;
+	 item.location.containerGUID = containerGUID;
+	 item.location.slot = slot;
+
+	 if (!g_persistentItemRegistry.Register(item))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Registration failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const std::string message =
+		 "PERSISTENT CREATE: Inventory" +
+		 std::string(" | Entity=") + std::to_string(e) +
+		 " | GUID=" +
+		 PersistentGUIDToString(item.instanceGUID) +
+		 " | Definition=" +
+		 PersistentGUIDToString(item.definitionGUID) +
+		 " | Container=" +
+		 PersistentGUIDToString(containerGUID) +
+		 " | Slot=" + std::to_string(slot) +
+		 " | Quantity=" + std::to_string(item.quantity) +
+		 " | Registry total=" +
+		 std::to_string(g_persistentItemRegistry.Count()) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 lua_pushboolean(L, true);
+	 return 1;
+ }
+ 
  // Synchronize successful legacy inventory operations
 // with the persistent item registry.
 //
@@ -14483,6 +14682,7 @@ void addFunctions()
 	lua_register(lua, "SetEntityCollectable", SetEntityCollectable);
 	lua_register(lua, "SetEntityCollected", SetEntityCollected);
 	lua_register(lua, "CommitPersistentItemDrop", CommitPersistentItemDrop);
+	lua_register(lua, "RegisterPersistentCreatedItem", RegisterPersistentCreatedItem);
 	lua_register(lua, "CommitPersistentResourceSplit", CommitPersistentResourceSplit);
 	lua_register(lua, "SetEntityCollectedForce", SetEntityCollectedForce);
 	lua_register(lua, "SetEntityUsed", SetEntityUsed);
