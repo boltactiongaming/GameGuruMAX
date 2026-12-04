@@ -64,6 +64,12 @@ public:
     bool MergeStacks(
         const GUID& destinationGUID,
         const GUID& sourceGUID);
+    // Transfer part of a stack into another existing stack.
+    // Both logical identities and locations are preserved.
+    bool TransferQuantity(
+        const GUID& sourceGUID,
+        const GUID& destinationGUID,
+        int quantity);
 
     bool SplitStack(
         const GUID& sourceGUID,

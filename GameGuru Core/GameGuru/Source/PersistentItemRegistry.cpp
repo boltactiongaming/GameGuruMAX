@@ -246,7 +246,85 @@ bool PersistentItemRegistry::MergeStacks(
 
     return true;
 }
+bool PersistentItemRegistry::TransferQuantity(
+    const GUID& sourceGUID,
+    const GUID& destinationGUID,
+    int quantity)
+{
+    // Reject self-transfers and invalid quantities.
+    if (IsEqualGUID(sourceGUID, destinationGUID) ||
+        quantity <= 0)
+    {
+        return false;
+    }
 
+    auto sourceIt = m_items.find(sourceGUID);
+    auto destinationIt = m_items.find(destinationGUID);
+
+    if (sourceIt == m_items.end() ||
+        destinationIt == m_items.end())
+    {
+        return false;
+    }
+
+    const auto& source = sourceIt->second;
+    const auto& destination = destinationIt->second;
+
+    // Both logical instances must be alive.
+    if (source.location.type ==
+        ItemLocationType::Destroyed ||
+        destination.location.type ==
+        ItemLocationType::Destroyed)
+    {
+        return false;
+    }
+
+    // Only identical item definitions can exchange quantity.
+    if (!IsEqualGUID(
+        source.definitionGUID,
+        destination.definitionGUID))
+    {
+        return false;
+    }
+
+    // The source must retain a positive quantity.
+    // Complete transfers must use MergeStacks or MoveToContainer.
+    if (source.quantity <= 0 ||
+        destination.quantity <= 0 ||
+        quantity >= source.quantity)
+    {
+        return false;
+    }
+
+    // Prevent destination quantity overflow.
+    if (quantity >
+        (std::numeric_limits<int>::max)() -
+        destination.quantity)
+    {
+        return false;
+    }
+
+    // Prepare both candidate records.
+    PersistentItemInstance newSource = source;
+    PersistentItemInstance newDestination = destination;
+
+    newSource.quantity -= quantity;
+    newDestination.quantity += quantity;
+
+    // Validate both candidates before modifying either.
+    if (!Validate(newSource) ||
+        !Validate(newDestination))
+    {
+        return false;
+    }
+
+    // Commit both records.
+    // Neither identity nor location changes.
+    sourceIt->second = newSource;
+    destinationIt->second = newDestination;
+
+    return true;
+}
 
 bool PersistentItemRegistry::SplitStack(
     const GUID& sourceGUID,
@@ -869,6 +947,281 @@ bool RunPersistentResourceTransactionSelfTest()
         e->location.type != ItemLocationType::World ||
         d->quantity != differentResource.quantity ||
         registry.Count() != 5)
+    {
+        return false;
+    }
+
+    return true;
+}
+bool RunPersistentQuantityTransferSelfTest()
+{
+    PersistentItemRegistry registry;
+
+    PersistentItemInstance playerRock;
+    GUID playerContainerGUID = {};
+    GUID merchantContainerGUID = {};
+
+    if (!GeneratePersistentGUID(playerRock.instanceGUID) ||
+        !GeneratePersistentGUID(playerRock.definitionGUID) ||
+        !GeneratePersistentGUID(playerContainerGUID) ||
+        !GeneratePersistentGUID(merchantContainerGUID))
+    {
+        return false;
+    }
+
+    playerRock.quantity = 5;
+    playerRock.location.type = ItemLocationType::Container;
+    playerRock.location.containerGUID = playerContainerGUID;
+    playerRock.location.slot = 0;
+
+    PersistentItemInstance merchantRock = playerRock;
+
+    if (!GeneratePersistentGUID(merchantRock.instanceGUID))
+        return false;
+
+    merchantRock.quantity = 2;
+    merchantRock.location.containerGUID = merchantContainerGUID;
+    merchantRock.location.slot = 3;
+
+    const GUID playerID = playerRock.instanceGUID;
+    const GUID merchantID = merchantRock.instanceGUID;
+
+    if (!registry.Register(playerRock) ||
+        !registry.Register(merchantRock))
+    {
+        return false;
+    }
+
+    // TEST 1: Successful sale.
+    if (!registry.TransferQuantity(
+        playerID, merchantID, 2))
+    {
+        return false;
+    }
+
+    const auto* player = registry.Find(playerID);
+    const auto* merchant = registry.Find(merchantID);
+
+    if (!player || !merchant ||
+        player->quantity != 3 ||
+        merchant->quantity != 4)
+    {
+        return false;
+    }
+
+    // TEST 2: Successful purchase.
+    if (!registry.TransferQuantity(
+        merchantID, playerID, 1))
+    {
+        return false;
+    }
+
+    player = registry.Find(playerID);
+    merchant = registry.Find(merchantID);
+
+    if (!player || !merchant ||
+        player->quantity != 4 ||
+        merchant->quantity != 3)
+    {
+        return false;
+    }
+
+    // TEST 3: Reject self-transfer.
+    if (registry.TransferQuantity(
+        playerID, playerID, 1))
+    {
+        return false;
+    }
+
+    // TEST 4: Reject unknown identities.
+    if (registry.TransferQuantity(
+        GUID{}, merchantID, 1) ||
+        registry.TransferQuantity(
+            playerID, GUID{}, 1))
+    {
+        return false;
+    }
+
+    // TEST 5: Reject zero and negative quantities.
+    if (registry.TransferQuantity(
+        playerID, merchantID, 0) ||
+        registry.TransferQuantity(
+            playerID, merchantID, -1))
+    {
+        return false;
+    }
+
+    // TEST 6: Reject complete or excessive transfers.
+    if (registry.TransferQuantity(
+        playerID, merchantID, 4) ||
+        registry.TransferQuantity(
+            playerID, merchantID, 5))
+    {
+        return false;
+    }
+
+    // TEST 7: Verify failed operations preserved state.
+    player = registry.Find(playerID);
+    merchant = registry.Find(merchantID);
+
+    if (!player || !merchant ||
+        player->quantity != 4 ||
+        merchant->quantity != 3 ||
+        registry.Count() != 2)
+    {
+        return false;
+    }
+
+    // TEST 8: Reject different item definitions.
+    PersistentItemInstance differentResource = playerRock;
+
+    if (!GeneratePersistentGUID(
+        differentResource.instanceGUID) ||
+        !GeneratePersistentGUID(
+            differentResource.definitionGUID))
+    {
+        return false;
+    }
+
+    differentResource.location.slot = 1;
+
+    if (!registry.Register(differentResource))
+        return false;
+
+    const GUID differentID = differentResource.instanceGUID;
+
+    if (registry.TransferQuantity(
+        playerID, differentID, 1) ||
+        registry.TransferQuantity(
+            differentID, playerID, 1))
+    {
+        return false;
+    }
+
+    // TEST 9: Reject destroyed instances.
+    PersistentItemInstance retiredRock = playerRock;
+
+    if (!GeneratePersistentGUID(retiredRock.instanceGUID))
+        return false;
+
+    retiredRock.location.slot = 2;
+
+    const GUID retiredID = retiredRock.instanceGUID;
+
+    if (!registry.Register(retiredRock) ||
+        !registry.Destroy(retiredID))
+    {
+        return false;
+    }
+
+    if (registry.TransferQuantity(
+        retiredID, merchantID, 1) ||
+        registry.TransferQuantity(
+            playerID, retiredID, 1))
+    {
+        return false;
+    }
+
+    // TEST 10: Transfer down to one remaining unit.
+    if (!registry.TransferQuantity(
+        playerID, merchantID, 3))
+    {
+        return false;
+    }
+
+    player = registry.Find(playerID);
+    merchant = registry.Find(merchantID);
+
+    if (!player || !merchant ||
+        player->quantity != 1 ||
+        merchant->quantity != 6)
+    {
+        return false;
+    }
+
+    // TEST 11: Reject transfer of the final unit.
+    if (registry.TransferQuantity(
+        playerID, merchantID, 1))
+    {
+        return false;
+    }
+
+    // TEST 12: Reject destination overflow.
+    const int maximumQuantity =
+        (std::numeric_limits<int>::max)();
+
+    if (!registry.SetQuantity(playerID, maximumQuantity))
+        return false;
+
+    if (registry.TransferQuantity(
+        merchantID, playerID, 1))
+    {
+        return false;
+    }
+
+    player = registry.Find(playerID);
+    merchant = registry.Find(merchantID);
+
+    if (!player || !merchant ||
+        player->quantity != maximumQuantity ||
+        merchant->quantity != 6)
+    {
+        return false;
+    }
+
+    // TEST 13: Allow a transfer up to the exact maximum.
+    if (!registry.SetQuantity(
+        playerID, maximumQuantity - 1) ||
+        !registry.TransferQuantity(
+            merchantID, playerID, 1))
+    {
+        return false;
+    }
+
+    // TEST 14: Verify identities, ownership and final state.
+    player = registry.Find(playerID);
+    merchant = registry.Find(merchantID);
+
+    const auto* different = registry.Find(differentID);
+    const auto* retired = registry.Find(retiredID);
+
+    if (!player || !merchant || !different || !retired)
+        return false;
+
+    if (player->quantity != maximumQuantity ||
+        merchant->quantity != 5 ||
+        different->quantity != differentResource.quantity ||
+        retired->quantity != 0 ||
+        retired->location.type != ItemLocationType::Destroyed ||
+        registry.Count() != 4)
+    {
+        return false;
+    }
+
+    if (!IsEqualGUID(player->instanceGUID, playerID) ||
+        !IsEqualGUID(merchant->instanceGUID, merchantID) ||
+        !IsEqualGUID(
+            player->definitionGUID,
+            playerRock.definitionGUID) ||
+        !IsEqualGUID(
+            merchant->definitionGUID,
+            merchantRock.definitionGUID))
+    {
+        return false;
+    }
+
+    if (player->location.type != ItemLocationType::Container ||
+        merchant->location.type != ItemLocationType::Container ||
+        !IsEqualGUID(
+            player->location.containerGUID,
+            playerContainerGUID) ||
+        !IsEqualGUID(
+            merchant->location.containerGUID,
+            merchantContainerGUID) ||
+        player->location.slot != 0 ||
+        merchant->location.slot != 3 ||
+        !IsPersistentGUIDEmpty(player->location.levelGUID) ||
+        !IsPersistentGUIDEmpty(merchant->location.levelGUID))
     {
         return false;
     }
