@@ -1398,8 +1398,7 @@ static int LUA_GETTOP(lua_State* L)
 
 	 if (entity.bankindex <= 0 ||
 		 entity.collected != 0 ||
-		 entity.eleprof.iscollectable <= 0 ||
-		 entity.eleprof.iscollectable == 2)
+		 entity.eleprof.iscollectable <= 0)
 	 {
 		 lua_pushboolean(L, false);
 		 return 1;
@@ -1493,6 +1492,208 @@ static int LUA_GETTOP(lua_State* L)
 		 std::to_string(rx) + "," +
 		 std::to_string(ry) + "," +
 		 std::to_string(rz) + ")\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 lua_pushboolean(L, true);
+	 return 1;
+ }
+
+ // Determine whether a retired resource entity can be
+// safely reused to represent a newly split stack.
+ static bool CanReusePersistentResource(
+	 int sourceE,
+	 int targetE)
+ {
+	 if (sourceE <= 0 ||
+		 targetE <= 0 ||
+		 sourceE == targetE ||
+		 sourceE >= t.entityelement.size() ||
+		 targetE >= t.entityelement.size())
+	 {
+		 return false;
+	 }
+
+	 const auto& source = t.entityelement[sourceE];
+	 const auto& target = t.entityelement[targetE];
+
+	 if (source.bankindex <= 0 ||
+		 target.bankindex <= 0 ||
+		 source.eleprof.iscollectable != 2 ||
+		 target.eleprof.iscollectable != 2 ||
+		 source.eleprof.quantity <= 1 ||
+		 target.eleprof.quantity != 0 ||
+		 source.collected == 0 ||
+		 target.collected == 0)
+	 {
+		 return false;
+	 }
+
+	 const auto* sourceItem =
+		 g_persistentItemRegistry.Find(
+			 source.persistentGUID);
+
+	 const auto* targetItem =
+		 g_persistentItemRegistry.Find(
+			 target.persistentGUID);
+
+	 if (!sourceItem || !targetItem)
+		 return false;
+
+	 if (sourceItem->location.type !=
+		 ItemLocationType::Container ||
+		 targetItem->location.type !=
+		 ItemLocationType::Destroyed ||
+		 sourceItem->quantity !=
+		 source.eleprof.quantity ||
+		 targetItem->quantity != 0 ||
+		 !IsEqualGUID(
+			 sourceItem->definitionGUID,
+			 targetItem->definitionGUID))
+	 {
+		 return false;
+	 }
+
+	 // Confirm the source is genuinely owned and
+	 // the recycled entity is not in any inventory.
+	 int sourceOwners = 0;
+
+	 for (int c = 0;
+		 c < t.inventoryContainers.size(); c++)
+	 {
+		 for (const auto& item : t.inventoryContainer[c])
+		 {
+			 if (item.e == targetE ||
+				 IsEqualGUID(
+					 item.persistentGUID,
+					 target.persistentGUID))
+			 {
+				 return false;
+			 }
+
+			 if (item.e == sourceE ||
+				 IsEqualGUID(
+					 item.persistentGUID,
+					 source.persistentGUID))
+			 {
+				 if (item.e != sourceE ||
+					 !IsEqualGUID(
+						 item.persistentGUID,
+						 source.persistentGUID) ||
+					 !IsEqualGUID(
+						 GetRuntimeInventoryContainerGUID(c),
+						 sourceItem->location.containerGUID) ||
+					 item.slot != sourceItem->location.slot)
+				 {
+					 return false;
+				 }
+
+				 sourceOwners++;
+			 }
+		 }
+	 }
+
+	 return sourceOwners == 1;
+ }
+
+
+ // Commit a resource split before the legacy entity
+ // is uncollected and its quantities are updated.
+ static int CommitPersistentResourceSplit(lua_State* L)
+ {
+	 lua = L;
+
+	 if (LUA_GETTOP(L) != 5)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const int sourceE = lua_tonumber(L, 1);
+	 const int targetE = lua_tonumber(L, 2);
+
+	 if (!CanReusePersistentResource(sourceE, targetE))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT SPLIT: Rejected"
+			 " | Invalid source or recycled entity\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& source = t.entityelement[sourceE];
+	 auto& target = t.entityelement[targetE];
+
+	 const GUID sourceGUID = source.persistentGUID;
+	 const GUID retiredGUID = target.persistentGUID;
+
+	 const int previousQuantity =
+		 source.eleprof.quantity;
+
+	 GUID newGUID = {};
+
+	 if (!GeneratePersistentGUID(newGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT SPLIT: Rejected"
+			 " | GUID generation failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 ItemLocation destination;
+	 destination.type = ItemLocationType::World;
+	 destination.levelGUID = g_currentLevelGUID;
+
+	 destination.x = lua_tonumber(L, 3);
+	 destination.y = lua_tonumber(L, 4);
+	 destination.z = lua_tonumber(L, 5);
+
+	 destination.rx = target.rx;
+	 destination.ry = target.ry;
+	 destination.rz = target.rz;
+
+	 // Split one unit into a fresh logical instance.
+	 if (!g_persistentItemRegistry.SplitStack(
+		 sourceGUID,
+		 newGUID,
+		 1,
+		 destination))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT SPLIT: Rejected"
+			 " | Registry transaction failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Rebind the physical representation.
+	 // The retired GUID remains a tombstone.
+	 target.persistentGUID = newGUID;
+
+	 const std::string message =
+		 std::string("PERSISTENT SPLIT: Drop") +
+		 " | SourceEntity=" +
+		 std::to_string(sourceE) +
+		 " | SourceGUID=" +
+		 PersistentGUIDToString(sourceGUID) +
+		 " | RecycledEntity=" +
+		 std::to_string(targetE) +
+		 " | RetiredGUID=" +
+		 PersistentGUIDToString(retiredGUID) +
+		 " | NewGUID=" +
+		 PersistentGUIDToString(newGUID) +
+		 " | Quantity=" +
+		 std::to_string(previousQuantity) +
+		 "->" +
+		 std::to_string(previousQuantity - 1) +
+		 "+1" +
+		 " | Level=" +
+		 PersistentGUIDToString(g_currentLevelGUID) +
+		 "\n";
 
 	 OutputDebugStringA(message.c_str());
 
@@ -14282,6 +14483,7 @@ void addFunctions()
 	lua_register(lua, "SetEntityCollectable", SetEntityCollectable);
 	lua_register(lua, "SetEntityCollected", SetEntityCollected);
 	lua_register(lua, "CommitPersistentItemDrop", CommitPersistentItemDrop);
+	lua_register(lua, "CommitPersistentResourceSplit", CommitPersistentResourceSplit);
 	lua_register(lua, "SetEntityCollectedForce", SetEntityCollectedForce);
 	lua_register(lua, "SetEntityUsed", SetEntityUsed);
 	lua_register(lua, "GetEntityObjective", GetEntityObjective);

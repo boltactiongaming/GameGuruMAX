@@ -1317,31 +1317,61 @@ function hud0.main()
 											if floorlevelhitvalue ~= 0 then 
 												floorlevelfordrop = GetIntersectCollisionY()
 											end
+
 											local tcancelregulardrop = 0
+
 											if GetEntityCollectable(entityindex) == 2 then
 												local tqty = GetEntityQuantity(entityindex)
+
 												if tqty > 1 then
-													-- special resource drop
-													local entityResourceParentID = GetEntityParentID(entityindex)
+													-- Partial resource stack drop.
+													local entityResourceParentID =
+														GetEntityParentID(entityindex)
+
 													local findunusedresourceee = 0
+
 													for ee = 1, g_EntityElementMax, 1 do
 														if entityindex ~= ee then
 															if g_Entity[ee] ~= nil then
-																if GetEntityParentID(ee) == entityResourceParentID then
-																	if GetEntityCollected(ee) ~= 0 then
-																		findunusedresourceee = ee
-																		break
+																if GetEntityParentID(ee) ==
+																	entityResourceParentID then
+
+																	if GetEntityCollected(ee) ~= 0
+																		and GetEntityQuantity(ee) == 0
+																		and GetEntityCollectable(ee) == 2 then
+
+																		local canreuse = true
+
+																		if CommitPersistentResourceSplit ~= nil then
+																			canreuse = CommitPersistentResourceSplit(entityindex,ee,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
+																		end
+
+																		if canreuse then
+																			findunusedresourceee = ee
+																			break
+																		end
 																	end
 																end
 															end
 														end
 													end
+
 													if findunusedresourceee > 0 then
+														SetEntityQuantity(findunusedresourceee,1)
+
 														SetEntityCollected(findunusedresourceee,0,0)
-														ResetPosition(findunusedresourceee,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
+
+														ResetPosition(
+															findunusedresourceee,
+															g_PlayerPosX,
+															floorlevelfordrop,
+															g_PlayerPosZ)
+
 														Show(findunusedresourceee)
+
 														SetEntityQuantity(entityindex,tqty-1)
 													end
+
 													tcancelregulardrop = 1
 												end
 											end
@@ -1356,11 +1386,9 @@ function hud0.main()
 												ResetPosition(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
 												Show(entityindex)
 
-												-- Synchronize genuine non-resource world drops.
-												if GetEntityCollectable(entityindex) ~= 2 then
-													if CommitPersistentItemDrop ~= nil then
-														CommitPersistentItemDrop(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
-													end
+												-- Synchronize genuine complete item drops.
+												if CommitPersistentItemDrop ~= nil then
+													CommitPersistentItemDrop(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
 												end
 											end
 										end
