@@ -1452,34 +1452,61 @@ function hud0.main()
 													end
 												end
 											end
-											-- A final resource unit with no destination stack is a transfer, not creation.
+											-- A final resource unit is either transferred or merged by the engine.
 											local entityindexfrom = GetInventoryItemID(tinventorysource,tinventoryindex)
 											local singleResourceTransfer = entityindexfrom > 0
 											    and GetEntityCollectable(entityindexfrom) == 2
 											    and GetEntityQuantity(entityindexfrom) == 1
-											    and entityindexto == 0
 											local tradeSucceeded = true
 											if singleResourceTransfer then
 											    tradeSucceeded = false
-											    if tinventorysource ~= "" and tinventorydest ~= ""
-											        and tinventorysource ~= tinventorydest then
-											        MoveInventoryItem(tinventorysource,tinventorydest,-1,entityindexfrom,-1)
-											        local sourceHasItem = false
-											        local destinationHasItem = false
-											        for n = 1, GetInventoryQuantity(tinventorysource) do
-											            if GetInventoryItemID(tinventorysource,n) == entityindexfrom then
-											                sourceHasItem = true
-											            end
-											        end
+											    if tinventorysource ~= tinventorydest then
+											        -- Match the native merge target (first matching positive entity).
+											        local mergeTarget = 0
 											        for n = 1, GetInventoryQuantity(tinventorydest) do
-											            if GetInventoryItemID(tinventorydest,n) == entityindexfrom
-											                and GetInventoryItem(tinventorydest,n) == tcollectionindex then
-											                destinationHasItem = true
+											            if GetInventoryItem(tinventorydest,n) == tcollectionindex then
+											                local candidate = GetInventoryItemID(tinventorydest,n)
+											                if candidate > 0 then
+											                    mergeTarget = candidate
+											                    break
+											                end
 											            end
 											        end
-											        tradeSucceeded = not sourceHasItem and destinationHasItem
-											            and GetEntityQuantity(entityindexfrom) == 1
-											        g_UserGlobalContainerRefresh = 1
+											        local previousQuantity = 0
+											        local validTarget = mergeTarget == 0
+											        if mergeTarget > 0 and mergeTarget ~= entityindexfrom
+											            and GetEntityCollectable(mergeTarget) == 2 then
+											            previousQuantity = GetEntityQuantity(mergeTarget)
+											            validTarget = previousQuantity > 0 and previousQuantity < 2147483647
+											        end
+											        if validTarget then
+											            MoveInventoryItem(tinventorysource,tinventorydest,-1,entityindexfrom,-1)
+											            local sourceHasItem = false
+											            local destinationHasItem = false
+											            local destinationHasTarget = false
+											            for n = 1, GetInventoryQuantity(tinventorysource) do
+											                if GetInventoryItemID(tinventorysource,n) == entityindexfrom then
+											                    sourceHasItem = true
+											                end
+											            end
+											            for n = 1, GetInventoryQuantity(tinventorydest) do
+											                if GetInventoryItem(tinventorydest,n) == tcollectionindex then
+											                    local candidate = GetInventoryItemID(tinventorydest,n)
+											                    if candidate == entityindexfrom then destinationHasItem = true end
+											                    if candidate == mergeTarget then destinationHasTarget = true end
+											                end
+											            end
+											            if mergeTarget == 0 then
+											                tradeSucceeded = not sourceHasItem and destinationHasItem
+											                    and GetEntityQuantity(entityindexfrom) == 1
+											            else
+											                tradeSucceeded = not sourceHasItem and not destinationHasItem
+											                    and destinationHasTarget
+											                    and GetEntityQuantity(entityindexfrom) == 0
+											                    and GetEntityQuantity(mergeTarget) == previousQuantity + 1
+											            end
+											            g_UserGlobalContainerRefresh = 1
+											        end
 											    end
 											    if not tradeSucceeded then
 											        PromptDuration("Resource transfer failed",2000)
