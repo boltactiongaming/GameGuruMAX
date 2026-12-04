@@ -2014,19 +2014,120 @@ static int LUA_GETTOP(lua_State* L)
 	 lua_pushinteger(L, iReturnValue);
 	 return 1;
  }
+
+ static void SyncPersistentItemQuantity(
+	 int e,
+	 int previousQuantity,
+	 int newQuantity)
+ {
+	 if (e <= 0 || e >= t.entityelement.size())
+		 return;
+
+	 const auto& entity = t.entityelement[e];
+
+	 // Only synchronize resource items.
+	 if (entity.bankindex <= 0 ||
+		 entity.eleprof.iscollectable != 2)
+	 {
+		 return;
+	 }
+
+	 const GUID itemGUID = entity.persistentGUID;
+
+	 if (IsPersistentGUIDEmpty(itemGUID))
+		 return;
+
+	 const auto* current =
+		 g_persistentItemRegistry.Find(itemGUID);
+
+	 if (!current)
+	 {
+		 OutputDebugStringA(
+			 ("PERSISTENT QUANTITY: Deferred: unregistered item"
+				 " | GUID=" +
+				 PersistentGUIDToString(itemGUID) +
+				 "\n").c_str());
+
+		 return;
+	 }
+
+	 // Zero quantities require transaction context.
+	 // Do not automatically destroy the logical item.
+	 if (newQuantity <= 0)
+	 {
+		 OutputDebugStringA(
+			 ("PERSISTENT QUANTITY: Deferred: non-positive quantity"
+				 " | GUID=" +
+				 PersistentGUIDToString(itemGUID) +
+				 " | Requested=" +
+				 std::to_string(newQuantity) +
+				 "\n").c_str());
+
+		 return;
+	 }
+
+	 const int registryQuantity = current->quantity;
+
+	 // Nothing to synchronize.
+	 if (registryQuantity == newQuantity)
+		 return;
+
+	 if (!g_persistentItemRegistry.SetQuantity(
+		 itemGUID, newQuantity))
+	 {
+		 OutputDebugStringA(
+			 ("PERSISTENT QUANTITY: Rejected: registry mutation failed"
+				 " | GUID=" +
+				 PersistentGUIDToString(itemGUID) +
+				 "\n").c_str());
+
+		 return;
+	 }
+
+	 const std::string message =
+		 std::string("PERSISTENT QUANTITY: Update") +
+		 " | Entity=" + std::to_string(e) +
+		 " | GUID=" + PersistentGUIDToString(itemGUID) +
+		 " | Engine=" + std::to_string(previousQuantity) +
+		 "->" + std::to_string(newQuantity) +
+		 " | Registry=" + std::to_string(registryQuantity) +
+		 "->" + std::to_string(newQuantity) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+ }
+
+
  int SetEntityQuantity(lua_State* L)
  {
 	 lua = L;
+
 	 int n = LUA_GETTOP(L);
 	 if (n < 2) return 0;
+
 	 int iEntityIndex = lua_tonumber(L, 1);
-	 if (iEntityIndex > 0)
+
+	 if (iEntityIndex > 0 &&
+		 iEntityIndex < t.entityelement.size())
 	 {
 		 int iQty = lua_tonumber(L, 2);
+
+		 const int previousQuantity =
+			 t.entityelement[iEntityIndex].eleprof.quantity;
+
+		 // Preserve existing engine behavior.
 		 t.entityelement[iEntityIndex].eleprof.quantity = iQty;
+
+		 // Synchronize the persistent registry.
+		 SyncPersistentItemQuantity(
+			 iEntityIndex,
+			 previousQuantity,
+			 iQty);
 	 }
+
 	 return 0;
  }
+
  int GetEntityQuantity(lua_State* L)
  {
 	 lua = L;
