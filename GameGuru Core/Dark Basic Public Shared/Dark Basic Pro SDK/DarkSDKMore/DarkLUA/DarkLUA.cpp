@@ -1499,6 +1499,194 @@ static int LUA_GETTOP(lua_State* L)
 	 lua_pushboolean(L, true);
 	 return 1;
  }
+
+ static bool SyncPersistentResourceMerge(
+	 const char* operation,
+	 int destinationContainerIndex,
+	 const inventoryContainerType& destinationItem,
+	 int sourceEntity,
+	 const GUID& sourceGUID,
+	 int quantityToAdd)
+ {
+	 const std::string prefix =
+		 std::string("PERSISTENT MERGE: ") + operation;
+
+	 const int destinationEntity = destinationItem.e;
+
+	 // Validate both physical representations.
+	 if (destinationEntity <= 0 ||
+		 destinationEntity >= t.entityelement.size() ||
+		 sourceEntity <= 0 ||
+		 sourceEntity >= t.entityelement.size() ||
+		 destinationEntity == sourceEntity)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: invalid entities\n").c_str());
+
+		 return false;
+	 }
+
+	 const auto& destination =
+		 t.entityelement[destinationEntity];
+
+	 const auto& source =
+		 t.entityelement[sourceEntity];
+
+	 if (destination.bankindex <= 0 ||
+		 source.bankindex <= 0 ||
+		 destination.eleprof.iscollectable != 2 ||
+		 source.eleprof.iscollectable != 2)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: invalid resource types\n").c_str());
+
+		 return false;
+	 }
+
+	 const GUID destinationGUID =
+		 destinationItem.persistentGUID;
+
+	 // Verify inventory identity matches physical identity.
+	 if (IsPersistentGUIDEmpty(destinationGUID) ||
+		 IsPersistentGUIDEmpty(sourceGUID) ||
+		 !IsEqualGUID(destinationGUID,
+			 destination.persistentGUID) ||
+		 !IsEqualGUID(sourceGUID,
+			 source.persistentGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: invalid identity binding\n").c_str());
+
+		 return false;
+	 }
+
+	 const auto* destinationRecord =
+		 g_persistentItemRegistry.Find(destinationGUID);
+
+	 const auto* sourceRecord =
+		 g_persistentItemRegistry.Find(sourceGUID);
+
+	 if (!destinationRecord || !sourceRecord)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: unregistered instance\n").c_str());
+
+		 return false;
+	 }
+
+	 // Never resurrect a retired resource identity.
+	 if (destinationRecord->location.type ==
+		 ItemLocationType::Destroyed ||
+		 sourceRecord->location.type ==
+		 ItemLocationType::Destroyed)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: retired instance\n").c_str());
+
+		 return false;
+	 }
+
+	 // Only identical definitions can merge.
+	 if (!IsEqualGUID(
+		 destinationRecord->definitionGUID,
+		 sourceRecord->definitionGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: definition mismatch\n").c_str());
+
+		 return false;
+	 }
+
+	 // Verify destination ownership.
+	 const GUID containerGUID =
+		 GetRuntimeInventoryContainerGUID(
+			 destinationContainerIndex);
+
+	 if (IsPersistentGUIDEmpty(containerGUID) ||
+		 !g_persistentContainerRegistry.Contains(containerGUID) ||
+		 destinationRecord->location.type !=
+		 ItemLocationType::Container ||
+		 !IsEqualGUID(
+			 destinationRecord->location.containerGUID,
+			 containerGUID) ||
+		 destinationRecord->location.slot !=
+		 destinationItem.slot)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: destination ownership mismatch\n").c_str());
+
+		 return false;
+	 }
+
+	 // Capture quantities before the legacy mutation.
+	 const int destinationQuantity =
+		 destination.eleprof.quantity;
+
+	 const int sourceQuantity =
+		 source.eleprof.quantity;
+
+	 // Both systems must agree before merging.
+	 if (destinationRecord->quantity != destinationQuantity ||
+		 sourceRecord->quantity != sourceQuantity ||
+		 sourceQuantity != quantityToAdd)
+	 {
+		 const std::string message =
+			 prefix +
+			 " | Rejected: quantity mismatch" +
+			 " | DestinationEngine=" +
+			 std::to_string(destinationQuantity) +
+			 " | DestinationRegistry=" +
+			 std::to_string(destinationRecord->quantity) +
+			 " | SourceEngine=" +
+			 std::to_string(sourceQuantity) +
+			 " | SourceRegistry=" +
+			 std::to_string(sourceRecord->quantity) +
+			 " | Requested=" +
+			 std::to_string(quantityToAdd) +
+			 "\n";
+
+		 OutputDebugStringA(message.c_str());
+
+		 return false;
+	 }
+
+	 // Perform the atomic registry transaction.
+	 if (!g_persistentItemRegistry.MergeStacks(
+		 destinationGUID, sourceGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: registry transaction failed\n").c_str());
+
+		 return false;
+	 }
+
+	 const std::string message =
+		 prefix +
+		 " | DestinationEntity=" +
+		 std::to_string(destinationEntity) +
+		 " | DestinationGUID=" +
+		 PersistentGUIDToString(destinationGUID) +
+		 " | SourceEntity=" +
+		 std::to_string(sourceEntity) +
+		 " | SourceGUID=" +
+		 PersistentGUIDToString(sourceGUID) +
+		 " | Container=" +
+		 PersistentGUIDToString(containerGUID) +
+		 " | Slot=" +
+		 std::to_string(destinationItem.slot) +
+		 " | Quantity=" +
+		 std::to_string(destinationQuantity) +
+		 "+" +
+		 std::to_string(sourceQuantity) +
+		 "->" +
+		 std::to_string(destinationQuantity + sourceQuantity) +
+		 " | Source=Destroyed\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 return true;
+ }
+
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
@@ -1675,6 +1863,20 @@ static int LUA_GETTOP(lua_State* L)
 													// merge both objects into the present one in the container
 													int iQtyToAdd = t.entityelement[iEntityIndex].eleprof.quantity;
 													if (iQtyToAdd < 1) iQtyToAdd = 1;
+
+													// Synchronize the resource merge before legacy
+													// quantities are modified. Exclude forced restoration.
+													if (!bForceMode)
+													{
+														SyncPersistentResourceMerge(
+															"Pickup",
+															containerindex,
+															t.inventoryContainer[containerindex][n],
+															iEntityIndex,
+															t.entityelement[iEntityIndex].persistentGUID,
+															iQtyToAdd);
+													}
+
 													t.entityelement[existingee].eleprof.quantity += iQtyToAdd;
 
 													// hide other object until need again
@@ -1698,7 +1900,6 @@ static int LUA_GETTOP(lua_State* L)
 						}
 
 						// finally add to list
-						// finally add to list
 						if (iReturnSlot != -1)
 						{
 							if (item.e > 0)
@@ -1715,12 +1916,11 @@ static int LUA_GETTOP(lua_State* L)
 							DebugPersistentInventoryItem(
 								"Collect", containerindex, item);
 
-							// Synchronize ordinary entity-backed collection.
-							// Forced restoration and resource transactions
-							// are handled separately.
+							// Synchronize entity-backed collection.
+							// Forced restoration is handled separately.
 							if (!bForceMode &&
 								item.e > 0 &&
-								t.entityelement[item.e].eleprof.iscollectable != 2)
+								item.e < t.entityelement.size())
 							{
 								SyncPersistentInventoryLocation(
 									"Pickup", containerindex, item);
@@ -9577,6 +9777,17 @@ int MoveInventoryItem (lua_State* L)
 									{
 										int iQtyToAdd = t.entityelement[item.e].eleprof.quantity;
 										if (iQtyToAdd < 1) iQtyToAdd = 1;
+
+										// Synchronize the resource merge before modifying
+										// the physical entity quantities.
+										SyncPersistentResourceMerge(
+											"Transfer",
+											bothplayercontainersto,
+											t.inventoryContainer[bothplayercontainersto][n],
+											item.e,
+											item.persistentGUID,
+											iQtyToAdd);
+
 										t.entityelement[ee].eleprof.quantity += iQtyToAdd;
 										t.entityelement[item.e].eleprof.quantity = 0;
 										bWeAddedToQuantityOfAnother = true;
@@ -9593,10 +9804,8 @@ int MoveInventoryItem (lua_State* L)
 							DebugPersistentInventoryItem(
 								"Transfer", bothplayercontainersto, item);
 
-							// Resource ownership and quantity transactions
-							// will be integrated separately.
 							if (item.e > 0 &&
-								t.entityelement[item.e].eleprof.iscollectable != 2)
+								item.e < t.entityelement.size())
 							{
 								SyncPersistentInventoryLocation(
 									"Transfer", bothplayercontainersto, item);
