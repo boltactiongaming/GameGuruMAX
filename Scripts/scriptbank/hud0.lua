@@ -88,7 +88,9 @@ local function craftPlan()
     if GetInventoryQuantity(recipes) ~= 1 then return reject("Select exactly one recipe") end
     local recipe = GetInventoryItem(recipes, 1)
     if recipe <= 0 then return reject("Invalid recipe") end
-    if GetCollectionItemAttribute(recipe, "style") ~= "recipe" then return reject("Not a recipe") end
+    local style = GetCollectionItemAttribute(recipe, "style")
+    if style:sub(1,6) ~= "recipe" then return reject("Not a recipe") end
+    if g_CraftingClass ~= "" and style:sub(8) ~= g_CraftingClass then return reject("Wrong crafting class") end
     local name = GetCollectionItemAttribute(recipe, "description")
     local output = 0
     for ee = 1, g_EntityElementMax do
@@ -139,19 +141,29 @@ end
 
 local function reportCraftPlan()
     local plan, reason = craftPlan()
-    local lines = {}
     if not plan then
-        lines[1] = "Rejected: " .. reason
+        if PersistentCraftDiagnostic then PersistentCraftDiagnostic("Rejected: " .. reason) end
+        PromptDuration(reason, 5000)
+        return
+    end
+    if not CommitPersistentCraft then
+        PromptDuration("Crafting transaction API unavailable", 5000)
+        return
+    end
+    local args = {plan.container, plan.output}
+    for _, row in ipairs(plan.rows) do
+        args[#args+1] = row.entity
+        args[#args+1] = row.guid
+        args[#args+1] = row.quantity
+        args[#args+1] = row.consume
+        args[#args+1] = row.slot
+    end
+    if CommitPersistentCraft((table.unpack or unpack)(args)) then
+        g_UserGlobalContainerRefresh = 1
+        PromptDuration("Crafted: " .. plan.name, 3000)
     else
-        lines[1] = "Validated (dry run): " .. plan.container .. " -> " .. plan.name
-        for _, row in ipairs(plan.rows) do
-            lines[#lines+1] = row.title.." | Entity="..row.entity.." | GUID="..row.guid.." | Slot="..row.slot.." | Quantity="..row.quantity.." Consume="..row.consume.." Remaining="..row.remaining
-        end
+        PromptDuration("Crafting transaction rejected", 5000)
     end
-    for _, line in ipairs(lines) do
-        if PersistentCraftDiagnostic then PersistentCraftDiagnostic(line) else print("PERSISTENT CRAFT: "..line) end
-    end
-    PromptDuration("Craft plan: " .. (plan and "validated (no items consumed)" or reason), 5000)
 end
 
 function hud0.init()

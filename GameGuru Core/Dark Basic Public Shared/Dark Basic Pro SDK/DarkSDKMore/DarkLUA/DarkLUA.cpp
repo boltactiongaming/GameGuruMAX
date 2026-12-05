@@ -13520,6 +13520,133 @@ int lua_set_lut(lua_State* L)
 }
 
 // Persistent Entity Identity - Lua interface
+// Phase 4C.5e.2c: execute a validated Lua ingredient plan.
+// Recipe semantics are checked by the caller; native code checks ownership.
+static int CommitPersistentCraft(lua_State* L)
+{
+    lua = L;
+    auto reject = [L](const char* why) -> int {
+        OutputDebugStringA((std::string("PERSISTENT CRAFT: Rejected | ") + why + "\n").c_str());
+        lua_pushboolean(L, false); return 1;
+    };
+    const int n = LUA_GETTOP(L);
+    if (n < 7 || (n-2)%5 || lua_type(L,1)!=LUA_TSTRING)
+        return reject("Invalid plan arguments");
+    auto integer = [L](int i, int minimum, int& out) -> bool {
+        if (lua_type(L,i)!=LUA_TNUMBER) return false;
+        const lua_Number v=lua_tonumber(L,i);
+        if (!(v>=minimum && v<=2147483647.0)) return false;
+        out=static_cast<int>(v); return v==out;
+    };
+    size_t len=0;
+    const char* name=lua_tolstring(L,1,&len);
+    if (!name || !len || len>=512 || strlen(name)!=len) return reject("Invalid container");
+    char sourceName[512]; strcpy(sourceName,name);
+    char playerName[]="inventory:player";
+    const int c=FindInventoryIndex(sourceName), p=FindInventoryIndex(playerName);
+    if (c<0 || p!=0 || c==p) return reject("Invalid ingredient container");
+    const GUID sourceContainer=GetRuntimeInventoryContainerGUID(c);
+    const GUID playerContainer=GetRuntimeInventoryContainerGUID(p);
+    if (!g_persistentContainerRegistry.Contains(sourceContainer) ||
+        !g_persistentContainerRegistry.Contains(playerContainer)) return reject("Unbound container");
+    int templateE=0;
+    if (!integer(2,1,templateE) || templateE>=t.entityelement.size()) return reject("Invalid template");
+    const int bank=t.entityelement[templateE].bankindex;
+    const int kind=t.entityelement[templateE].eleprof.iscollectable;
+    if (bank<=0 || (kind!=1 && kind!=2)) return reject("Invalid output type");
+    int collection=0;
+    if (t.entityprofile[bank].isweapon>0)
+        collection=find_rpg_collectionindex(t.entityprofile[bank].isweapon_s.Get());
+    if (collection<=0) collection=find_rpg_collectionindex(t.entityelement[templateE].eleprof.name_s.Get());
+    if (collection<=0 || collection>g_collectionList.size()) return reject("Missing output definition");
+    const GUID definition=g_collectionList[collection-1].definitionGUID;
+    if (IsPersistentGUIDEmpty(definition)) return reject("Missing definition GUID");
+    std::vector<PersistentConsumption> inputs;
+    std::vector<int> entities;
+    for (int i=3;i<=n;i+=5) {
+        int e=0,qty=0,take=0,slot=0;
+        if (!integer(i,1,e) || e>=t.entityelement.size() || lua_type(L,i+1)!=LUA_TSTRING ||
+            !integer(i+2,1,qty) || !integer(i+3,1,take) || !integer(i+4,0,slot) || take>qty)
+            return reject("Invalid ingredient row");
+        const auto& entity=t.entityelement[e];
+        const int type=entity.eleprof.iscollectable;
+        const GUID guid=entity.persistentGUID;
+        const auto* record=g_persistentItemRegistry.Find(guid);
+		if (entity.bankindex <= 0 || (type != 1 && type != 2) ||
+            PersistentGUIDToString(guid)!=lua_tostring(L,i+1) || !record ||
+            record->quantity!=qty || (type==2?entity.eleprof.quantity:1)!=qty ||
+            record->location.slot!=slot || !IsEqualGUID(record->location.containerGUID,sourceContainer) ||
+            !ValidatePersistentResourceOwner(e,*record)) return reject("Stale ingredient or invalid ownership");
+        for (int prior:entities) if (prior==e) return reject("Duplicate ingredient");
+        PersistentConsumption input; input.expected=*record; input.quantity=take;
+        inputs.push_back(input); entities.push_back(e);
+    }
+    auto& entries=t.inventoryContainer[p];
+    PersistentItemInstance output;
+    output.definitionGUID=definition; output.quantity=1;
+    output.location.type=ItemLocationType::Container; output.location.containerGUID=playerContainer;
+    int newE=0, mergeE=0;
+    if (kind==2) for (const auto& entry:entries) {
+        if (entry.collectionID!=collection) continue;
+        if (entry.e<=0 || entry.e>=t.entityelement.size()) return reject("Invalid output stack");
+        const auto& entity=t.entityelement[entry.e];
+        const auto* record=g_persistentItemRegistry.Find(entry.persistentGUID);
+        if (!record || entity.eleprof.iscollectable!=2 || record->quantity!=entity.eleprof.quantity ||
+            !IsEqualGUID(entity.persistentGUID,entry.persistentGUID) ||
+            !ValidatePersistentResourceOwner(entry.e,*record)) return reject("Invalid output stack ownership");
+        mergeE=entry.e; output.instanceGUID=entry.persistentGUID; output.location.slot=entry.slot; break;
+    }
+    auto rollback=[&]() {
+        if (newE<=0) return;
+        for (auto it=entries.begin();it!=entries.end();++it) if (it->e==newE) {entries.erase(it);break;}
+        if (newE>t.storedentityelementlist) {
+            lua_settop(L,0); lua_pushinteger(L,newE); DeleteNewEntity(L);
+        } else {
+            auto& entity=t.entityelement[newE];
+            entity.active=0; entity.lua.flagschanged=2; entity.eleprof.quantity=0;
+            entity.eleprof.phyalways=0;
+            int saved=t.e; t.e=newE; entity_lua_collisionoff(); t.e=saved;
+            if (entity.obj>0 && ObjectExist(entity.obj)) HideObject(entity.obj);
+            OutputDebugStringA("PERSISTENT CRAFT: Rollback quarantined reused entity slot\n");
+        }
+    };
+    if (!mergeE) {
+        int slot=0;
+        for (;;) { bool occupied=false; for (const auto& entry:entries) if(entry.slot==slot) {occupied=true;break;} if(!occupied) break; ++slot; }
+        output.location.slot=slot;
+        entries.reserve(entries.size()+1); vSpawnList.reserve(vSpawnList.size()+1);
+        newE=SpawnNewEntityCore(templateE);
+        if (newE<=0 || newE>=t.entityelement.size()) return reject("Output allocation failed");
+        output.instanceGUID=t.entityelement[newE].persistentGUID;
+        if (IsPersistentGUIDEmpty(output.instanceGUID) || g_persistentItemRegistry.Contains(output.instanceGUID)) {
+            rollback(); return reject("Invalid output identity");
+        }
+        t.entityelement[newE].consumed=0; t.entityelement[newE].eleprof.quantity=1;
+        lua_settop(L,0); lua_pushinteger(L,newE); lua_pushinteger(L,1); lua_pushinteger(L,slot);
+        SetEntityCollectedEx(L,false);
+        bool bound=false;
+        for (const auto& entry:entries) if(entry.e==newE && entry.slot==slot && entry.collectionID==collection && IsEqualGUID(entry.persistentGUID,output.instanceGUID)) bound=true;
+        if (!bound || !t.entityelement[newE].collected) {rollback();return reject("Output collection failed");}
+    }
+    if (!g_persistentItemRegistry.TransformItems(inputs,output,mergeE!=0)) {
+        rollback(); return reject("Registry transaction failed");
+    }
+    for (size_t i=0;i<inputs.size();++i) {
+        const int e=entities[i], left=inputs[i].expected.quantity-inputs[i].quantity;
+        t.entityelement[e].eleprof.quantity=left;
+        if (!left) {
+            lua_settop(L,0); lua_pushinteger(L,e); lua_pushinteger(L,0); lua_pushinteger(L,0);
+            SetEntityCollectedEx(L,false);
+            t.entityelement[e].active=1; t.entityelement[e].destroyme=1;
+        }
+        OutputDebugStringA((std::string("PERSISTENT CRAFT: Consume | GUID=")+PersistentGUIDToString(inputs[i].expected.instanceGUID)+" | Quantity="+std::to_string(inputs[i].expected.quantity)+"->"+std::to_string(left)+"\n").c_str());
+    }
+    if (mergeE) ++t.entityelement[mergeE].eleprof.quantity;
+    else { t.entityelement[newE].active=0; t.entityelement[newE].lua.flagschanged=123; vSpawnList.push_back(newE); }
+    OutputDebugStringA((std::string("PERSISTENT CRAFT: Committed | OutputGUID=")+PersistentGUIDToString(output.instanceGUID)+" | Mode="+(mergeE?"Merge":"Create")+" | Registry total="+std::to_string(g_persistentItemRegistry.Count())+"\n").c_str());
+    lua_settop(L,0); lua_pushboolean(L,true); return 1;
+}
+
 static int PersistentCraftDiagnostic(lua_State* L)
 {
     if (lua_gettop(L) != 1 || !lua_isstring(L, 1)) return 0;
@@ -14990,6 +15117,7 @@ void addFunctions()
 	lua_register(lua, "GetEntityName", GetEntityName);
 	lua_register(lua, "GetEntityGUID", GetEntityGUID);
 	lua_register(lua, "PersistentCraftDiagnostic", PersistentCraftDiagnostic);
+	lua_register(lua, "CommitPersistentCraft", CommitPersistentCraft);
 
 	lua_register(lua, "GetEntityProjectGlobal", GetEntityProjectGlobal);
 	lua_register(lua, "GetEntityCollectable", GetEntityCollectable);
