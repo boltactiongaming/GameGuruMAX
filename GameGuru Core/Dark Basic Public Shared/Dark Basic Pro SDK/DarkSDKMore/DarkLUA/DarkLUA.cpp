@@ -13520,6 +13520,16 @@ int lua_set_lut(lua_State* L)
 }
 
 // Persistent Entity Identity - Lua interface
+static int PersistentCraftDiagnostic(lua_State* L)
+{
+    if (lua_gettop(L) != 1 || !lua_isstring(L, 1)) return 0;
+    std::string message = "PERSISTENT CRAFT: ";
+    message += lua_tostring(L, 1);
+    message += "\n";
+    OutputDebugStringA(message.c_str());
+    return 0;
+}
+
 int GetEntityGUID(lua_State* L)
 {
 	int e = (int)luaL_checkinteger(L, 1);
@@ -14979,6 +14989,7 @@ void addFunctions()
 	// Persistent GUID Functions
 	lua_register(lua, "GetEntityName", GetEntityName);
 	lua_register(lua, "GetEntityGUID", GetEntityGUID);
+	lua_register(lua, "PersistentCraftDiagnostic", PersistentCraftDiagnostic);
 
 	lua_register(lua, "GetEntityProjectGlobal", GetEntityProjectGlobal);
 	lua_register(lua, "GetEntityCollectable", GetEntityCollectable);
