@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#include <cmath>
 // Persistent GUID addons
 #include "M-RPG.h"
 #include "PersistentGUID.h"
@@ -4019,7 +4020,7 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 	 return 0;
  }
 
- int SpawnNewEntityCore(int iEntityIndex)
+ static int SpawnNewEntityCoreAt(int iEntityIndex, const ItemLocation* destination)
  {
 	#ifdef OPTICK_ENABLE
 	OPTICK_EVENT();
@@ -4035,6 +4036,12 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 	t.gridentityposx_f = t.entityelement[iEntityIndex].x;
 	t.gridentityposy_f = t.entityelement[iEntityIndex].y;
 	t.gridentityposz_f = t.entityelement[iEntityIndex].z;
+	if (destination)
+	{
+		t.gridentityposx_f = destination->x;
+		t.gridentityposy_f = destination->y;
+		t.gridentityposz_f = destination->z;
+	}
 	t.gridentityrotatex_f = t.entityelement[iEntityIndex].rx;
 	t.gridentityrotatey_f = t.entityelement[iEntityIndex].ry;
 	t.gridentityrotatez_f = t.entityelement[iEntityIndex].rz;
@@ -4058,6 +4065,13 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 	bNextObjectMustBeClone = false;
 
 	t.e = t.tupdatee;
+	if (t.e <= 0 || t.e == iEntityIndex || t.e >= t.entityelement.size() ||
+		t.entityelement[t.e].bankindex <= 0)
+	{
+		t.e = storee; t.entid = storeentid; t.gridentity = 0;
+		t.bSpawnCalledFromLua = false;
+		return -1;
+	}
 	t.entityelement[t.e].eleprof = t.entityelement[iEntityIndex].eleprof;
 	t.entityelement[t.e].scalex = t.entityelement[iEntityIndex].scalex;
 	t.entityelement[t.e].scaley = t.entityelement[iEntityIndex].scaley;
@@ -4090,6 +4104,11 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 	return iNewE;
  }
  
+ int SpawnNewEntityCore(int iEntityIndex)
+ {
+     return SpawnNewEntityCoreAt(iEntityIndex, nullptr);
+ }
+
  std::vector<int> vSpawnList;
 
  int SpawnNewEntity(lua_State* L)
@@ -4102,7 +4121,7 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 	 if (iEntityIndex > 0)
 	 {
 		 iNewE = SpawnNewEntityCore(iEntityIndex);
-		 vSpawnList.push_back(iNewE);
+		 if (iNewE > 0) vSpawnList.push_back(iNewE);
 		 char pMsg[256];
 		 sprintf(pMsg, "SpawnNewEntityCore : %d from %d", iNewE, iEntityIndex);
 		 timestampactivity(0, pMsg);
@@ -9729,6 +9748,83 @@ int FindInventoryIndex (LPSTR pNameOfInventory)
 
 
 // Partial stack transfer into a container without a matching stack.
+static int SplitPersistentResourceToWorld(lua_State* L)
+{
+    lua = L;
+    auto reject = [L](const char* reason) -> int {
+        OutputDebugStringA((std::string("PERSISTENT SPLIT: World rejected | ") + reason + "\n").c_str());
+        lua_pushinteger(L, 0);
+        return 1;
+    };
+    if (LUA_GETTOP(L) != 4) return reject("Expected source and XYZ");
+    for (int i = 1; i <= 4; ++i)
+        if (lua_type(L,i) != LUA_TNUMBER) return reject("Invalid argument type");
+    const lua_Number e = lua_tonumber(L,1);
+    if (!(e >= 1 && e < t.entityelement.size() && e <= 2147483647.0))
+        return reject("Invalid source index");
+    const int sourceE = static_cast<int>(e);
+    if (e != sourceE) return reject("Expected integer source");
+    const GUID sourceGUID = t.entityelement[sourceE].persistentGUID;
+    const auto* record = g_persistentItemRegistry.Find(sourceGUID);
+    const int oldQty = t.entityelement[sourceE].eleprof.quantity;
+    if (t.entityelement[sourceE].bankindex <= 0 ||
+        t.entityelement[sourceE].eleprof.iscollectable != 2 || oldQty <= 1 ||
+        !record || record->quantity != oldQty || !ValidatePersistentResourceOwner(sourceE,*record))
+        return reject("Invalid source stack");
+    ItemLocation destination;
+    destination.type = ItemLocationType::World;
+    destination.levelGUID = g_currentLevelGUID;
+    destination.x = static_cast<float>(lua_tonumber(L,2));
+    destination.y = static_cast<float>(lua_tonumber(L,3));
+    destination.z = static_cast<float>(lua_tonumber(L,4));
+    destination.rx = t.entityelement[sourceE].rx;
+    destination.ry = t.entityelement[sourceE].ry;
+    destination.rz = t.entityelement[sourceE].rz;
+    if (IsPersistentGUIDEmpty(destination.levelGUID) ||
+        !std::isfinite(destination.x) || !std::isfinite(destination.y) || !std::isfinite(destination.z) ||
+        !std::isfinite(destination.rx) || !std::isfinite(destination.ry) || !std::isfinite(destination.rz))
+        return reject("Invalid world destination");
+    vSpawnList.reserve(vSpawnList.size()+1);
+    const int newE = SpawnNewEntityCoreAt(sourceE,&destination);
+    if (newE <= 0 || newE == sourceE || newE >= t.entityelement.size())
+        return reject("Spawn failed");
+    auto rollback = [&]() {
+        if (newE > t.storedentityelementlist) {
+            lua_settop(L,0); lua_pushinteger(L,newE); DeleteNewEntity(L); lua_settop(L,0);
+        } else {
+            // Legacy deletion cannot free a reused map slot. Quarantine it instead.
+            auto& failed = t.entityelement[newE];
+            failed.active = 0; failed.collected = 1; failed.eleprof.quantity = 0;
+            failed.lua.flagschanged = 0;
+            int store = t.e; t.e = newE; entity_lua_collisionoff(); t.e = store;
+            if (failed.obj > 0) HideObject(failed.obj);
+            OutputDebugStringA("PERSISTENT SPLIT: Failed allocation quarantined in reused slot\n");
+        }
+    };
+    const GUID newGUID = t.entityelement[newE].persistentGUID;
+    if (t.entityelement[newE].eleprof.iscollectable != 2 ||
+        t.entityelement[newE].collected != 0 || IsPersistentGUIDEmpty(newGUID) ||
+        g_persistentItemRegistry.Contains(newGUID)) {
+        rollback(); return reject("Invalid spawned identity");
+    }
+    if (!g_persistentItemRegistry.SplitStack(sourceGUID,newGUID,1,destination)) {
+        rollback(); return reject("Registry split failed");
+    }
+    t.entityelement[sourceE].eleprof.quantity = oldQty-1;
+    t.entityelement[newE].eleprof.quantity = 1;
+    t.entityelement[newE].consumed = 0;
+	// Leave activation to the engine's deferred spawn lifecycle.
+	t.entityelement[newE].active = 0;
+	t.entityelement[newE].lua.flagschanged = 123;
+    vSpawnList.push_back(newE);
+    OutputDebugStringA((std::string("PERSISTENT SPLIT: World allocation | SourceEntity=") + std::to_string(sourceE) +
+        " | SourceGUID=" + PersistentGUIDToString(sourceGUID) + " | NewEntity=" + std::to_string(newE) +
+        " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) +
+        "->" + std::to_string(oldQty-1) + "+1 | Level=" + PersistentGUIDToString(destination.levelGUID) + "\n").c_str());
+    lua_pushinteger(L,newE);
+    return 1;
+}
+
 static int SplitPersistentResourceToContainer(lua_State* L)
 {
     lua = L;
@@ -9814,7 +9910,10 @@ static int SplitPersistentResourceToContainer(lua_State* L)
         rollback(); return reject("Registry split failed");
     }
     t.entityelement[sourceE].eleprof.quantity = oldQty - quantity;
-    t.entityelement[newE].active = c <= 1 ? 1 : 0;
+	// Allow the engine to initialize the cloned entity and
+	// determine its active state based on container ownership.
+	t.entityelement[newE].active = 0;
+	t.entityelement[newE].lua.flagschanged = 123;
     OutputDebugStringA((std::string("PERSISTENT SPLIT: Container | SourceGUID=") + PersistentGUIDToString(sourceGUID) +
         " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) + "->" +
         std::to_string(oldQty-quantity) + "+" + std::to_string(quantity) + " | Container=" +
@@ -14867,6 +14966,7 @@ void addFunctions()
 	lua_register(lua, "CommitPersistentResourceSplit", CommitPersistentResourceSplit);
 	lua_register(lua, "TransferPersistentResourceQuantity", TransferPersistentResourceQuantity);
 	lua_register(lua, "SplitPersistentResourceToContainer", SplitPersistentResourceToContainer);
+	lua_register(lua, "SplitPersistentResourceToWorld", SplitPersistentResourceToWorld);
 	lua_register(lua, "SetEntityCollectedForce", SetEntityCollectedForce);
 	lua_register(lua, "SetEntityUsed", SetEntityUsed);
 	lua_register(lua, "GetEntityObjective", GetEntityObjective);

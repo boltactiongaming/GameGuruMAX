@@ -1328,7 +1328,10 @@ function hud0.main()
 										local entityindex = GetInventoryItemID(inventorycontainer,tinventoryindex)
 										if entityindex > 0 then
 											local floorlevelfordrop = RDGetYFromMeshPosition(g_PlayerPosX,g_PlayerPosY,g_PlayerPosZ)
-											local floorlevelhitvalue = IntersectAll(g_PlayerPosX,g_PlayerPosY,g_PlayerPosZ,g_PlayerPosX,floorlevelfordrop-10.0,g_PlayerPosZ,g_Entity[entityindex].obj)
+											local dropEntity = g_Entity[entityindex]
+											local ignoreObject = 0
+											if dropEntity ~= nil then ignoreObject = dropEntity.obj or 0 end
+											local floorlevelhitvalue = IntersectAll(g_PlayerPosX,g_PlayerPosY,g_PlayerPosZ,g_PlayerPosX,floorlevelfordrop-10.0,g_PlayerPosZ,ignoreObject)
 											if floorlevelhitvalue ~= 0 then 
 												floorlevelfordrop = GetIntersectCollisionY()
 											end
@@ -1386,8 +1389,20 @@ function hud0.main()
 														SetEntityActive(findunusedresourceee,1)
 
 														SetEntityQuantity(entityindex,tqty-1)
-													end
+                                                    else
+														-- PromptDuration("Dynamic drop API: " .. type(SplitPersistentResourceToWorld), 3000)
 
+														if SplitPersistentResourceToWorld ~= nil then
+                                                        local droppedE = SplitPersistentResourceToWorld(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
+                                                        if droppedE > 0 then
+                                                            -- Native allocation already placed the entity and committed both quantities.
+                                                            -- The normal spawn lifecycle initializes its Lua behavior.
+                                                            g_UserGlobalContainerRefresh = 1
+                                                        else
+                                                            PromptDuration("Unable to drop resource",2000)
+                                                        end
+                                                    end
+													end
 													tcancelregulardrop = 1
 												end
 											end
@@ -1457,7 +1472,17 @@ function hud0.main()
 											local singleResourceTransfer = entityindexfrom > 0
 											    and GetEntityCollectable(entityindexfrom) == 2
 											    and GetEntityQuantity(entityindexfrom) == 1
-											local tradeSucceeded = true
+											local partialResourceTransfer = entityindexfrom > 0
+                                                and GetEntityCollectable(entityindexfrom) == 2
+                                                and GetEntityQuantity(entityindexfrom) > 1
+                                                and entityindexto > 0
+                                                and TransferPersistentResourceQuantity ~= nil
+                                            local splitResourceTransfer = entityindexfrom > 0
+                                                and GetEntityCollectable(entityindexfrom) == 2
+                                                and GetEntityQuantity(entityindexfrom) > 1
+                                                and entityindexto == 0
+                                                and SplitPersistentResourceToContainer ~= nil
+                                            local tradeSucceeded = true
 											if singleResourceTransfer then
 											    tradeSucceeded = false
 											    if tinventorysource ~= tinventorydest then
@@ -1511,6 +1536,22 @@ function hud0.main()
 											    if not tradeSucceeded then
 											        PromptDuration("Resource transfer failed",2000)
 											    end
+											elseif splitResourceTransfer then
+                                                tradeSucceeded = tinventorysource ~= tinventorydest
+                                                    and SplitPersistentResourceToContainer(entityindexfrom,tinventorydest,1)
+                                                if tradeSucceeded then
+                                                    g_UserGlobalContainerRefresh = 1
+                                                else
+                                                    PromptDuration("Resource split transfer failed",2000)
+                                                end
+                                            elseif partialResourceTransfer then
+												tradeSucceeded = tinventorysource ~= tinventorydest
+												    and TransferPersistentResourceQuantity(entityindexfrom,entityindexto,1)
+												if tradeSucceeded then
+												    g_UserGlobalContainerRefresh = 1
+												else
+												    PromptDuration("Resource quantity transfer failed",2000)
+												end
 											else
 												-- spend or gain money
 												if actionOnObject == 3 then
@@ -1564,7 +1605,7 @@ function hud0.main()
 													g_UserGlobalContainerRefresh = 1
 												end
 											end
-											if singleResourceTransfer and tradeSucceeded then
+											if (singleResourceTransfer or partialResourceTransfer or splitResourceTransfer) and tradeSucceeded then
 												-- spend or gain money
 												if actionOnObject == 3 then
 													myMoney = myMoney - thisValue
