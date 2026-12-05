@@ -10387,7 +10387,7 @@ int MoveInventoryItem (lua_State* L)
 								item.slot = slotindex;
 
 								if (item.e > 0 &&
-									t.entityelement[item.e].eleprof.iscollectable != 2)
+									item.e < t.entityelement.size())
 								{
 									SyncPersistentInventoryLocation(
 										"Reposition", bothplayercontainersfrom, item);
@@ -10405,7 +10405,7 @@ int MoveInventoryItem (lua_State* L)
 								item.slot = slotindex;
 
 								if (item.e > 0 &&
-									t.entityelement[item.e].eleprof.iscollectable != 2)
+									item.e < t.entityelement.size())
 								{
 									SyncPersistentInventoryLocation(
 										"Reposition", bothplayercontainersfrom, item);
