@@ -2409,27 +2409,54 @@ static int LUA_GETTOP(lua_State* L)
  {
 	 return SetEntityCollectedEx(L, true);
  }
+ static void SyncPersistentItemQuantity(
+	 int e,
+	 int previousQuantity,
+	 int newQuantity);
  int SetEntityUsed(lua_State* L)
  {
 	 lua = L;
 	 int n = LUA_GETTOP(L);
 	 if (n < 2) return 0;
+
 	 int iEntityIndex = lua_tonumber(L, 1);
-	 if (iEntityIndex > 0)
+
+	 if (iEntityIndex > 0 &&
+		 iEntityIndex < t.entityelement.size())
 	 {
 		 int iUsedState = lua_tonumber(L, 2);
-		 if (iUsedState < 0 && t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
+
+		 if (iUsedState < 0 &&
+			 t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
 		 {
-			 // resources can be depleted when entity used is, er, used.
-			 int qty = t.entityelement[iEntityIndex].eleprof.quantity - 1;
+			 const int previousQuantity =
+				 t.entityelement[iEntityIndex].eleprof.quantity;
+
+			 // Prevent repeated consumption of a depleted resource.
+			 const int qty =
+				 previousQuantity > 0 ? previousQuantity - 1 : 0;
+
 			 if (qty > 0)
 			 {
 				 iUsedState = 0;
 			 }
+
 			 t.entityelement[iEntityIndex].eleprof.quantity = qty;
+
+			 // Synchronize partial consumption.
+			 // Final depletion is handled by the destruction hook.
+			 if (qty > 0 && qty != previousQuantity)
+			 {
+				 SyncPersistentItemQuantity(
+					 iEntityIndex,
+					 previousQuantity,
+					 qty);
+			 }
 		 }
+
 		 t.entityelement[iEntityIndex].consumed = iUsedState;
 	 }
+
 	 return 0;
  }
 
