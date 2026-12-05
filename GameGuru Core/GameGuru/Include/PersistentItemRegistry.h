@@ -2,6 +2,7 @@
 
 #include "PersistentGUID.h"
 #include <unordered_map>
+#include <vector>
 
 enum class ItemLocationType : std::uint8_t
 {
@@ -36,6 +37,13 @@ struct PersistentItemInstance
     int quantity = 1;
 
     ItemLocation location;
+};
+
+// Expected snapshot prevents committing a stale consumption plan.
+struct PersistentConsumption
+{
+    PersistentItemInstance expected;
+    int quantity = 0;
 };
 
 class PersistentItemRegistry
@@ -76,6 +84,11 @@ public:
         const GUID& newInstanceGUID,
         int quantity,
         const ItemLocation& destination);
+    // Registry-only transaction. Output describes a new item or an
+    // increment to an existing stack; caller validates gameplay semantics.
+    bool TransformItems(const std::vector<PersistentConsumption>& inputs,
+        const PersistentItemInstance& output, bool mergeOutput);
+
     bool Destroy(
         const GUID& instanceGUID);
 
@@ -107,3 +120,5 @@ private:
 
 // Native game-session registry.
 extern PersistentItemRegistry g_persistentItemRegistry;
+
+bool RunPersistentCraftTransactionSelfTest();

@@ -1228,3 +1228,131 @@ bool RunPersistentQuantityTransferSelfTest()
 
     return true;
 }
+
+bool PersistentItemRegistry::TransformItems(
+    const std::vector<PersistentConsumption>& inputs,
+    const PersistentItemInstance& output, bool mergeOutput)
+{
+    if (inputs.empty() || !Validate(output) ||
+        output.location.type != ItemLocationType::Container)
+        return false;
+
+    // Stage only affected records, not the entire session registry.
+    std::vector<PersistentItemInstance> staged;
+    staged.reserve(inputs.size());
+    for (const auto& input : inputs)
+    {
+        const auto& expected = input.expected;
+        const auto* current = Find(expected.instanceGUID);
+        if (!current || input.quantity <= 0 ||
+            current->location.type != ItemLocationType::Container ||
+            expected.location.type != ItemLocationType::Container ||
+            !IsEqualGUID(current->definitionGUID, expected.definitionGUID) ||
+            !IsEqualGUID(current->location.containerGUID, expected.location.containerGUID) ||
+            current->location.slot != expected.location.slot ||
+            current->quantity != expected.quantity ||
+            input.quantity > current->quantity ||
+            IsEqualGUID(current->instanceGUID, output.instanceGUID))
+            return false;
+        for (const auto& prior : staged)
+            if (IsEqualGUID(prior.instanceGUID, current->instanceGUID))
+                return false; // Caller must aggregate duplicate inputs.
+        auto candidate = *current;
+        candidate.quantity -= input.quantity;
+        if (candidate.quantity == 0)
+        {
+            candidate.location = ItemLocation{};
+            candidate.location.type = ItemLocationType::Destroyed;
+        }
+        if (!Validate(candidate)) return false;
+        staged.push_back(candidate);
+    }
+
+    PersistentItemInstance produced = output;
+    if (mergeOutput)
+    {
+        const auto* current = Find(output.instanceGUID);
+        if (!current || current->location.type != ItemLocationType::Container ||
+            !IsEqualGUID(current->definitionGUID, output.definitionGUID) ||
+            !IsEqualGUID(current->location.containerGUID, output.location.containerGUID) ||
+            current->location.slot != output.location.slot ||
+            output.quantity > (std::numeric_limits<int>::max)() - current->quantity)
+            return false;
+        produced = *current;
+        produced.quantity += output.quantity;
+        if (!Validate(produced)) return false;
+    }
+    else if (Contains(output.instanceGUID)) return false;
+
+    // Reject occupied output slots, except ingredients fully consumed here.
+    for (const auto& pair : m_items)
+    {
+        const auto& item = pair.second;
+        if (item.location.type != ItemLocationType::Container ||
+            !IsEqualGUID(item.location.containerGUID, output.location.containerGUID) ||
+            item.location.slot != output.location.slot) continue;
+        if (mergeOutput && IsEqualGUID(item.instanceGUID, output.instanceGUID)) continue;
+        bool retired = false;
+        for (const auto& candidate : staged)
+            if (IsEqualGUID(candidate.instanceGUID, item.instanceGUID) &&
+                candidate.location.type == ItemLocationType::Destroyed) retired = true;
+        if (!retired) return false;
+    }
+
+    // All allocations and validation precede mutation. Insertion may rehash.
+    if (!mergeOutput && !m_items.emplace(produced.instanceGUID, produced).second)
+        return false;
+    for (const auto& candidate : staged)
+        m_items.find(candidate.instanceGUID)->second = candidate;
+    if (mergeOutput)
+        m_items.find(produced.instanceGUID)->second = produced;
+    return true;
+}
+
+bool RunPersistentCraftTransactionSelfTest()
+{
+    PersistentItemRegistry registry;
+    PersistentItemInstance stone, wood, output;
+    GUID chest = {}, player = {};
+    if (!GeneratePersistentGUID(chest) || !GeneratePersistentGUID(player)) return false;
+    for (auto* item : { &stone, &wood, &output })
+    {
+        if (!GeneratePersistentGUID(item->instanceGUID) ||
+            !GeneratePersistentGUID(item->definitionGUID)) return false;
+        item->location.type = ItemLocationType::Container;
+        item->location.containerGUID = chest;
+        item->location.slot = 0;
+    }
+    stone.quantity = 5;
+    wood.location.slot = 1;
+    output.location.containerGUID = player;
+    if (!registry.Register(stone) || !registry.Register(wood)) return false;
+    PersistentConsumption a, b;
+    a.expected = stone; a.quantity = 2;
+    b.expected = wood; b.quantity = 2;
+    // Invalid second ingredient must leave first untouched.
+    if (registry.TransformItems({a,b}, output, false) || registry.Count() != 2 ||
+        registry.Find(stone.instanceGUID)->quantity != 5) return false;
+    b.quantity = 1;
+    if (registry.TransformItems({a,a}, output, false)) return false;
+    if (!registry.TransformItems({a,b}, output, false)) return false;
+    if (registry.Count() != 3 || registry.Find(stone.instanceGUID)->quantity != 3 ||
+        registry.Find(wood.instanceGUID)->location.type != ItemLocationType::Destroyed ||
+        registry.Find(output.instanceGUID)->quantity != 1) return false;
+    // Stale snapshot, existing output identity and destroyed ingredient.
+    if (registry.TransformItems({a}, output, true)) return false;
+    a.expected = *registry.Find(stone.instanceGUID); a.quantity = 1;
+    if (registry.TransformItems({a}, output, false) ||
+        registry.TransformItems({a,b}, output, true)) return false;
+    auto wrong = output; wrong.location.slot = 1;
+    if (registry.TransformItems({a}, wrong, true)) return false;
+    wrong = output; wrong.quantity = (std::numeric_limits<int>::max)();
+    if (registry.TransformItems({a}, wrong, true)) return false;
+    wrong = output;
+    if (!GeneratePersistentGUID(wrong.instanceGUID)) return false;
+    if (registry.TransformItems({a}, wrong, false)) return false;
+    if (registry.Find(stone.instanceGUID)->quantity != 3 || registry.Count() != 3) return false;
+    if (!registry.TransformItems({a}, output, true)) return false;
+    return registry.Count() == 3 && registry.Find(stone.instanceGUID)->quantity == 2 &&
+        registry.Find(output.instanceGUID)->quantity == 2;
+}
