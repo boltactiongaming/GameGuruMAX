@@ -1716,6 +1716,20 @@ static int LUA_GETTOP(lua_State* L)
 
 	 const auto& source = t.entityelement[sourceE];
 	 const auto& target = t.entityelement[targetE];
+	 // Only recycle intact, parked resource representations.
+	// Entities subjected to actual gameplay destruction
+	// must not be reused without full reinitialization.
+	 if (target.health <= 0 ||
+		 target.destroyme != 0 ||
+		 target.lua.flagschanged == 2 ||
+		 target.consumed != 0 ||
+		 target.obj <= 0)
+	 {
+		 return false;
+	 }
+
+	 if (ObjectExist(target.obj) != 1)
+		 return false;
 
 	 if (source.bankindex <= 0 ||
 		 target.bankindex <= 0 ||
@@ -9918,10 +9932,20 @@ static int SplitPersistentResourceToContainer(lua_State* L)
     }
     t.entityelement[newE].consumed = 0;
     t.entityelement[newE].eleprof.quantity = quantity;
-    // Use the existing collection path to park the physical entity, with an explicit free slot.
-    lua_settop(L,0); lua_pushinteger(L,newE); lua_pushinteger(L,3);
-    lua_pushinteger(L,slot); lua_pushstring(L,containerName);
-    SetEntityCollectedEx(L,false);
+	// Use the collection state appropriate to the destination.
+	// Player and hotkey items must remain eligible for Lua
+	// behavior execution after deferred initialization.
+	const int collectState = (c == 0) ? 1 : (c == 1) ? 2 : 3;
+
+	lua_settop(L, 0);
+	lua_pushinteger(L, newE);
+	lua_pushinteger(L, collectState);
+	lua_pushinteger(L, slot);
+
+	if (collectState == 3)
+		lua_pushstring(L, containerName);
+
+	SetEntityCollectedEx(L, false);
     bool bound = false;
     for (const auto& entry : entries)
         if (entry.e == newE && entry.slot == slot && entry.collectionID == collectionID &&
