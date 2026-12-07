@@ -7368,8 +7368,14 @@ void entity_saveelementsdata (bool bForCollectionELE)
 
 void entity_savebank ( void )
 {
+	// Deletion snapshots hold bank slots. Compacting the bank while either history
+	// contains one can make a later undo reconstruct an entirely different model.
+	// Defer only cleanup; the map.ent write below must still run normally.
+	const bool preserveUndoBank = undosys_object_has_deletion_snapshots();
+	if (preserveUndoBank && g.gcompilestandaloneexe == 0 && g.gpretestsavemode == 0)
+		OutputDebugStringA("IG UNDO: deferred asset bank compaction for live deletion snapshots\n");
 	//  Scan entire entityelement, delete all entitybank entries not used
-	if (  g.gcompilestandaloneexe == 0 && g.gpretestsavemode == 0 ) 
+	if (  g.gcompilestandaloneexe == 0 && g.gpretestsavemode == 0 && !preserveUndoBank ) 
 	{
 		if (  g.entidmaster>0 ) 
 		{
@@ -8064,6 +8070,16 @@ static void entity_addentitytomap_core_withidentity(const GUID& identity)
 		t.e = t.gridentityoverwritemode;
 	}
 
+	// Saving trims empty trailing entity slots from the active list, but does
+	// not release their allocation. An undo (or preferred-slot reinsert) can
+	// therefore legitimately restore a slot beyond the current list boundary.
+	// Publish that slot before any object update, scan or serialization.
+	if (t.e > g.entityelementlist)
+	{
+		g.entityelementlist = t.e;
+		OutputDebugStringA("IG UNDO: extended active entity list for restored slot\n");
+	}
+
 	//PE: Any newly added object should be unlocked.
 	if (t.gridentityoverwritemode == 0)
 	{
@@ -8464,8 +8480,12 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 			t.entid = pEvent->entitybankindex;
 			t.gridentity = t.entid;
 
-			//PE: Before adding to map , make sure to fillout all informations from master to t.grideleprof.
-			entity_fillgrideleproffromprofile();
+			// Undo restores the original instance profile, including Lua property values.
+			// Do not refill from the asset bank or parse the script as a new placement.
+			t.grideleprof = pEvent->instanceProfile;
+			// Deletion also removes reciprocal links from other entities. Until the
+			// undo system captures those records, do not restore one-sided links.
+			entity_cleargrideleprofrelationshipdata();
 
 			t.grideleprof.trigger.waypointzoneindex = pEvent->grideleprof_trigger_waypointzoneindex;
 			t.entitybankindex = t.entid;
@@ -8489,14 +8509,8 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 			t.gridentityscaley_f = pEvent->gridentityscaley_f + 100;
 			t.gridentityscalez_f = pEvent->gridentityscalez_f + 100;
 			t.gridentityoverwritemode = t.e;
-			entity_addentitytomap();
-
-			// Restore the original persistent entity identity.
-			if (!IsEqualGUID(pEvent->persistentGUID, GUID{}))
-			{
-				t.entityelement[pEvent->e].persistentGUID =
-					pEvent->persistentGUID;
-			}
+			entity_addentitytomap_withidentity(pEvent->persistentGUID);
+			OutputDebugStringA("IG UNDO: reconstructed entity from captured instance profile\n");
 
 			t.gridentityoverwritemode = 0;
 			t.gridentity = 0;
@@ -8553,7 +8567,7 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 		}
 
 		// and delete the event data (the action consumes the memory created to store the event data)
-		delete pEventData;
+		undosys_object_freeevent(eventtype, pEventData);
 		pEventData = NULL;
 	}
 }

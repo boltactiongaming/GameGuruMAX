@@ -47,6 +47,13 @@ void undosys_object_delete (int te, int waypointzoneindex, int editorfixed, int 
 	sUndoSysEventObjectDelete* pEvent = new sUndoSysEventObjectDelete;
 	pEvent->e = te;
 	pEvent->persistentGUID = t.entityelement[te].persistentGUID; // added GUID
+	pEvent->instanceProfile = t.entityelement[te].eleprof;
+	if (bankindex > 0 && bankindex <= g.entidmaster && bankindex < t.entitybank_s.size())
+		pEvent->assetBankPath = t.entitybank_s[bankindex].Get();
+	// These handles belong to the deleted object and must never be reused.
+	pEvent->instanceProfile.newparticle.emitterid = -1;
+	pEvent->instanceProfile.light.index = 0;
+	pEvent->instanceProfile.iFlattenID = -1;
 	pEvent->gridentity = bankindex;
 	pEvent->grideleprof_trigger_waypointzoneindex = waypointzoneindex;
 	pEvent->gridentityeditorfixed = editorfixed;
@@ -136,4 +143,47 @@ void undosys_object_group(int index)
 	
 	// add to undo stack
 	undosys_addevent(eUndoSys_Object, eUndoSys_Object_Group, pEvent);
+}
+
+// Object event payloads are owned by the undo/redo stack until consumed or cleared.
+void undosys_object_freeevent(eUndoEventType eventtype, void* pEventData)
+{
+	if (!pEventData) return;
+	switch (eventtype)
+	{
+	case eUndoSys_Object_Add: delete static_cast<sUndoSysEventObjectAdd*>(pEventData); break;
+	case eUndoSys_Object_Delete: delete static_cast<sUndoSysEventObjectDelete*>(pEventData); break;
+	case eUndoSys_Object_ChangePosRotScl: delete static_cast<sUndoSysEventObjectChangePosRotScl*>(pEventData); break;
+	case eUndoSys_Object_DeleteWaypoint: delete static_cast<sUndoSysEventObjectDeleteWaypoint*>(pEventData); break;
+	case eUndoSys_Object_Group: delete static_cast<sUndoSysEventObjectGroup*>(pEventData); break;
+	case eUndoSys_Object_UnGroup: delete static_cast<sUndoSysEventObjectUnGroup*>(pEventData); break;
+	default:
+		OutputDebugStringA("IG UNDO: unknown object event type; cannot safely release payload\n");
+		break;
+	}
+}
+
+// Inspect copies of the pointer stacks only; ownership of payloads stays in the real stacks.
+bool undosys_object_has_deletion_snapshots()
+{
+	for (int list = 0; list < 2; ++list)
+	{
+		auto events = g_UndoSysObjectStack[list];
+		while (!events.empty())
+		{
+			const auto& item = events.top();
+			if (item.event == eUndoSys_Object_Delete && item.pEventData)
+				return true;
+			events.pop();
+		}
+	}
+	return false;
+}
+
+bool undosys_object_delete_bank_matches(const sUndoSysEventObjectDelete& event)
+{
+	const int bank = event.entitybankindex;
+	return bank > 0 && bank <= g.entidmaster && bank < t.entitybank_s.size()
+		&& !event.assetBankPath.empty()
+		&& stricmp(event.assetBankPath.c_str(), t.entitybank_s[bank].Get()) == 0;
 }

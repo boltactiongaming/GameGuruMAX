@@ -112,11 +112,64 @@ void undosys_glue(int eList, int iGlueBatchCount)
 
 int g_iStoreIterationCountForLastRecurse = 0;
 
+// Validate the whole pending action, including glued master entries, before replay
+// mutates either history. Never reconstruct an entity from a mismatched bank slot.
+static bool undosys_validate_replay_assets(eUndoMasterList eList)
+{
+	auto masters = g_UndoSysMasterStack[eList];
+	auto objects = g_UndoSysObjectStack[eList];
+	if (masters.empty()) return true;
+	int remaining = masters.top().gluebatchcount;
+	if (remaining < 0) remaining = 0;
+	while (!masters.empty())
+	{
+		const auto master = masters.top();
+		masters.pop();
+		if (master.type == eUndoSys_Object)
+		{
+			for (int n = 0; n < master.count; ++n)
+			{
+				if (objects.empty()) return false;
+				const auto item = objects.top();
+				objects.pop();
+				if (item.event == eUndoSys_Object_Delete)
+				{
+					const auto* event = static_cast<const sUndoSysEventObjectDelete*>(item.pEventData);
+					if (!event) return false;
+					// A restored tail slot may be above entityelementlist, but must
+					// still be inside the allocated entity array. Reject stale history
+					// rather than writing out of bounds after a level reload.
+					if (event->e <= 0 || event->e > g.entityelementmax ||
+						event->e >= (int)t.entityelement.size())
+					{
+						OutputDebugStringA("IG UNDO: invalid reconstruction slot in replay\n");
+						return false;
+					}
+					if (!undosys_object_delete_bank_matches(*event))
+					{
+						OutputDebugStringA("IG UNDO: asset path/index mismatch in replay\n");
+						return false;
+					}
+				}
+			}
+		}
+		if (remaining == 0) return true;
+		--remaining;
+	}
+	return false;
+}
+
 void undosys_undoredoevent_core ( eUndoMasterList eList, eUndoMasterList eListForRedo, int iIterations )
 {
 	// if something on master stack
 	if (g_UndoSysMasterStack[eList].size() == 0)
 		return;
+
+	if (iIterations == -1 && !undosys_validate_replay_assets(eList))
+	{
+		OutputDebugStringA("IG UNDO: blocked replay; asset bank mismatch or invalid event batch\n");
+		return;
+	}
 
 	// pull from master list stack
 	sUndoMasterStackItem masteritem;
@@ -297,7 +350,7 @@ void undosys_clearall(void)
 	for (int n = 0; n < undostacksize; n++)
 	{
 		sUndoStackItem eventitem = g_UndoSysObjectStack[eUndoSys_UndoList].top();
-		if (eventitem.pEventData) delete eventitem.pEventData;
+		undosys_object_freeevent(eventitem.event, eventitem.pEventData);
 		g_UndoSysObjectStack[eUndoSys_UndoList].pop();
 	}
 	undostacksize = g_UndoSysTerrainStack[eUndoSys_UndoList].size();
@@ -321,7 +374,7 @@ void undosys_clearredostack (void)
 	for (int n = 0; n < redostacksize; n++)
 	{
 		sUndoStackItem eventitem = g_UndoSysObjectStack[eUndoSys_RedoList].top();
-		if (eventitem.pEventData) delete eventitem.pEventData;
+		undosys_object_freeevent(eventitem.event, eventitem.pEventData);
 		g_UndoSysObjectStack[eUndoSys_RedoList].pop();
 	}
 	redostacksize = g_UndoSysTerrainStack[eUndoSys_RedoList].size();

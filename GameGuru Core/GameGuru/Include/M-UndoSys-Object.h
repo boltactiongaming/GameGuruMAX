@@ -6,6 +6,7 @@
 #include <stack>
 #include <vector>
 #include <deque>
+#include <string>
 #include "K3D_Vector3D.h"
 #include "M-UndoSys.h"
 
@@ -37,12 +38,19 @@ struct sUndoSysEventObjectAdd
 };
 void undosys_object_add (int iEntityElementIndex);
 
+// Release object event data using its concrete type (including owned strings/vectors).
+void undosys_object_freeevent(eUndoEventType eventtype, void* pEventData);
+
 // Object Delete
 struct sUndoSysEventObjectDelete
 {
 	int e;
 	// Adding persistent GUID
 	GUID persistentGUID = {};
+	// Value snapshot of the configured instance, not the asset bank defaults.
+	entityeleproftype instanceProfile;
+	// Asset bank slots are mutable; keep the original relative asset path for validation.
+	std::string assetBankPath;
 	int gridentity;
 	int grideleprof_trigger_waypointzoneindex;
 	int gridentityeditorfixed;
@@ -67,6 +75,10 @@ struct sUndoSysEventObjectDelete
 };
 void undosys_object_delete (int e, int waypointzoneindex, int editorfixed, int maintype, int bankindex, int staticflag, int iHasParentIndex, float x, float y, float z, float rx, float ry, float rz, int quatmode, float quatx, float quaty, float quatz, float quatw, float scalex, float scaley, float scalez);
 void undosys_object_deletewaypoint(int waypointindex, int e);
+
+// Prevent save-time bank renumbering while deletion snapshots still refer to slots.
+bool undosys_object_has_deletion_snapshots();
+bool undosys_object_delete_bank_matches(const sUndoSysEventObjectDelete& event);
 
 // Object Change PosRotScl
 struct sUndoSysEventObjectChangePosRotScl
