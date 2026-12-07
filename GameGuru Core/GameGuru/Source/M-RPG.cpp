@@ -1347,44 +1347,53 @@ bool refresh_collection_from_entities(bool bLoadingLevel)
 		}
 	}
 
-	// associate all collection items with present entity profiles and element eleprof copy
-	bool bNeedMoreEntitiesLoading = false;
-	for (int n = 0; n < g_collectionList.size(); n++)
-	{
-		if (g_collectionList[n].collectionFields.size() > 1)
-		{
-			LPSTR pCollectionItemTitle = g_collectionList[n].collectionFields[0].Get();
-			if (strlen(pCollectionItemTitle) > 0 )
-			{
-				bool bFoundAndAssignedE = false;
-				for (int ee = 1; ee < g.entityelementmax; ee++)
-				{
-					if (stricmp(t.entityelement[ee].eleprof.name_s.Get(), pCollectionItemTitle) == NULL)
-					{
-						int entid = t.entityelement[ee].bankindex;
-						if (entid > 0)
-						{
-							if (g_collectionList[n].collectionFields.size() > 1)
-							{
-								if (stricmp(g_collectionList[n].collectionFields[1].Get(), "default") == NULL)
-								{
-									g_collectionList[n].collectionFields[1] = t.entitybank_s[entid];
-								}
-								g_collectionList[n].iEntityID = entid;
-								g_collectionList[n].iEntityElementE = ee;
-								bFoundAndAssignedE = true;
-							}
-						}
-						break;
-					}
-				}
-				if (bFoundAndAssignedE == false)
-				{
-					bNeedMoreEntitiesLoading = true;
-				}
-			}
-		}
-	}
+    // Bind only a live entity with the requested title and asset. Do not stop
+    // at stale slots, or overwrite an explicit profile with a different model.
+    bool bNeedMoreEntitiesLoading = false;
+    for (int n = 0; n < (int)g_collectionList.size(); ++n)
+    {
+        auto& item = g_collectionList[n];
+        if (item.collectionFields.size() < 2 || !item.collectionFields[0].Len()) continue;
+        const char* title = item.collectionFields[0].Get();
+        int matchingTitles = 0;
+        for (auto& other : g_collectionList)
+            if (other.collectionFields.size() > 1 && stricmp(other.collectionFields[0].Get(), title) == 0)
+                ++matchingTitles;
+        if (matchingTitles != 1)
+        {
+            if (bLoadingLevel) item.iEntityElementE = 0;
+            bNeedMoreEntitiesLoading = true;
+            OutputDebugStringA("IG COLLECTION: ambiguous definition title; skipped refresh\n");
+            continue;
+        }
+        const char* profile = item.collectionFields[1].Get();
+        bool legacy = !*profile || stricmp(profile, "default") == 0 || stricmp(profile, "none") == 0;
+        bool found = false;
+        for (int e = 1; e <= g.entityelementlist && e < t.entityelement.size(); ++e)
+        {
+            int bank = t.entityelement[e].bankindex;
+            if (t.entityelement[e].maintype == 0 || bank <= 0 || bank > g.entidmaster ||
+                bank >= t.entitybank_s.size()) continue;
+            if (stricmp(t.entityelement[e].eleprof.name_s.Get(), title) != 0) continue;
+            if (!legacy && stricmp(t.entitybank_s[bank].Get(), profile) != 0) continue;
+            if (stricmp(profile, "default") == 0) item.collectionFields[1] = t.entitybank_s[bank];
+            item.iEntityID = bank;
+            item.iEntityElementE = e;
+            found = true;
+            break;
+        }
+        if (!found)
+        {
+            // Runtime/editor refresh may see a temporarily extracted source; leave
+            // that lifecycle to the template-save audit. On load, resolve afresh.
+            if (bLoadingLevel)
+            {
+                item.iEntityElementE = 0;
+                item.iEntityID = 0;
+            }
+            bNeedMoreEntitiesLoading = true;
+        }
+    }
 
 	// for init on each game project, where is the INGAME HUD screen (can change as working in storyboard after initial opening)
 	extern int FindLuaScreenNode(char* name);

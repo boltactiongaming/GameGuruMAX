@@ -4922,6 +4922,31 @@ LPSTR c_ReadStringIncl0xAOLD(int f)
 
 int g_iAddEntityElementsMode = 0;
 
+// IG-C2: collection titles are the legacy definition key. Asset banks are level-local.
+static int CollectionDefinitionForTemplate(const char* name)
+{
+    if (!name || !*name) return -1;
+    int found = -1;
+    for (int n = 0; n < (int)g_collectionList.size(); ++n)
+    {
+        auto& item = g_collectionList[n];
+        if (item.collectionFields.size() < 2) continue;
+        if (stricmp(item.collectionFields[0].Get(), name) != 0) continue;
+        if (found != -1) return -1; // ambiguous title: never guess
+        found = n;
+    }
+    return found;
+}
+
+static bool CollectionEntityMatches(int e, int bank, const char* name)
+{
+    return e > 0 && e <= g.entityelementlist && e < t.entityelement.size() &&
+        bank > 0 && t.entityelement[e].maintype != 0 &&
+        t.entityelement[e].bankindex == bank &&
+        stricmp(t.entityelement[e].eleprof.name_s.Get(), name) == 0;
+}
+
+
 void c_entity_loadelementsdata ( void )
 {
 	// Free any old elements
@@ -5061,6 +5086,22 @@ void c_entity_loadelementsdata ( void )
 						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].ry=t.a_f;
 						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].rz=t.a_f;
 						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.name_s=t.a_s;
+                        // Resolve the template's asset before material defaults or profile access.
+                        // A saved collection bank number belongs to the level that wrote it.
+                        if (g_iAddEntityElementsMode == 1 && t.entityelement[t.e].maintype != 0 &&
+                            t.entityelement[t.e].bankindex > 0)
+                        {
+                            int row = CollectionDefinitionForTemplate(t.entityelement[t.e].eleprof.name_s.Get());
+                            int bank = row >= 0 ? g_collectionList[row].iEntityID : 0;
+                            if (bank > 0 && bank <= g.entidmaster && bank < t.entityprofile.size())
+                                t.entityelement[t.e].bankindex = bank;
+                            else
+                            {
+                                t.entityelement[t.e].bankindex = 0;
+                                OutputDebugStringA("IG COLLECTION: unresolved template title or asset\n");
+                            }
+                        }
+
 						t.a_s = c_ReadString ( 1 ); // t.entityelement[t.e].eleprof.aiinit_s=t.a_s; //PE: Not used anymore.
 						t.a_s = c_ReadString (1);
 						if (strnicmp (t.a_s.Get(), "default.lua", 11) == NULL)
@@ -5695,33 +5736,26 @@ void c_entity_loadelementsdata ( void )
 						continue;
 					}
 
-					// if added element already exists with same parent in list, we do not need to add it
-					if (g_iAddEntityElementsMode == 1 && t.entityelement[t.e].bankindex > 0 )
-					{
-						bool bElementExists = false;
-						for (int finde = 1; finde <= g.entityelementlist; finde++)
-						{
-							if (finde != t.e && t.entityelement[finde].bankindex == t.entityelement[t.e].bankindex)
-							{
-								bElementExists = true;
-								break;
-							}
-						}
-						if (bElementExists == true)
-						{
-							// we do not keep this element!
-							t.ttentid = 0;
-							t.entityelement[t.e].bankindex = 0;
-							t.entityelement[t.e].specialentityloadflag = 0;
-							// and step back so this list size does not run away from us
-							if (bIncreasedListSize == true)
-							{
-								g.entityelementlist--;
-							}
-							// go to next element in ELE sequence
-							continue;
-						}
-					}
+                    // Discard only the same definition, never another title using the same model.
+                    if (g_iAddEntityElementsMode == 1)
+                    {
+                        bool discard = t.entityelement[t.e].maintype == 0 || t.ttentid <= 0;
+                        for (int finde = 1; !discard && finde <= g.entityelementlist; ++finde)
+                        {
+                            if (finde != t.e && CollectionEntityMatches(finde, t.ttentid,
+                                t.entityelement[t.e].eleprof.name_s.Get()))
+                                discard = true;
+                        }
+                        if (discard)
+                        {
+                            t.ttentid = 0;
+                            t.entityelement[t.e].maintype = 0;
+                            t.entityelement[t.e].bankindex = 0;
+                            t.entityelement[t.e].specialentityloadflag = 0;
+                            if (bIncreasedListSize) --g.entityelementlist;
+                            continue;
+                        }
+                    }
 
 					// Assign identity to legacy entities and additive imports for GUID
 					if (t.entityelement[t.e].bankindex > 0 &&
@@ -6300,7 +6334,7 @@ void entity_loadelementsdata(void)
 
 					// add if not exist in bank
 					int iFoundMatchEntID = 0;
-					for (int entid = 1; entid <= g.entidmaster - 1; entid++)
+					for (int entid = 1; entid <= g.entidmaster; entid++)
 					{
 						if (stricmp(t.entitybank_s[entid].Get(), entProfileToAdd_s.Get()) == NULL)
 						{
@@ -6345,111 +6379,54 @@ void entity_loadelementsdata(void)
 			g_iAddEntityElementsMode = 0;
 
 			DumpEntityIntegritySnapshot("Load.AfterCollectionELE");
-			// associate new entity elements with collection entry
-			for (int e = 1; e <= g.entityelementlist; e++)
-			{
-				if (t.entityelement[e].specialentityloadflag == 123)
-				{
-					// if already exists, do NOT add, just wipe out
-					t.entityelement[e].specialentityloadflag = 0;
-					bool bAlreadyExistsSoSkip = false;
-					for (int eee = 1; eee <= g.entityelementmax; eee++)
-					{
-						if (eee != e)
-						{
-							if (t.entityelement[eee].bankindex > 0)
-							{
-								LPSTR pEntityElementName1 = t.entityelement[e].eleprof.name_s.Get();
-								LPSTR pEntityElementName2 = t.entityelement[eee].eleprof.name_s.Get();
-								if (stricmp(pEntityElementName1, pEntityElementName2) == NULL)
-								{
-									t.entityelement[e].maintype = 0;
-									t.entityelement[e].bankindex = 0;
-									bAlreadyExistsSoSkip = true;
-									break;
-								}
-							}
-						}
-					}
-					int iCollectionIndexFound = -1;
-					if (bAlreadyExistsSoSkip == false)
-					{
-						LPSTR pEntityElementName = t.entityelement[e].eleprof.name_s.Get();
-						for (int n = 0; n < g_collectionList.size(); n++)
-						{
-							if (g_collectionList[n].collectionFields.size() > 1)
-							{
-								LPSTR pCollectionItemTitle = g_collectionList[n].collectionFields[0].Get();
-								if (stricmp(pCollectionItemTitle, pEntityElementName) == NULL)
-								{
-									// the newly loaded element will be used for this collection item
-									g_collectionList[n].iEntityElementE = e;
-
-									// now hide it away in the level
-									t.entityelement[e].bankindex = g_collectionList[n].iEntityID;
-									t.entityelement[e].x = -99999;
-									t.entityelement[e].y = -99999;
-									t.entityelement[e].z = -99999;
-									t.entityelement[e].eleprof.spawnatstart = 1;
-
-									// found, so can quit
-									iCollectionIndexFound = n;
-									break;
-								}
-							}
-						}
-					}
-
-					// now scan all entities in common with this collection item entity just loaded from the ELE file
-					// and clone all details to them (there should only be one collectale entity element/eleprof identity)
-					int iDeletingThisElementSoUseFoundE = 0;
-					bool bDeleteThisNewElementNotNeeded = false;
-					LPSTR pMasterEntityName = t.entityelement[e].eleprof.name_s.Get();
-					for (int ee = 1; ee <= g.entityelementmax; ee++)
-					{
-						if (ee != e)
-						{
-							int masterid = t.entityelement[ee].bankindex;
-							if (masterid > 0)
-							{
-								if (stricmp (t.entityelement[ee].eleprof.name_s.Get(), pMasterEntityName) == NULL)
-								{
-									t.entityelement[ee].eleprof = t.entityelement[e].eleprof;
-									iDeletingThisElementSoUseFoundE = ee;
-									bDeleteThisNewElementNotNeeded = true;
-								}
-							}
-						}
-					}
-					if (bDeleteThisNewElementNotNeeded == true)
-					{
-						// delete element, not needed for this level
-						t.entityelement[e].bankindex = 0;
-
-						// and reassign collection item E to the existing one
-						if (iCollectionIndexFound != -1)
-						{
-							g_collectionList[iCollectionIndexFound].iEntityElementE = iDeletingThisElementSoUseFoundE;
-						}
-					}
-				}
-			}
+            // The additive loader has already discarded exact matches. Bind only the
+            // remaining, uniquely resolved templates; never clone into another definition.
+            for (int e = 1; e <= g.entityelementlist; ++e)
+            {
+                if (t.entityelement[e].specialentityloadflag != 123) continue;
+                t.entityelement[e].specialentityloadflag = 0;
+                int row = CollectionDefinitionForTemplate(t.entityelement[e].eleprof.name_s.Get());
+                if (row < 0 || !CollectionEntityMatches(e, g_collectionList[row].iEntityID,
+                    g_collectionList[row].collectionFields[0].Get()))
+                {
+                    t.entityelement[e].maintype = 0;
+                    t.entityelement[e].bankindex = 0;
+                    OutputDebugStringA("IG COLLECTION: rejected unbound appended template\n");
+                    continue;
+                }
+                g_collectionList[row].iEntityElementE = e;
+                t.entityelement[e].x = -99999;
+                t.entityelement[e].y = -99999;
+                t.entityelement[e].z = -99999;
+                t.entityelement[e].eleprof.spawnatstart = 1;
+                OutputDebugStringA("IG COLLECTION: bound appended definition template\n");
+            }
 
 			// and now if any 'iEntityElementE' are zero, we need to create an element off-level 
 			// as an instance that can be cloned down the road
 			bool bSaveUpdatedELEFile = false;
 			for (int n = 0; n < g_collectionList.size(); n++)
 			{
-				if (g_collectionList[n].iEntityID > 0 && g_collectionList[n].iEntityElementE == 0)
+				if (g_collectionList[n].collectionFields.size() > 1 &&
+                    g_collectionList[n].iEntityID > 0 &&
+                    g_collectionList[n].iEntityID <= g.entidmaster &&
+                    !CollectionEntityMatches(g_collectionList[n].iEntityElementE,
+                        g_collectionList[n].iEntityID, g_collectionList[n].collectionFields[0].Get()))
 				{
 					// before make an instance, check if it already exists as a valid entity
 					int entid = g_collectionList[n].iEntityID;
+                    g_collectionList[n].iEntityElementE = 0;
+                    if (CollectionDefinitionForTemplate(g_collectionList[n].collectionFields[0].Get()) != n)
+                    {
+                        OutputDebugStringA("IG COLLECTION: ambiguous definition title; skipped binding\n");
+                        continue;
+                    }
 					for (int ee = 1; ee <= g.entityelementmax; ee++)
 					{
 						int masterid = t.entityelement[ee].bankindex;
 						if (masterid > 0)
 						{
-							if (masterid == entid)
+							if (CollectionEntityMatches(ee, entid, g_collectionList[n].collectionFields[0].Get()))
 							{
 								g_collectionList[n].iEntityElementE = ee;
 								break;
@@ -6480,6 +6457,8 @@ void entity_loadelementsdata(void)
 						t.gridentityscaley_f = 100;
 						t.gridentityscalez_f = 100;
 						t.entid = entid; entity_fillgrideleproffromprofile();
+                        t.grideleprof.name_s = g_collectionList[n].collectionFields[0];
+                        t.grideleprof.trigger.waypointzoneindex = 0;
 						entity_addentitytomap ();
 
 						if (bKeepWindowsResponding)
@@ -6493,6 +6472,7 @@ void entity_loadelementsdata(void)
 						t.entityelement[t.e].lua.firsttime = 0;
 						t.entityelement[t.e].active = 0;
 						g_collectionList[n].iEntityElementE = t.e;
+                        OutputDebugStringA("IG COLLECTION: created named fallback proxy from asset defaults\n");
 						t.gridentity = 0;
 					}
 					bSaveUpdatedELEFile = true;
@@ -6503,12 +6483,14 @@ void entity_loadelementsdata(void)
 			{
 				if (g_collectionList[n].iEntityID == 0)
 				{
-					if (g_collectionList[n].collectionFields.size() > 1)
+					if (g_collectionList[n].collectionFields.size() > 1 &&
+                        CollectionDefinitionForTemplate(g_collectionList[n].collectionFields[0].Get()) == n &&
+                        stricmp(g_collectionList[n].collectionFields[1].Get(), "none") == 0)
 					{
 						LPSTR pCollectionItemTitle = g_collectionList[n].collectionFields[0].Get();
-						for (int eee = 1; eee <= g.entityelementmax; eee++)
+						for (int eee = 1; eee <= g.entityelementlist && eee < t.entityelement.size(); eee++)
 						{
-							if (t.entityelement[eee].bankindex > 0)
+							if (t.entityelement[eee].maintype != 0 && t.entityelement[eee].bankindex > 0)
 							{
 								LPSTR pEntityElementName = t.entityelement[eee].eleprof.name_s.Get();
 								if (stricmp(pCollectionItemTitle, pEntityElementName) == NULL)
@@ -6545,7 +6527,8 @@ void entity_loadelementsdata(void)
 						{
 							if (t.entityelement[e].bankindex > 0)
 							{
-								if (t.entityelement[e].bankindex == t.entityelement[eee].bankindex)
+								if (t.entityelement[e].bankindex == t.entityelement[eee].bankindex &&
+                                    stricmp(t.entityelement[e].eleprof.name_s.Get(), t.entityelement[eee].eleprof.name_s.Get()) == 0)
 								{
 									if (t.entityelement[e].x == -99999 && t.entityelement[e].y == -99999 && t.entityelement[e].z == -99999)
 									{
@@ -6555,7 +6538,10 @@ void entity_loadelementsdata(void)
 											int iPreferredElementE = 0;
 											for (int n = 0; n < g_collectionList.size(); n++)
 											{
-												if (g_collectionList[n].iEntityID == t.entityelement[e].bankindex)
+												if (g_collectionList[n].collectionFields.size() > 1 &&
+                                                    CollectionEntityMatches(g_collectionList[n].iEntityElementE,
+                                                        t.entityelement[e].bankindex, t.entityelement[e].eleprof.name_s.Get()) &&
+                                                    stricmp(g_collectionList[n].collectionFields[0].Get(), t.entityelement[e].eleprof.name_s.Get()) == 0)
 												{
 													if (g_collectionList[n].iEntityElementE > 0)
 													{
