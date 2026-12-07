@@ -1716,7 +1716,7 @@ static int LUA_GETTOP(lua_State* L)
 
 	 const auto& source = t.entityelement[sourceE];
 	 const auto& target = t.entityelement[targetE];
-	 // Only recycle intact, parked resource representations.
+	// Only recycle intact, parked resource representations.
 	// Entities subjected to actual gameplay destruction
 	// must not be reused without full reinitialization.
 	 if (target.health <= 0 ||
