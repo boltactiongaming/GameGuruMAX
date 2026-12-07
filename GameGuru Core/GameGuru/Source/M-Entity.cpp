@@ -6,6 +6,7 @@
 
 #include "stdafx.h"
 #include "gameguru.h"
+#include "EntityIntegrityAudit.h"
 
 // OPTICK Performance
 #ifdef OPTICK_ENABLE
@@ -6030,6 +6031,9 @@ void c_entity_loadelementsdata ( void )
 
 void entity_loadelementsdata(void)
 {
+	// An extracted cursor identity must never cross a map load.
+	editor_discard_entity_identity();
+	DumpEntityIntegritySnapshot("Load.BeforeMapELE");
 	// fast loading of ELE file
 	char pLoadEntityData[MAX_PATH];
 	sprintf(pLoadEntityData, "c_entity_loadelementsdata: %s", t.elementsfilename_s.Get());
@@ -6038,6 +6042,7 @@ void entity_loadelementsdata(void)
 	sprintf(pLoadEntityDataBefore, "c_entity_loadelementsdata before: %d", g.entityelementmax);
 	timestampactivity(0, pLoadEntityDataBefore);
 	c_entity_loadelementsdata();
+	DumpEntityIntegritySnapshot("Load.AfterMapELE");
 
 	extern bool bKeepWindowsResponding;
 	void EmptyMessages(void);
@@ -6339,6 +6344,7 @@ void entity_loadelementsdata(void)
 			t.elementsfilename_s = storeoldELEfile;
 			g_iAddEntityElementsMode = 0;
 
+			DumpEntityIntegritySnapshot("Load.AfterCollectionELE");
 			// associate new entity elements with collection entry
 			for (int e = 1; e <= g.entityelementlist; e++)
 			{
@@ -6577,13 +6583,16 @@ void entity_loadelementsdata(void)
 			}
 
 			// and a full pass to convert any parent objects into collectables if the collection list has them
+			DumpEntityIntegritySnapshot("Load.BeforeParentRefresh");
 			refresh_rpg_parents_of_items();
+			DumpEntityIntegritySnapshot("Load.AfterParentRefresh");
 			if (bKeepWindowsResponding)
 				EmptyMessages();
 
 		}
 	}
 
+	DumpEntityIntegritySnapshot("Load.AfterReconciliation");
 	// so it seems vEntityGroupList can be saved in elements data, but reference entities that no longer exist
 	// suggesting too a deeper issue relating to group data becoming corrupt, but cannot allow group datra to proceed
 	// that points to entities that do not exist, so must delete those rogue groups
@@ -6720,6 +6729,7 @@ public:
 
 void entity_saveelementsdata (bool bForCollectionELE)
 {
+	DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.BeforeELE" : "Save.Map.BeforeELE");
 	//  Uses elementfilename$
 	if ( t.elementsfilename_s == ""  )  t.elementsfilename_s = g.mysystem.levelBankTestMap_s+"map.ele";
 
@@ -7353,6 +7363,7 @@ void entity_saveelementsdata (bool bForCollectionELE)
 	OpenToWrite ( 1, t.elementsfilename_s.Get() );
 	WriteData( 1, writer.GetData(), writer.GetDataSize() );
 	CloseFile ( 1 );
+	DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.AfterELE" : "Save.Map.AfterELE");
 }
 
 void entity_savebank ( void )
@@ -7951,6 +7962,7 @@ void entity_deletebank ( void )
 
 void entity_deleteelementsdata ( void )
 {
+	editor_discard_entity_identity();
 	//  Free any old elements
 	entity_deleteelements ( );
 
@@ -7987,7 +7999,7 @@ void entity_assignentityparticletodecalelement ( void )
 	}
 }
 
-void entity_addentitytomap_core ( void )
+static void entity_addentitytomap_core_withidentity(const GUID& identity)
 {
 	// called from _entity_addentitytomap and also _game_masterroot
 	if ( t.gridentityoverwritemode == 0 )
@@ -7996,7 +8008,8 @@ void entity_addentitytomap_core ( void )
 		t.tokay = 0;
 		if (t.gridentitypreferelementindex > 0)
 		{
-			if (t.entityelement[t.gridentitypreferelementindex].maintype == 0)
+			if (t.gridentitypreferelementindex < (int)t.entityelement.size() &&
+				t.entityelement[t.gridentitypreferelementindex].maintype == 0)
 			{
 				t.tokay = t.gridentitypreferelementindex;
 			}
@@ -8083,8 +8096,11 @@ void entity_addentitytomap_core ( void )
 	// noticed newly created can have old garbage in them, clear to be safe
 	t.entityelement[t.e].collected = 0;
 
-	// Assign a unique identity to the new entity.
-	GenerateEntityGUID(t.entityelement[t.e].persistentGUID);
+	// Only an explicit editor reconstruction may carry an existing identity.
+	if (!IsEqualGUID(identity, GUID{}))
+		t.entityelement[t.e].persistentGUID = identity;
+	else
+		GenerateEntityGUID(t.entityelement[t.e].persistentGUID);
 
 	//  Fill entity element details
 	t.entityelement[t.e].editorfixed=t.gridentityeditorfixed;
@@ -8134,12 +8150,22 @@ void entity_addentitytomap_core ( void )
 	t.entityelement[t.e].lua.outofrangefreeze = 0;
 }
 
+void entity_addentitytomap_core ( void )
+{
+	entity_addentitytomap_core_withidentity(GUID{});
+}
+
 void entity_addentitytomap ( void )
+{
+	entity_addentitytomap_withidentity(GUID{});
+}
+
+void entity_addentitytomap_withidentity(const GUID& identity)
 {
 	// Entity To Add
 	t.entitymaintype=1;
 	t.entitybankindex=t.gridentity;
-	entity_addentitytomap_core ( );
+	entity_addentitytomap_core_withidentity(identity);
 
 	// transfer waypoint zone index to entityelement
 	if (t.grideleprof.trigger.waypointzoneindex > 0)
@@ -8429,6 +8455,7 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 		}
 		case eUndoSys_Object_Delete:
 		{
+			editor_discard_entity_identity();
 			sUndoSysEventObjectDelete* pEvent = (sUndoSysEventObjectDelete*)pEventData;
 			int store = t.e;
 			t.e = pEvent->e;

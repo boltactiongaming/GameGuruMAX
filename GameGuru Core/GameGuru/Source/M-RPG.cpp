@@ -7,6 +7,7 @@
 // Includes 
 #include "stdafx.h"
 #include "gameguru.h"
+#include "EntityIntegrityAudit.h"
 #include "M-RPG.h"
 // For Persistent GUID, of course.
 #include "PersistentGUID.h"
@@ -785,6 +786,7 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
 	// also save an up to date copy of the needed elements
 	if (bIncludeELEFile == true)
 	{
+		DumpEntityIntegritySnapshot("Save.Collection.BeforeSwap");
 		timestampactivity(0, "saving collection - items.ele");
 		cstr storeoldELEfile = t.elementsfilename_s;
 		char collectionELEfilename[MAX_PATH];
@@ -829,6 +831,7 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
 			delete[] pStoreEntEle;
 			delete[] pTempEntEle;
 		}
+		DumpEntityIntegritySnapshot("Save.Collection.AfterRestore");
 		//PE: If g_collectionList == 0 , save map did not work. but was stored in projectbank/name/collection - items.ele
 		t.elementsfilename_s = storeoldELEfile;
 	}

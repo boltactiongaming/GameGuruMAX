@@ -32,6 +32,10 @@ void entity_deleteelements ( void );
 void entity_assignentityparticletodecalelement ( void );
 void entity_addentitytomap_core ( void );
 void entity_addentitytomap ( void );
+// Explicit editor reconstruction; ordinary creation never inherits a GUID.
+void entity_addentitytomap_withidentity(const GUID& identity);
+void editor_capture_entity_identity(int e);
+void editor_discard_entity_identity(void);
 void entity_deleteentityfrommap ( void );
 void entity_createundoaction (int eventtype, int te, bool bUserAction = true);
 void entity_undo ( void );

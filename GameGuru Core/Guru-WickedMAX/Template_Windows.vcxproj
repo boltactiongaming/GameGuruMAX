@@ -518,6 +518,7 @@
     <ClInclude Include="..\GameGuru\Include\Common-Strings.h" />
     <ClInclude Include="..\GameGuru\Include\Common.h" />
     <ClInclude Include="..\GameGuru\Include\cStr.h" />
+    <ClInclude Include="..\GameGuru\Include\EntityIntegrityAudit.h" />
     <ClInclude Include="..\GameGuru\Include\G-Entity.h" />
     <ClInclude Include="..\GameGuru\Include\G-Gun.h" />
     <ClInclude Include="..\GameGuru\Include\G-Lighting.h" />

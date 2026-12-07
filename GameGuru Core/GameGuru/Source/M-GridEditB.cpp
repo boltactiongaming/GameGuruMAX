@@ -3428,6 +3428,7 @@ void AddPayLoad(ImGuiPayload* payload, bool addtocursor)
 
 							// duplicate new entity as clone of relevant original clipboard entity
 							bool bLowestFound = false;
+							editor_discard_entity_identity();
 							t.gridentity = t.entid;
 
 							#define MINGRIDSIZE 20
@@ -3559,6 +3560,7 @@ void AddPayLoad(ImGuiPayload* payload, bool addtocursor)
 					g_fHoldGridEntityPosZ = t.gridentityposz_f;
 
 					t.inputsys.constructselection = t.tasset;
+					editor_discard_entity_identity();
 					t.gridentity = t.entid;
 					t.inputsys.constructselection = t.entid;
 					t.inputsys.domodeentity = 1;
@@ -14413,6 +14415,7 @@ void process_entity_library(void)
 														iExtractMode = 0; //PE: Always start in find floor mode.
 														t.inputsys.constructselection = t.tasset;
 
+														editor_discard_entity_identity();
 														t.gridentity = t.entid;
 														t.inputsys.constructselection = t.entid;
 														t.inputsys.domodeentity = 1;
@@ -14705,6 +14708,7 @@ void process_entity_library(void)
 				t.gridentityobj = 0;
 			}
 			t.refreshgrideditcursor = 1;
+			editor_discard_entity_identity();
 			t.gridentity = 0;
 			t.gridentityposoffground = 0;
 			t.gridentityusingsoftauto = 0;
@@ -19067,6 +19071,7 @@ void process_entity_library_v2(void)
 
 													t.inputsys.constructselection = t.tasset;
 
+													editor_discard_entity_identity();
 													t.gridentity = t.entid;
 													t.inputsys.constructselection = t.entid;
 													t.inputsys.domodeentity = 1;
@@ -21373,6 +21378,7 @@ void process_entity_library_v2(void)
 			FreeTempImageList();
 
 			t.refreshgrideditcursor = 1;
+			editor_discard_entity_identity();
 			t.gridentity = 0;
 			t.gridentityposoffground = 0;
 			t.gridentityusingsoftauto = 0;
@@ -22264,6 +22270,7 @@ int DuplicateFromListToCursor(std::vector<sRubberBandType> vEntityDuplicateList,
 			// duplicate new entity as clone of relevant original clipboard entity
 			int e = vEntityDuplicateList[i].e;
 			bool bLowestFound = false;
+			editor_discard_entity_identity();
 			t.gridentity = t.entityelement[e].bankindex;
 			//PE: all t.gridentity... need to be set for this to work correctly.
 			t.entid = t.gridentity;
@@ -22426,6 +22433,7 @@ int DuplicateFromListToCursor(std::vector<sRubberBandType> vEntityDuplicateList,
 	{
 		// reset any attachments
 		current_selected_group = -1;
+		editor_discard_entity_identity();
 		t.gridentity = 0;
 	}
 	return iAnchorEntityIndex;
@@ -23484,6 +23492,7 @@ void AddEntityToCursor(int e, bool bDuplicate)
 			fExtractYValue = t.entityelement[t.tentitytoselect].y;
 
 			t.gridentityeditorfixed = t.entityelement[t.tentitytoselect].editorfixed;
+			editor_discard_entity_identity();
 			t.gridentity = t.entityelement[t.tentitytoselect].bankindex;
 			t.ttrygridentitystaticmode = t.entityelement[t.tentitytoselect].staticflag;
 			t.ttrygridentity = t.gridentity; editor_validatestaticmode();
@@ -23560,7 +23569,7 @@ void AddEntityToCursor(int e, bool bDuplicate)
 			{
 				lowy = GetLowestY(t.entityelement[t.tentitytoselect].obj);
 				g_UndoSysObjectIsBeingMoved = true; // this is not a real delete, just a step in highlighting the entity
-				t.gridentitypreferelementindex = t.tentitytoselect; // set a preference where we want object put back into element index
+				editor_capture_entity_identity(t.tentitytoselect);
 				gridedit_deleteentityfrommap();
 				g_UndoSysObjectIsBeingMoved = false;
 				t.onetimeentitypickup = 0;
@@ -30256,6 +30265,7 @@ void DragDrop_DeleteEntityCursor(void)
 			t.gridentityobj = 0;
 		}
 		t.refreshgrideditcursor = 1;
+		editor_discard_entity_identity();
 		t.gridentity = 0;
 		t.gridentityposoffground = 0;
 		t.gridentityusingsoftauto = 0;
@@ -35167,6 +35177,7 @@ void editor_toggle_element_vis(bool bIsVisible)
 		if (t.grideditselect != 5 && t.grideditselect != 4)
 		{
 			if (t.grideditselect != 5) HideObject(t.editor.objectstartindex + 5);
+			editor_discard_entity_identity();
 			t.gridentity = 0; t.gridentityposoffground = 0;
 			t.gridentityusingsoftauto = 0;
 			t.gridentitysurfacesnap = 1 - g.gdisablesurfacesnap;
@@ -42808,6 +42819,7 @@ void process_storeboard(bool bInitOnly)
 
 						//PE: Deselect any objects, if we load a level with less entityties then t.widget.pickedEntityIndex it will crash.
 						t.widget.pickedEntityIndex = 0;
+						editor_discard_entity_identity();
 						t.gridentity = 0;
 
 						iStoryboardExecuteKey = 0;
@@ -43049,6 +43061,7 @@ void process_storeboard(bool bInitOnly)
 							if (cstr(Lower(Right(t.returnstring_s.Get(), 4))) == ".fpm")
 							{
 								GGTerrain_CancelRamp();
+								editor_discard_entity_identity();
 								t.gridentity = 0;
 								t.inputsys.constructselection = 0;
 								editor_refresheditmarkers();
@@ -53221,6 +53234,7 @@ bool Global_Behaviors_Settings(float fTabColumnWidth, bool bVisualUpdated)
 				t.tentid = t.entid;
 				t.sourceobj = g.entitybankoffset + t.tentid;
 
+				editor_discard_entity_identity();
 				t.gridentity = t.entid;
 
 				//PE: all t.gridentity... need to be set for this to work correctly.
@@ -53263,6 +53277,7 @@ bool Global_Behaviors_Settings(float fTabColumnWidth, bool bVisualUpdated)
 
 				t.refreshgrideditcursor = 1;
 				current_selected_group = -1;
+				editor_discard_entity_identity();
 				t.gridentity = 0;
 				t.gridentityposoffground = 0;
 				t.gridentityusingsoftauto = 0;

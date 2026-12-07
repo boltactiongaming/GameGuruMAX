@@ -591,6 +591,9 @@
     <ClInclude Include="..\GameGuru\Include\PersistentContainerRegistry.h">
       <Filter>GameGuruEngine\GameGuruSourceCode</Filter>
     </ClInclude>
+    <ClInclude Include="..\GameGuru\Include\EntityIntegrityAudit.h">
+      <Filter>GameGuruEngine\GameGuruSourceCode</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="stdafx.cpp">

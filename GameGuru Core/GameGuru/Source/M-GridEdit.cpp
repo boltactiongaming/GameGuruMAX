@@ -1344,6 +1344,7 @@ void mapeditorexecutable_init ( void )
 			{
 				if (cstr(Lower(Right(t.returnstring_s.Get(), 4))) == ".fpm")
 				{
+					editor_discard_entity_identity();
 					t.gridentity = 0;
 					t.inputsys.constructselection = 0;
 					t.inputsys.domodeentity = 1;
@@ -2297,6 +2298,7 @@ void mapeditorexecutable_loop(void)
 						{
 							if (cstr(Lower(Right(t.returnstring_s.Get(), 4))) == ".fpm")
 							{
+								editor_discard_entity_identity();
 								t.gridentity = 0;
 								t.inputsys.constructselection = 0;
 								editor_refresheditmarkers();
@@ -2333,6 +2335,7 @@ void mapeditorexecutable_loop(void)
 						{
 							if (cstr(Lower(Right(t.returnstring_s.Get(), 4))) == ".fpm")
 							{
+								editor_discard_entity_identity();
 								t.gridentity = 0;
 								t.inputsys.constructselection = 0;
 								editor_refresheditmarkers();
@@ -3821,6 +3824,7 @@ void mapeditorexecutable_loop(void)
 							//PE: Crash from paste from another level.
 							if (e < t.entityelement.size())
 							{
+								editor_discard_entity_identity();
 								t.gridentity = t.entityelement[e].bankindex;
 								//PE: all t.gridentity... need to be set for this to work correctly.
 								t.entid = t.gridentity;
@@ -3936,6 +3940,7 @@ void mapeditorexecutable_loop(void)
 						undosys_multiplevents_finish();
 
 						// ensure gridentity cleared after duplication
+						editor_discard_entity_identity();
 						t.gridentity = 0;
 
 						bDraggingActive = false;
@@ -8745,6 +8750,7 @@ void mapeditorexecutable_loop(void)
 							fExtractYValue = t.entityelement[t.tentitytoselect].y;
 
 							t.gridentityeditorfixed = t.entityelement[t.tentitytoselect].editorfixed;
+							editor_discard_entity_identity();
 							t.gridentity = t.entityelement[t.tentitytoselect].bankindex;
 							t.ttrygridentitystaticmode = t.entityelement[t.tentitytoselect].staticflag;
 							t.ttrygridentity = t.gridentity; editor_validatestaticmode();
@@ -8803,6 +8809,7 @@ void mapeditorexecutable_loop(void)
 							if (!bDuplicate) 
 							{
 								iLastEntityOnCursor = t.tentitytoselect;
+								editor_capture_entity_identity(t.tentitytoselect);
 								gridedit_deleteentityfrommap();
 							}
 							else
@@ -11588,6 +11595,7 @@ void mapeditorexecutable_loop(void)
 											{
 												t.widget.pickedEntityIndex = iAnchorEntityIndex;
 												t.widget.pickedObject = t.entityelement[iAnchorEntityIndex].obj;
+												editor_discard_entity_identity();
 												t.gridentity = 0;
 											}
 										}
@@ -11631,6 +11639,7 @@ void mapeditorexecutable_loop(void)
 											bForceKey = true;
 											csForceKey = "o";
 											iExtractMode = 0; //PE: Always start in find floor mode.
+											editor_discard_entity_identity();
 											t.gridentity = it->second;
 											t.inputsys.constructselection = it->second;
 											t.inputsys.domodeentity = 1;
@@ -11727,6 +11736,7 @@ void mapeditorexecutable_loop(void)
 												bForceKey = true;
 												iExtractMode = 0; //PE: Always start in find floor mode.
 												csForceKey = "o";
+												editor_discard_entity_identity();
 												t.gridentity = it->second;
 												t.inputsys.constructselection = it->second;
 												t.inputsys.domodeentity = 1;
@@ -11975,6 +11985,7 @@ void mapeditorexecutable_loop(void)
 
 					iExtractMode = 0; //PE: Always start in find floor mode.
 					t.inputsys.constructselection = t.tasset;
+					editor_discard_entity_identity();
 					t.gridentity = t.entid;
 					t.inputsys.constructselection = t.entid;
 					t.inputsys.domodeentity = 1;
@@ -18866,6 +18877,7 @@ void editor_constructionselection ( void )
 				widget_switchoff ( );
 
 				//PE: Somebody removed this line in Classic ???? Nothing worked ????
+				editor_discard_entity_identity();
 				t.gridentity = t.inputsys.constructselection;
 
 				// use custom grideleprof if from smart object
@@ -20162,6 +20174,7 @@ void editor_viewfunctionality ( void )
 
 				// Reset cursor object settings
 				t.refreshgrideditcursor=1;
+				editor_discard_entity_identity();
 				t.gridentity=0;
 				t.gridedit.autoflatten=0;
 				t.gridedit.entityspraymode=0;
@@ -20454,6 +20467,7 @@ void editor_refresheditmarkers ( void )
 	if ( t.grideditselect != 5 && t.grideditselect != 4 ) 
 	{
 		if ( t.grideditselect != 5 ) HideObject ( t.editor.objectstartindex+5 );
+		editor_discard_entity_identity();
 		t.gridentity=0 ; t.gridentityposoffground=0;
 		t.gridentityusingsoftauto=0;
 		t.gridentitysurfacesnap=1-g.gdisablesurfacesnap;
@@ -23356,6 +23370,7 @@ void gridedit_mapediting ( void )
 								if ( t.entityelement[t.tentitytoselect].editorfixed == 0 ) 
 								{
 									t.gridentityeditorfixed=t.entityelement[t.tentitytoselect].editorfixed;
+									editor_discard_entity_identity();
 									t.gridentity=t.entityelement[t.tentitytoselect].bankindex;
 									t.ttrygridentitystaticmode=t.entityelement[t.tentitytoselect].staticflag;
 									t.ttrygridentity=t.gridentity; editor_validatestaticmode ( );
@@ -23412,6 +23427,7 @@ void gridedit_mapediting ( void )
 									t.waypoint[t.waypointindex].linkedtoentityindex=0;
 
 									//  delete from map (checks grideleprof.trigger.waypointzoneindex too)
+									editor_capture_entity_identity(t.tentitytoselect);
 									gridedit_deleteentityfrommap ( );
 									t.refreshgrideditcursor=1;
 
@@ -23682,6 +23698,7 @@ void gridedit_mapediting ( void )
 
 							//  extract entity from the map
 							t.gridentityeditorfixed=t.entityelement[t.e].editorfixed;
+							editor_discard_entity_identity();
 							t.gridentity=t.entityelement[t.e].bankindex;
 							t.ttrygridentitystaticmode=t.entityelement[t.e].staticflag;
 							t.ttrygridentity=t.gridentity ; editor_validatestaticmode ( );
@@ -23721,6 +23738,7 @@ void gridedit_mapediting ( void )
 							t.waypoint[t.waypointindex].linkedtoentityindex=0;
 
 							//  Delete entity from map
+							editor_capture_entity_identity(t.tentitytoselect);
 							gridedit_deleteentityfrommap ( );
 							t.refreshgrideditcursor=1;
 
@@ -23866,6 +23884,7 @@ void gridedit_mapediting ( void )
 						t.gridentityobj=0;
 					}
 					t.refreshgrideditcursor=1;
+					editor_discard_entity_identity();
 					t.gridentity=0;
 					t.gridentityposoffground=0;
 					t.gridentityusingsoftauto=0;
@@ -24329,6 +24348,7 @@ void gridedit_new_map(void)
 	bBlockImGuiUntilNewFrame = true;
 	ClearAllGroupLists();
 	t.widget.pickedEntityIndex = 0;
+	editor_discard_entity_identity();
 	t.gridentity = 0;
 	
 	//PE: These need to be reset.
@@ -24519,6 +24539,7 @@ void gridedit_new_map_quick(void)
 {
 	ClearAllGroupLists();
 	t.widget.pickedEntityIndex = 0;
+	editor_discard_entity_identity();
 	t.gridentity = 0;
 	// ensure tab mode vars reset (no carry from previous session)
 	g.tabmode = 0; //TABTAB mode
@@ -24695,6 +24716,7 @@ void gridedit_load_map ( void )
 {
 	ClearAllGroupLists();
 	t.widget.pickedEntityIndex = 0;
+	editor_discard_entity_identity();
 	t.gridentity = 0;
 
 	//Stop delete any particle effects.
@@ -25378,13 +25400,93 @@ void gridedit_saveas_map ( void )
 	}
 }
 
+// The cursor owns a pending identity only after an explicit extraction.
+// This is separate from the undo movement flag, which also covers other operations.
+namespace
+{
+	struct EditorEntityIdentity
+	{
+		GUID guid = {};
+		int source = 0;
+		int bank = 0;
+	};
+	EditorEntityIdentity pendingEditorIdentity;
+}
+
+void editor_discard_entity_identity(void)
+{
+	const int source = pendingEditorIdentity.source;
+	if (source > 0)
+	{
+		if (t.gridentitypreferelementindex == source)
+			t.gridentitypreferelementindex = 0;
+		if (g_UndoSysObjectRememberBeforeMove && g_UndoSysObjectRememberBeforeMoveE == source)
+			g_UndoSysObjectRememberBeforeMove = false;
+	}
+	pendingEditorIdentity = EditorEntityIdentity{};
+}
+
+void editor_capture_entity_identity(int e)
+{
+	editor_discard_entity_identity();
+	if (e <= 0 || e >= (int)t.entityelement.size()) return;
+	const auto& entity = t.entityelement[e];
+	if (entity.bankindex <= 0 || IsEqualGUID(entity.persistentGUID, GUID{})) return;
+	pendingEditorIdentity.guid = entity.persistentGUID;
+	pendingEditorIdentity.source = e;
+	pendingEditorIdentity.bank = entity.bankindex;
+}
+
+static GUID editor_take_entity_identity(void)
+{
+	const EditorEntityIdentity saved = pendingEditorIdentity;
+	if (saved.source <= 0) return GUID{};
+
+	// Check the actual cursor association, including the separate property zoom path.
+	// Do not infer identity from a vacant slot or from the move/undo flag.
+	bool valid = saved.bank == t.gridentity &&
+		(saved.source == t.gridentityextractedindex || saved.source == t.gridentityinzoomview) &&
+		saved.source < (int)t.entityelement.size() &&
+		t.entityelement[saved.source].bankindex == 0 &&
+		t.entityelement[saved.source].maintype == 0 &&
+		t.gridentityoverwritemode == 0;
+	if (valid)
+	{
+		// Reject a reconstruction if the same identity is already live elsewhere.
+		for (int e = 1; e <= g.entityelementlist && e < (int)t.entityelement.size(); ++e)
+		{
+			if (t.entityelement[e].bankindex > 0 && IsEqualGUID(t.entityelement[e].persistentGUID, saved.guid))
+			{
+				valid = false;
+				break;
+			}
+		}
+	}
+	if (!valid)
+	{
+		OutputDebugStringA("IG IDENTITY: rejected stale or conflicting editor reconstruction\n");
+		editor_discard_entity_identity();
+		return GUID{};
+	}
+
+	// Consume once, without clearing the legitimate move undo snapshot.
+	pendingEditorIdentity = EditorEntityIdentity{};
+	t.gridentitypreferelementindex = saved.source;
+	return saved.guid;
+}
+
 void gridedit_addentitytomap(void)
 {
 	extern bool bUpdateObjectList;
 	bUpdateObjectList = true;
 	// mark as static if it was
 	if (t.gridentitystaticmode == 1) g.projectmodifiedstatic = 1;
-	entity_addentitytomap();
+	const GUID identity = editor_take_entity_identity();
+	entity_addentitytomap_withidentity(identity);
+	if (!IsEqualGUID(identity, GUID{}))
+	{
+		OutputDebugStringA("IG IDENTITY: restored extracted entity identity\n");
+	}
 
 	//PE: we loose status somewhere, so force it off after adding a entity to map.
 	extern bool bCubesVisible;
