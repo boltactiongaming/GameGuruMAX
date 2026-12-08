@@ -40,3 +40,9 @@ bool fill_rpg_quest_defaults(collectionQuestType* pItem, char* pName);
 void refresh_rpg_parents_of_items(void);
 bool refresh_collection_from_entities(bool bLoadingLevel);
 int find_rpg_collectionindex (char* pName);
+
+// IG-C3d1b: observation only; no gameplay consumer.
+void rpg_shadow_begin_load(const char* file);
+void rpg_shadow_capture_loaded(int e);
+void rpg_shadow_end_load(bool valid);
+void rpg_shadow_compare_live(const char* name);

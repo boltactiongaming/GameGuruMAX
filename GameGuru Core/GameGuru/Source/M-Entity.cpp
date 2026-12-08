@@ -5736,6 +5736,11 @@ void c_entity_loadelementsdata ( void )
 						continue;
 					}
 
+                    // Observe decoded current-format templates before duplicate rejection.
+                    // Older formats require migrations below; do not seed incomplete profiles.
+                    if (g_iAddEntityElementsMode == 1 && t.versionnumberload == 342)
+                        rpg_shadow_capture_loaded(t.e);
+
                     // Discard only the same definition, never another title using the same model.
                     if (g_iAddEntityElementsMode == 1)
                     {
@@ -6370,7 +6375,9 @@ void entity_loadelementsdata(void)
 			t.elementsfilename_s = collectionELEfilename;
 			extern int g_iAddEntityElementsMode;
 			g_iAddEntityElementsMode = 1;
+            rpg_shadow_begin_load(collectionELEfilename);
 			c_entity_loadelementsdata();
+            rpg_shadow_end_load(t.failedtoload == 0);
 
 			if (bKeepWindowsResponding)
 				EmptyMessages();
@@ -6579,6 +6586,7 @@ void entity_loadelementsdata(void)
 	}
 
 	DumpEntityIntegritySnapshot("Load.AfterReconciliation");
+    rpg_shadow_compare_live(Storyboard.gamename);
 	// so it seems vEntityGroupList can be saved in elements data, but reference entities that no longer exist
 	// suggesting too a deeper issue relating to group data becoming corrupt, but cannot allow group datra to proceed
 	// that points to entities that do not exist, so must delete those rogue groups

@@ -11,6 +11,9 @@
 #include "M-RPG.h"
 // For Persistent GUID, of course.
 #include "PersistentGUID.h"
+#include <map>
+#include <set>
+#include <utility>
 
 #ifdef OPTICK_ENABLE
 #include "optick.h"
@@ -33,9 +36,220 @@ std::vector<cstr> g_collectionQuestLabels;
 std::vector<collectionQuestType> g_collectionQuestMasterList;
 std::vector<collectionQuestType> g_collectionQuestList;
 
+// IG-C3d1b: observational only. A cache entry owns a configuration copy,
+// not an entity slot, bank ID, world transform or instance identity.
+// Nothing reads this cache to make gameplay or serialization decisions.
+struct ShadowCollectionTemplate
+{
+    std::string title, assetPath;
+    entityeleproftype profile;
+    std::string provenance;
+};
+using ShadowTemplateMap = std::map<std::string, ShadowCollectionTemplate>;
+static ShadowTemplateMap g_shadowTemplates, g_shadowPending;
+static std::set<std::string> g_shadowAmbiguous;
+static std::string g_shadowProjectFile;
+static bool g_shadowReading = false;
+
+static void ShadowLog(const std::string& message)
+{
+    OutputDebugStringA(("IG TEMPLATE SHADOW: " + message + "\n").c_str());
+}
+static void ShadowReset()
+{
+    g_shadowTemplates.clear();
+    g_shadowPending.clear();
+    g_shadowAmbiguous.clear();
+    g_shadowProjectFile.clear();
+    g_shadowReading = false;
+}
+static void ShadowSelectProject(const char* file)
+{
+    if (stricmp(g_shadowProjectFile.c_str(), file) != 0)
+    {
+        ShadowReset();
+        g_shadowProjectFile = file;
+        ShadowLog("project baseline reset");
+    }
+}
+static std::string ShadowProjectFile(const char* name)
+{
+    return std::string("projectbank\\") + name + "\\collection - items.ele";
+}
+static void ShadowStripReferences(entityeleproftype& p)
+{
+    p.groupreference = -1;
+    p.uniqueelement = 0;
+    p.parententityindex = p.parentlimbindex = 0;
+    p.iObjectLinkID = 0;
+    for (int i = 0; i < 10; ++i)
+        p.iObjectRelationships[i] = p.iObjectRelationshipsType[i] = p.iObjectRelationshipsData[i] = 0;
+    p.trigger.waypointzoneindex = 0;
+    p.iFlattenID = -1;
+    p.newparticle.emitterid = -1;
+    p.light.index = 0;
+    p.thumb_id = 0;
+    p.aiinit = p.aimain = p.aipreexit = 0;
+    p.texdid = p.texnid = p.texsid = p.texaltdid = p.texidmax = 0;
+    p.hasweapon = 0; // runtime gun index; hasweapon_s is retained
+}
+// Match an explicit asset path and a unique legacy title. No name-only or
+// numeric bank fallback, and no metadata-only/NPC-holder template inference.
+static collectionItemType* ShadowDefinition(entitytype& source)
+{
+    int bank = source.bankindex;
+    if (!source.maintype || bank <= 0 || bank > g.entidmaster ||
+        bank >= t.entitybank_s.size() || bank >= t.entityprofile.size()) return nullptr;
+    const char* title = source.eleprof.name_s.Get();
+    if (!*title) return nullptr;
+    collectionItemType* match = nullptr;
+    for (auto& item : g_collectionList)
+    {
+        if (item.collectionFields.empty() || stricmp(item.collectionFields[0].Get(), title) != 0) continue;
+        if (match) return nullptr;
+        match = &item;
+    }
+    if (!match || match->collectionFields.size() < 2 || IsPersistentGUIDEmpty(match->definitionGUID)) return nullptr;
+    const char* path = match->collectionFields[1].Get();
+    if (!*path || stricmp(path, "none") == 0 || stricmp(path, "default") == 0 ||
+        stricmp(path, t.entitybank_s[bank].Get()) != 0) return nullptr;
+    // A duplicate GUID must not silently alias two different definitions.
+    for (auto& item : g_collectionList)
+        if (&item != match && !item.collectionFields.empty() && IsEqualGUID(item.definitionGUID, match->definitionGUID)) return nullptr;
+    return match;
+}
+static void ShadowStage(entitytype& source, const char* provenance)
+{
+    auto* item = ShadowDefinition(source);
+    if (!item) return;
+    std::string key = PersistentGUIDToString(item->definitionGUID);
+    if (g_shadowAmbiguous.count(key)) return;
+    if (g_shadowPending.count(key))
+    {
+        g_shadowPending.erase(key);
+        g_shadowAmbiguous.insert(key);
+        ShadowLog("duplicate candidate rejected " + key);
+        return;
+    }
+    ShadowCollectionTemplate candidate;
+    candidate.title = item->collectionFields[0].Get();
+    candidate.assetPath = t.entitybank_s[source.bankindex].Get();
+    candidate.profile = source.eleprof; // proper C++ value copy, never memcpy
+    ShadowStripReferences(candidate.profile);
+    candidate.provenance = provenance;
+    g_shadowPending.emplace(key, std::move(candidate));
+}
+// Explicit semantic comparison of known audit fields, not raw bytes. The full
+// profile is retained provisionally, but unexamined fields are NOT certified.
+static std::string ShadowDifferences(ShadowCollectionTemplate& a, ShadowCollectionTemplate& b)
+{
+    std::string diff;
+    if (stricmp(a.title.c_str(), b.title.c_str()) != 0) diff += " title";
+    if (stricmp(a.assetPath.c_str(), b.assetPath.c_str()) != 0) diff += " asset";
+    if (strcmp(a.profile.aimain_s.Get(), b.profile.aimain_s.Get()) != 0) diff += " behavior";
+#define IG_SHADOW_COMPARE(field) if (a.profile.field != b.profile.field) diff += " " #field
+    IG_SHADOW_COMPARE(physics);
+    IG_SHADOW_COMPARE(iscollectable);
+    IG_SHADOW_COMPARE(isProjectGlobal);
+    IG_SHADOW_COMPARE(quantity);
+    IG_SHADOW_COMPARE(spawnatstart);
+    IG_SHADOW_COMPARE(phyweight);
+    IG_SHADOW_COMPARE(phyfriction);
+    IG_SHADOW_COMPARE(strength);
+    IG_SHADOW_COMPARE(isimmobile);
+#undef IG_SHADOW_COMPARE
+    return diff;
+}
+static void ShadowReport(const std::string& key, ShadowCollectionTemplate& baseline,
+    ShadowCollectionTemplate& candidate, const char* stage)
+{
+    std::string differences = ShadowDifferences(baseline, candidate);
+    if (differences.empty()) return;
+    ShadowLog(std::string(stage) + " differs " + key + " [" + candidate.title + "] fields:" + differences +
+        " (baseline retained; global " + std::to_string(baseline.profile.isProjectGlobal) + " -> " +
+        std::to_string(candidate.profile.isProjectGlobal) + ")");
+}
+static void ShadowFinish(bool valid, const char* stage)
+{
+    if (valid)
+        for (auto& row : g_shadowPending)
+        {
+            auto found = g_shadowTemplates.find(row.first);
+            if (found == g_shadowTemplates.end())
+            {
+                ShadowLog("seed " + row.first + " [" + row.second.title + "] from " + row.second.provenance);
+                g_shadowTemplates.emplace(row.first, std::move(row.second));
+            }
+            else ShadowReport(row.first, found->second, row.second, stage);
+        }
+    g_shadowPending.clear();
+    g_shadowAmbiguous.clear();
+    g_shadowReading = false;
+    ShadowLog(std::string(stage) + " cached=" + std::to_string(g_shadowTemplates.size()));
+}
+// Observer failure must not prevent a legacy load/save from completing.
+static void ShadowDisableAfterError() noexcept
+{
+    ShadowReset();
+    OutputDebugStringA("IG TEMPLATE SHADOW: observer exception; cache reset, legacy path unchanged\n");
+}
+void rpg_shadow_begin_load(const char* file)
+{
+    try { ShadowSelectProject(file); g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = true; }
+    catch (...) { ShadowDisableAfterError(); }
+}
+void rpg_shadow_capture_loaded(int e)
+{
+    try { if (g_shadowReading && e > 0 && e <= g.entityelementlist && e < t.entityelement.size()) ShadowStage(t.entityelement[e], "collection ELE decode"); }
+    catch (...) { ShadowDisableAfterError(); }
+}
+void rpg_shadow_end_load(bool valid)
+{
+    try { if (g_shadowReading) ShadowFinish(valid, "disk load"); }
+    catch (...) { ShadowDisableAfterError(); }
+}
+static void ShadowObserveCommitted(const char* name, std::vector<entitytype>& records)
+{
+    try
+    {
+        ShadowSelectProject(ShadowProjectFile(name).c_str());
+        g_shadowPending.clear(); g_shadowAmbiguous.clear();
+        for (size_t i = 1; i < records.size(); ++i) ShadowStage(records[i], "first successful collection save");
+        ShadowFinish(true, "committed save");
+    }
+    catch (...) { ShadowDisableAfterError(); }
+}
+void rpg_shadow_compare_live(const char* name)
+{
+    if (!name || !*name) return;
+    try
+    {
+        ShadowSelectProject(ShadowProjectFile(name).c_str());
+        size_t compared = 0, missing = 0;
+        for (auto& item : g_collectionList)
+        {
+            int e = item.iEntityElementE;
+            if (e <= 0 || e > g.entityelementlist || e >= t.entityelement.size() || ShadowDefinition(t.entityelement[e]) != &item) continue;
+            std::string key = PersistentGUIDToString(item.definitionGUID);
+            auto found = g_shadowTemplates.find(key);
+            if (found == g_shadowTemplates.end()) { ++missing; continue; }
+            ShadowCollectionTemplate candidate;
+            candidate.title = item.collectionFields[0].Get();
+            candidate.assetPath = t.entitybank_s[t.entityelement[e].bankindex].Get();
+            candidate.profile = t.entityelement[e].eleprof;
+            ShadowStripReferences(candidate.profile);
+            ShadowReport(key, found->second, candidate, "live representative");
+            ++compared;
+        }
+        ShadowLog("load comparison cached=" + std::to_string(g_shadowTemplates.size()) + " compared=" + std::to_string(compared) + " unseeded=" + std::to_string(missing));
+    }
+    catch (...) { ShadowDisableAfterError(); }
+}
+
 // Functions
 void init_rpg_system(void)
 {
+    ShadowReset();
 	// clear collection list
 	g_collectionMasterList.clear();
 	g_collectionList.clear();
@@ -812,6 +1026,7 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
         if (bIncludeELEFile) DeleteFileA(eleStage.c_str());
         return false;
     }
+    if (bIncludeELEFile) ShadowObserveCommitted(name, records);
     OutputDebugStringA(bIncludeELEFile ? "IG COLLECTION SAVE: TSV and ELE committed\n" :
         "IG COLLECTION SAVE: TSV committed (metadata-only save)\n");
     timestampactivity(0, "DONE saving collection - items");
