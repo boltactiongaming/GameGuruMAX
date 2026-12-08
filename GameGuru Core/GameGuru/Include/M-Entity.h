@@ -21,6 +21,9 @@ void entity_updatetextureandeffectfromgrideleprof ( void );
 void entity_getgunidandflakid ( void );
 void entity_loadtexturesandeffect ( void );
 void entity_saveelementsdata ( bool bForCollectionELE );
+// Writes a staged collection ELE from an independent, 1-based record array.
+bool entity_writecollectionelementsdata(const char* stagingPath,
+    std::vector<entitytype>& records);
 void entity_savebank ( void );
 void entity_savebank_ebe ( void );
 void entity_loadbank ( void );

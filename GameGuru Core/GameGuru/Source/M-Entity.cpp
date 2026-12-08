@@ -6713,7 +6713,26 @@ public:
 
 };
 
-void entity_saveelementsdata (bool bForCollectionELE)
+// The collection writer uses an already resolved staging path and reports I/O
+// failures. Ordinary map and system-wide Lua saves retain their existing path.
+static bool WriteCollectionELEBuffer(const char* path, EntityWriter& writer)
+{
+    HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    const DWORD expected = writer.GetDataSize();
+    DWORD written = 0;
+    bool ok = expected >= 2 * sizeof(int) &&
+        WriteFile(file, writer.GetData(), expected, &written, NULL) != FALSE &&
+        written == expected;
+    if (ok && !FlushFileBuffers(file)) ok = false;
+    if (!CloseHandle(file)) ok = false;
+    return ok;
+}
+
+static bool entity_saveelementsdata_internal(bool bForCollectionELE,
+    const char* checkedCollectionPath)
 {
 	DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.BeforeELE" : "Save.Map.BeforeELE");
 	//  Uses elementfilename$
@@ -7263,7 +7282,13 @@ void entity_saveelementsdata (bool bForCollectionELE)
 					writer.WriteLong(iNumberOfGroups);
 					for (int gi = 0; gi < iNumberOfGroups; gi++)
 					{
-						writer.WriteString(sEntityGroupListName[gi].Get());
+                        if (bForCollectionELE)
+                        {
+                            cstr groupName = sEntityGroupListName[gi];
+                            writer.WriteString(groupName.Get());
+                        }
+                        else
+                            writer.WriteString(sEntityGroupListName[gi].Get());
 					}
 				}
 				if (t.versionnumbersave >= 335)
@@ -7344,12 +7369,69 @@ void entity_saveelementsdata (bool bForCollectionELE)
 		if ( pass == 0 ) writer.AllocateDataForWrite();
 	} // pass loop
 
-	// write data buffer to file, EntityWriter will clean itself up
-	if ( FileExist(t.elementsfilename_s.Get()) == 1  )  DeleteAFile ( t.elementsfilename_s.Get() );
-	OpenToWrite ( 1, t.elementsfilename_s.Get() );
-	WriteData( 1, writer.GetData(), writer.GetDataSize() );
-	CloseFile ( 1 );
-	DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.AfterELE" : "Save.Map.AfterELE");
+    // Write the same ELE format, using a checked file operation only for the
+    // staged collection save. The existing map writer is deliberately unchanged.
+    bool ok = true;
+    if (checkedCollectionPath)
+        ok = WriteCollectionELEBuffer(checkedCollectionPath, writer);
+    else
+    {
+        if (FileExist(t.elementsfilename_s.Get()) == 1) DeleteAFile(t.elementsfilename_s.Get());
+        OpenToWrite(1, t.elementsfilename_s.Get());
+        WriteData(1, writer.GetData(), writer.GetDataSize());
+        CloseFile(1);
+    }
+    DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.AfterELE" : "Save.Map.AfterELE");
+    return ok;
+}
+
+void entity_saveelementsdata(bool bForCollectionELE)
+{
+    entity_saveelementsdata_internal(bForCollectionELE, nullptr);
+}
+
+// Swap storage, not individual live slots. No live entity is overwritten, and
+// the original storage, capacity, counts and filename are restored on return.
+// The legacy serializer and its audit checkpoints still see a normal 1-based array.
+class ScopedCollectionELEView
+{
+    std::vector<entitytype>& records;
+    cstr oldFilename;
+    int oldCount, oldMax, oldVersion;
+public:
+    ScopedCollectionELEView(std::vector<entitytype>& source, const char* path)
+        : records(source), oldFilename(t.elementsfilename_s),
+          oldCount(g.entityelementlist), oldMax(g.entityelementmax),
+          oldVersion(t.versionnumbersave)
+    {
+        t.elementsfilename_s = (char*)path;
+        t.entityelement.swap(records);
+        g.entityelementlist = g.entityelementmax = (int)t.entityelement.size() - 1;
+    }
+    ~ScopedCollectionELEView()
+    {
+        t.entityelement.swap(records);
+        g.entityelementlist = oldCount;
+        g.entityelementmax = oldMax;
+        t.versionnumbersave = oldVersion;
+        t.elementsfilename_s = oldFilename;
+    }
+    ScopedCollectionELEView(const ScopedCollectionELEView&) = delete;
+    ScopedCollectionELEView& operator=(const ScopedCollectionELEView&) = delete;
+};
+
+bool entity_writecollectionelementsdata(const char* stagingPath,
+    std::vector<entitytype>& records)
+{
+    if (!stagingPath || !*stagingPath || records.empty()) return false;
+    DumpEntityIntegritySnapshot("Save.Collection.BeforeSwap");
+    bool ok;
+    {
+        ScopedCollectionELEView view(records, stagingPath);
+        ok = entity_saveelementsdata_internal(true, stagingPath);
+    }
+    DumpEntityIntegritySnapshot("Save.Collection.AfterRestore");
+    return ok;
 }
 
 void entity_savebank ( void )

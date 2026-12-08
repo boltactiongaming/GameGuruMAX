@@ -635,209 +635,187 @@ bool load_rpg_system(char* name)
 	
 }
 
+// Collection ELE rows are resolved by title on additive load (IG-C.2),
+// not by the TSV row number. Metadata-only definitions need no entity record.
+// Never repair or substitute a source during saving: that can persist the wrong
+// properties. A future independent template cache will handle missing sources.
+static bool CollectionSaveError(const char* reason, const char* title = nullptr)
+{
+    std::string message = "IG COLLECTION SAVE: ";
+    message += reason;
+    if (title && *title) { message += " ["; message += title; message += "]"; }
+    OutputDebugStringA((message + "\n").c_str());
+    timestampactivity(0, (char*)message.c_str());
+    return false;
+}
+
+static bool BuildCollectionELERecords(std::vector<entitytype>& records)
+{
+    records.clear();
+    records.resize(1); // ELE indices are one-based; slot zero is never written.
+    std::vector<int> usedSources;
+    for (auto& item : g_collectionList)
+    {
+        if (item.collectionFields.empty()) continue; // same filtering as TSV
+        const char* title = item.collectionFields[0].Get();
+        if (!*title || item.collectionFields.size() < 2)
+            return CollectionSaveError("invalid title or profile field", title);
+        const char* profile = item.collectionFields[1].Get();
+        const bool metadataOnlyProfile = stricmp(profile, "none") == 0;
+        const bool legacyProfile = metadataOnlyProfile || !*profile ||
+            stricmp(profile, "default") == 0;
+        const int e = item.iEntityElementE;
+        bool valid = e > 0 && e <= g.entityelementlist &&
+            e < t.entityelement.size();
+        if (valid)
+        {
+            const auto& source = t.entityelement[e];
+            const int bank = source.bankindex;
+            valid = source.maintype != 0 && bank > 0 && bank <= g.entidmaster &&
+                bank < t.entitybank_s.size() && bank < t.entityprofile.size() &&
+                stricmp(t.entityelement[e].eleprof.name_s.Get(), title) == 0;
+            if (valid)
+            {
+                // Explicit asset path survives bank compaction; a stale numerical
+                // bank reference alone must not invalidate that verified source.
+                if (!legacyProfile)
+                    valid = stricmp(t.entitybank_s[bank].Get(), profile) == 0;
+                else if (item.iEntityID > 0)
+                    valid = item.iEntityID == bank;
+            }
+        }
+        if (!valid)
+        {
+            // Stock metadata-only items and weapons held by NPCs use profile=None.
+            // They may have no entity, or refer to the holder, not a pickup model.
+            if (metadataOnlyProfile)
+            {
+                OutputDebugStringA("IG COLLECTION SAVE: skipped metadata-only definition\n");
+                continue;
+            }
+            return CollectionSaveError("missing or invalid physical template; previous files retained", title);
+        }
+        int matchingTitles = 0;
+        for (auto& other : g_collectionList)
+            if (!other.collectionFields.empty() &&
+                stricmp(other.collectionFields[0].Get(), title) == 0)
+                ++matchingTitles;
+        if (matchingTitles != 1)
+            return CollectionSaveError("ambiguous template title; previous files retained", title);
+        for (int used : usedSources)
+            if (used == e)
+                return CollectionSaveError("duplicate template source; previous files retained", title);
+        usedSources.push_back(e);
+        records.push_back(t.entityelement[e]);
+    }
+    return true;
+}
+
+// Stage both files first. If replacing the TSV fails after publishing the ELE,
+// restore the old ELE. The rollback copy is deliberately retained if recovery
+// fails. This protects ordinary write/rename errors, not process/power loss
+// between two filesystem operations (a future transaction format would do that).
+static bool PublishCollectionFiles(const char* tsvPath, const char* tsvStage,
+    const char* elePath, const char* eleStage)
+{
+    const DWORD flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    if (!elePath)
+    {
+        if (!MoveFileExA(tsvStage, tsvPath, flags))
+            return CollectionSaveError("TSV replacement failed");
+        return true;
+    }
+    std::string rollback = std::string(elePath) + ".ig-rollback";
+    DWORD attrs = GetFileAttributesA(rollback.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+        return CollectionSaveError("rollback file exists or cannot be checked; inspect before retrying");
+    attrs = GetFileAttributesA(elePath);
+    const bool hadELE = attrs != INVALID_FILE_ATTRIBUTES;
+    if (!hadELE && GetLastError() != ERROR_FILE_NOT_FOUND)
+        return CollectionSaveError("cannot check existing ELE");
+    if (hadELE && !CopyFileA(elePath, rollback.c_str(), TRUE))
+        return CollectionSaveError("cannot protect previous ELE");
+    if (!MoveFileExA(eleStage, elePath, flags))
+    {
+        if (hadELE && !DeleteFileA(rollback.c_str()))
+            CollectionSaveError("could not remove unused rollback copy");
+        return CollectionSaveError("ELE replacement failed; TSV unchanged");
+    }
+    if (!MoveFileExA(tsvStage, tsvPath, flags))
+    {
+        const bool restored = hadELE ? MoveFileExA(rollback.c_str(), elePath, flags) != FALSE
+                                      : DeleteFileA(elePath) != FALSE;
+        if (!restored)
+            return CollectionSaveError("TSV replacement AND ELE rollback failed; manual recovery required");
+        return CollectionSaveError("TSV replacement failed; previous ELE restored");
+    }
+    if (hadELE && !DeleteFileA(rollback.c_str()))
+        CollectionSaveError("files saved, but rollback copy remains; inspect before next save");
+    return true;
+}
+
 bool save_rpg_system_items(char* name, bool bIncludeELEFile)
 {
-	// nothing to save if no collection to save
-	if (g_collectionLabels.size() == 0)
-		return true;
-	// Validate collection data before touching the existing file.
-	if (!ValidateItemCollectionForSave())
-		return false;
+    if (g_collectionLabels.empty()) return true;
+    if (!ValidateItemCollectionForSave()) return false;
 
-	timestampactivity(0, "saving collection - items.tsv");
+    // Preflight before opening or replacing either destination file.
+    std::vector<entitytype> records;
+    if (bIncludeELEFile && !BuildCollectionELERecords(records)) return false;
 
-	char collectionfilename[MAX_PATH];
+    char collectionfilename[MAX_PATH];
+    int pathLength = snprintf(collectionfilename, sizeof(collectionfilename),
+        "projectbank\\%s\\collection - items.tsv", name);
+    if (pathLength < 0 || pathLength >= sizeof(collectionfilename))
+        return CollectionSaveError("collection TSV path too long");
+    GG_GetRealPath(collectionfilename, 1);
+    std::string tempFilename = std::string(collectionfilename) + ".tmp";
 
-	int pathLength = snprintf(
-		collectionfilename,
-		sizeof(collectionfilename),
-		"projectbank\\%s\\collection - items.tsv",
-		name);
-
-	if (pathLength < 0 ||
-		pathLength >= sizeof(collectionfilename))
-	{
-		OutputDebugStringA(
-			"RPG: Collection TSV path too long\n");
-
-		return false;
-	}
-
-	GG_GetRealPath(collectionfilename, 1);
-
-	// Write to a temporary file in the same directory.
-	std::string tempFilename =
-		std::string(collectionfilename) + ".tmp";
-
-	FILE* collectionFile =
-		GG_fopen((char*)tempFilename.c_str(), "w");
-
-	if (!collectionFile)
-	{
-		OutputDebugStringA(
-			"RPG: Unable to open temporary collection TSV\n");
-
-		return false;
-	}
-
-	bool writeSuccess =
-		WriteItemCollectionTSV(collectionFile);
-
-	if (fflush(collectionFile) != 0)
-		writeSuccess = false;
-
-	if (fclose(collectionFile) != 0)
-		writeSuccess = false;
-
-	if (!writeSuccess)
-	{
-		DeleteFileA(tempFilename.c_str());
-
-		OutputDebugStringA(
-			"RPG: Collection TSV write failed\n");
-
-		return false;
-	}
-
-	// Replace the original only after a successful write.
-	if (!MoveFileExA(
-		tempFilename.c_str(),
-		collectionfilename,
-		MOVEFILE_REPLACE_EXISTING |
-		MOVEFILE_WRITE_THROUGH))
-	{
-		DeleteFileA(tempFilename.c_str());
-
-		OutputDebugStringA(
-			"RPG: Collection TSV replacement failed\n");
-
-		return false;
-	}
-
-	timestampactivity(0, "DONE saving collection - items.tsv");
-
-	/* // Temporary removal of old code, replacement of function with all new rebuilt TSV functions and validation
-	// save master collection in file (contains all items in all game levels)
-	timestampactivity(0, "saving collection - items.tsv");
-	char collectionfilename[MAX_PATH];
-	strcpy(collectionfilename, "projectbank\\");
-	strcat(collectionfilename, name);
-	strcat(collectionfilename, "\\collection - items.tsv");
-	//DeleteFileA(collectionfilename);
-	GG_GetRealPath(collectionfilename, 1);
-	if (FileExist(collectionfilename) == 1) DeleteFileA(collectionfilename);
-	FILE* collectionFile = GG_fopen(collectionfilename, "w");
-	if (collectionFile)
-	{
-		// write all lines in TAB DELIMITED FILE
-		char pTab[2]; pTab[0] = 9; pTab[1] = 0;
-		char pCR[2]; pCR[0] = 10; pCR[1] = 0;
-		char theline[MAX_PATH];
-
-		// first write collection labels
-		strcpy(theline, "");
-		for (int l = 0; l < g_collectionLabels.size(); l++)
-		{
-			strcat(theline, g_collectionLabels[l].Get());
-			strcat(theline, pTab);
-		}
-		// Got a crash here when creating a new game project
-		int lineLength = strlen(theline);
-		if (lineLength > 0)
-		{
-			theline[strlen(theline) - 1] = 0;
-		}
-		strcat(theline, pCR);
-		fwrite (theline, strlen (theline) * sizeof (char), 1, collectionFile);
-
-		// then for each item a line is created with all attribs - was g_collectionMasterList
-		for (int i = 0; i < g_collectionList.size(); i++)
-		{
-			if (g_collectionList[i].collectionFields.size() > 0)
-			{
-				strcpy(theline, "");
-				for (int l = 0; l < g_collectionList[i].collectionFields.size(); l++)
-				{
-					LPSTR pStrToAdd = g_collectionList[i].collectionFields[l].Get();
-					if (strlen(pStrToAdd) > 0)
-						strcat(theline, pStrToAdd);
-					else
-						strcat(theline, " ");
-
-					strcat(theline, pTab);
-				}
-				if(strlen(theline) > 0) //PE: Crashed here if strlen==0
-					theline[strlen(theline) - 1] = 0;
-				strcat(theline, pCR);
-				fwrite (theline, strlen (theline) * sizeof (char), 1, collectionFile);
-			}
-			else
-			{
-				// why is the an empty entry, ie no collection fields!!
-				// this causes a crash with code older than 30/08/2023
-				int iWhoIsClearing = g_collectionList[i].collectionFields.size();
-			}
-		}
-		fclose(collectionFile);
-		timestampactivity(0, "DONE saving collection - items.tsv");
-
-	}*/
-
-	// also save an up to date copy of the needed elements
-	if (bIncludeELEFile == true)
-	{
-		DumpEntityIntegritySnapshot("Save.Collection.BeforeSwap");
-		timestampactivity(0, "saving collection - items.ele");
-		cstr storeoldELEfile = t.elementsfilename_s;
-		char collectionELEfilename[MAX_PATH];
-		strcpy(collectionELEfilename, "projectbank\\");
-		strcat(collectionELEfilename, name);
-		strcat(collectionELEfilename, "\\collection - items.ele");
-		GG_GetRealPath(collectionELEfilename, 1);
-		if (FileExist(collectionELEfilename) == 1) DeleteFileA(collectionELEfilename);
-		t.elementsfilename_s = collectionELEfilename;
-		int iEntitiesToSaveCount = g_collectionList.size();
-		if (iEntitiesToSaveCount > g.entityelementlist) iEntitiesToSaveCount = g.entityelementlist;
-		if (iEntitiesToSaveCount > 0)
-		{
-			entitytype* pStoreEntEle = new entitytype[iEntitiesToSaveCount];
-			entitytype* pTempEntEle = new entitytype[iEntitiesToSaveCount];
-			for (int storee = 0; storee < iEntitiesToSaveCount; storee++)
-			{
-				pStoreEntEle[storee] = t.entityelement[1 + storee];
-			}
-			for (int c = 0; c < iEntitiesToSaveCount; c++)
-			{
-				int sourcee = g_collectionList[c].iEntityElementE;
-				if (sourcee > 0 && sourcee < t.entityelement.size()) // sourcee can have rogue dead entE refs
-					pTempEntEle[c] = t.entityelement[sourcee];
-				else
-					pTempEntEle[c] = t.entityelement[0];
-			}
-			for (int e = 0; e < iEntitiesToSaveCount; e++)
-			{
-				t.entityelement[1 + e] = pTempEntEle[e];
-			}
-			int iStoreEntEleCount = g.entityelementlist;
-			g.entityelementlist = iEntitiesToSaveCount;
-			bool bForCollectionELE = true;
-			entity_saveelementsdata(bForCollectionELE);
-			for (int storee = 0; storee < iEntitiesToSaveCount; storee++)
-			{
-				t.entityelement[1 + storee] = pStoreEntEle[storee];
-			}
-			g.entityelementlist = iStoreEntEleCount;
-			t.elementsfilename_s = storeoldELEfile;
-			delete[] pStoreEntEle;
-			delete[] pTempEntEle;
-		}
-		DumpEntityIntegritySnapshot("Save.Collection.AfterRestore");
-		//PE: If g_collectionList == 0 , save map did not work. but was stored in projectbank/name/collection - items.ele
-		t.elementsfilename_s = storeoldELEfile;
-	}
-
-	// success
-	return true;
+    char collectionELEfilename[MAX_PATH];
+    std::string eleStage;
+    if (bIncludeELEFile)
+    {
+        pathLength = snprintf(collectionELEfilename, sizeof(collectionELEfilename),
+            "projectbank\\%s\\collection - items.ele", name);
+        if (pathLength < 0 || pathLength >= sizeof(collectionELEfilename))
+            return CollectionSaveError("collection ELE path too long");
+        GG_GetRealPath(collectionELEfilename, 1);
+        eleStage = std::string(collectionELEfilename) + ".ig-stage";
+    }
+    timestampactivity(0, "saving collection - items.tsv (staged)");
+    FILE* collectionFile = GG_fopen((char*)tempFilename.c_str(), "w");
+    if (!collectionFile) return CollectionSaveError("unable to open temporary TSV");
+    bool writeSuccess = WriteItemCollectionTSV(collectionFile);
+    if (fflush(collectionFile) != 0) writeSuccess = false;
+    if (fclose(collectionFile) != 0) writeSuccess = false;
+    if (!writeSuccess)
+    {
+        DeleteFileA(tempFilename.c_str());
+        return CollectionSaveError("TSV write failed; previous files retained");
+    }
+    if (bIncludeELEFile)
+    {
+        timestampactivity(0, "saving collection - items.ele (staged)");
+        if (!entity_writecollectionelementsdata(eleStage.c_str(), records))
+        {
+            DeleteFileA(tempFilename.c_str());
+            DeleteFileA(eleStage.c_str());
+            return CollectionSaveError("ELE write failed; previous files retained");
+        }
+    }
+    const bool published = PublishCollectionFiles(collectionfilename, tempFilename.c_str(),
+        bIncludeELEFile ? collectionELEfilename : nullptr,
+        bIncludeELEFile ? eleStage.c_str() : nullptr);
+    if (!published)
+    {
+        DeleteFileA(tempFilename.c_str());
+        if (bIncludeELEFile) DeleteFileA(eleStage.c_str());
+        return false;
+    }
+    OutputDebugStringA(bIncludeELEFile ? "IG COLLECTION SAVE: TSV and ELE committed\n" :
+        "IG COLLECTION SAVE: TSV committed (metadata-only save)\n");
+    timestampactivity(0, "DONE saving collection - items");
+    return true;
 }
 
 bool save_rpg_system_quests(char* name)
