@@ -14,6 +14,9 @@
 #include <map>
 #include <set>
 #include <utility>
+#include <memory>
+#include <stdexcept>
+#include <cstring>
 
 #ifdef OPTICK_ENABLE
 #include "optick.h"
@@ -39,10 +42,251 @@ std::vector<collectionQuestType> g_collectionQuestList;
 // IG-C3d1b: observational only. A cache entry owns a configuration copy,
 // not an entity slot, bank ID, world transform or instance identity.
 // Nothing reads this cache to make gameplay or serialization decisions.
+// IG-C3d1c: current-format read-only observation. ELE stores level-local bank
+// numbers, NOT asset paths or definition GUIDs. Match only unique TSV titles;
+// the resulting provenance is deliberately not certified for gameplay use.
+struct ShadowAuditProfile
+{
+    std::string name_s, aimain_s;
+    int strength = 0, isimmobile = 0, quantity = 0, physics = 0;
+    int phyweight = 0, phyfriction = 0, spawnatstart = 0;
+    int iscollectable = 0, isProjectGlobal = 0;
+};
+struct ShadowDiskRecord : ShadowAuditProfile
+{
+    int maintype = 0, bankindex = 0;
+    size_t begin = 0, end = 0;
+};
+
+// Independent cursor, bounded by actual bytes read. No legacy c_Read* globals,
+// entity arrays, groups, asset bank, image loading or world side effects.
+class ShadowELECursor
+{
+    const std::vector<unsigned char>& bytes;
+    size_t pos = 0;
+public:
+    explicit ShadowELECursor(const std::vector<unsigned char>& b) : bytes(b) {}
+    size_t Remaining() const { return bytes.size() - pos; }
+    size_t Position() const { return pos; }
+    void SkipWords(size_t words)
+    {
+        if (words > Remaining() / 4) throw std::runtime_error("truncated word data");
+        pos += words * 4;
+    }
+    int Int()
+    {
+        static_assert(sizeof(int) == 4, "ELE requires 32-bit int");
+        if (Remaining() < 4) throw std::runtime_error("truncated integer");
+        int value;
+        memcpy(&value, bytes.data() + pos, 4); // Windows ELE is little endian
+        pos += 4;
+        return value;
+    }
+    int Count(int maximum)
+    {
+        int value = Int();
+        if (value < 0 || value > maximum) throw std::runtime_error("invalid count");
+        return value;
+    }
+    std::string String(bool allowLF = false)
+    {
+        size_t start = pos;
+        while (pos < bytes.size() && bytes[pos] != 13)
+        {
+            unsigned char ch = bytes[pos++];
+            if (ch < 32 && ch != 9 && !(allowLF && ch == 10))
+                throw std::runtime_error("invalid ELE string character");
+            if (pos - start > 1024 * 1024) throw std::runtime_error("oversized ELE string");
+        }
+        if (Remaining() < 2 || bytes[pos + 1] != 10) throw std::runtime_error("unterminated ELE string");
+        std::string value(reinterpret_cast<const char*>(bytes.data() + start), pos - start);
+        pos += 2;
+        return value;
+    }
+    void SkipStrings(int count) { for (int i = 0; i < count; ++i) String(); }
+};
+
+// v342 disk layout follows entity_saveelementsdata_internal in M-Entity.cpp.
+// Non-audit fields are consumed but NOT reconstructed. Version changes must
+// update this decoder and fixtures together. Never infer offsets from titles.
+static ShadowDiskRecord DecodeShadowELE342Record(ShadowELECursor& r)
+{
+    ShadowDiskRecord out;
+    out.begin = r.Position();
+    // ELE v101
+    out.maintype = r.Int();
+    out.bankindex = r.Int();
+    r.SkipWords(7);
+    out.name_s = r.String();
+    r.SkipStrings(1);
+    out.aimain_s = r.String();
+    if (out.aimain_s.size() < 4 || strnicmp(out.aimain_s.c_str(), "default.lua", 11) == 0)
+        out.aimain_s = "no_behavior_selected.lua";
+    r.SkipStrings(1);
+    r.SkipWords(1);
+    r.SkipStrings(3);
+    r.SkipWords(1);
+    r.SkipStrings(3);
+    r.SkipWords(2);
+    r.SkipStrings(2);
+    r.SkipWords(7);
+    r.SkipStrings(2);
+    r.SkipWords(7);
+    out.strength = r.Int();
+    out.isimmobile = r.Int();
+    r.SkipWords(1);
+    out.quantity = r.Int();
+    r.SkipWords(5);
+    r.SkipStrings(1);
+    // ELE v102
+    r.SkipWords(20);
+    // ELE v103
+    out.physics = r.Int();
+    out.phyweight = r.Int();
+    out.phyfriction = r.Int();
+    r.SkipWords(6);
+    // ELE v104
+    r.SkipWords(1);
+    // ELE v105
+    r.SkipWords(6);
+    // ELE v106
+    out.spawnatstart = r.Int();
+    r.SkipWords(1);
+    // ELE v107
+    r.SkipWords(1);
+    // ELE v199
+    r.SkipWords(17);
+    // ELE v200
+    r.SkipWords(6);
+    // ELE v217
+    r.SkipWords(17);
+    // ELE v218
+    r.SkipWords(1);
+    // ELE v301
+    r.SkipStrings(4);
+    // ELE v303
+    r.SkipWords(1);
+    // ELE v304
+    r.SkipWords(1);
+    // ELE v305
+    r.SkipWords(5);
+    // ELE v306
+    r.SkipWords(1);
+    // ELE v307
+    r.SkipWords(1);
+    // ELE v308
+    r.SkipWords(1);
+    // ELE v309
+    r.SkipWords(1);
+    // ELE v310
+    r.SkipWords(5);
+    r.SkipStrings(2);
+    r.String(true);
+    // ELE v311
+    r.SkipWords(1);
+    // ELE v312
+    r.SkipWords(1);
+    // ELE v313
+    r.SkipStrings(1);
+    r.SkipWords(1);
+    // ELE v314
+    r.SkipWords(6);
+    r.SkipStrings(2);
+    r.SkipWords(2);
+    r.SkipStrings(6);
+    r.SkipWords(5);
+    // ELE v315
+    r.SkipWords(1);
+    // ELE v316
+    r.SkipWords(49);
+    // ELE v317
+    for (int i = 1; i < MAXMESHMATERIALS; ++i) { r.SkipWords(4); r.SkipStrings(2); r.SkipWords(1); r.SkipStrings(6); r.SkipWords(5); }
+    // ELE v318
+    r.SkipWords(MAXMESHMATERIALS);
+    // ELE v319
+    r.SkipWords(1); // group ID
+    const int groups = r.Count(100);
+    for (int i = 0; i < groups; ++i) { const int items = r.Count(1000000); r.SkipWords(static_cast<size_t>(items) * 10); }
+    r.SkipWords(groups); // thumbnail flags
+    // ELE v320
+    r.SkipWords(7);
+    r.SkipStrings(1);
+    r.SkipWords(2);
+    // ELE v321
+    r.SkipStrings(1);
+    // ELE v322
+    r.SkipWords(2);
+    // ELE v323
+    r.SkipWords(1);
+    // ELE v324
+    r.SkipWords(2);
+    // ELE v325
+    r.SkipWords(3);
+    // ELE v326
+    r.SkipWords(1);
+    // ELE v327
+    r.SkipStrings(2);
+    // ELE v328
+    r.SkipWords(1);
+    // ELE v329
+    r.SkipWords(5);
+    // ELE v330
+    r.SkipWords(1);
+    // ELE v331
+    r.SkipStrings(1);
+    // ELE v332
+    out.iscollectable = r.Int();
+    // ELE v333
+    r.SkipWords(1);
+    // ELE v334
+    r.SkipStrings(r.Count(100));
+    // ELE v335
+    r.SkipWords(1);
+    // ELE v336
+    r.SkipWords(3);
+    // ELE v337
+    r.SkipWords(1);
+    // ELE v338
+    r.SkipWords(3);
+    // ELE v339
+    r.SkipWords(8);
+    r.SkipStrings(1);
+    // ELE v340
+    r.SkipStrings(1);
+    r.SkipWords(7);
+    out.isProjectGlobal = r.Int();
+    r.SkipStrings(3);
+    // ELE v341
+    r.SkipWords(1);
+    // ELE v342
+    r.SkipStrings(1);
+    out.end = r.Position();
+    return out;
+}
+
+static std::vector<ShadowDiskRecord> DecodeShadowELE342(const std::vector<unsigned char>& bytes)
+{
+    ShadowELECursor r(bytes);
+    if (r.Int() != 342) throw std::runtime_error("unsupported ELE version (expected 342)");
+    int count = r.Count(100000);
+    // Every current-format record contains 100 material slots: at least 4 KB.
+    if (static_cast<size_t>(count) > r.Remaining() / 4000)
+        throw std::runtime_error("record count exceeds file size");
+    std::vector<ShadowDiskRecord> records;
+    records.reserve(count);
+    for (int i = 0; i < count; ++i) records.push_back(DecodeShadowELE342Record(r));
+    if (r.Remaining()) throw std::runtime_error("unexpected trailing ELE bytes");
+    return records;
+}
+
 struct ShadowCollectionTemplate
 {
     std::string title, assetPath;
-    entityeleproftype profile;
+    ShadowAuditProfile audit;
+    // Legacy observations retain their provisional full profile; independent
+    // disk observations retain original bytes instead, not invented defaults.
+    std::unique_ptr<entityeleproftype> profile;
+    std::vector<unsigned char> serializedRecord;
     std::string provenance;
 };
 using ShadowTemplateMap = std::map<std::string, ShadowCollectionTemplate>;
@@ -50,6 +294,10 @@ static ShadowTemplateMap g_shadowTemplates, g_shadowPending;
 static std::set<std::string> g_shadowAmbiguous;
 static std::string g_shadowProjectFile;
 static bool g_shadowReading = false;
+static bool g_shadowDiskAttempted = false;
+// Existing definitions that could not be resolved from the disk baseline must
+// not quietly acquire a map-dependent baseline later in the same session.
+static std::set<std::string> g_shadowInitialDefinitions;
 
 static void ShadowLog(const std::string& message)
 {
@@ -62,6 +310,8 @@ static void ShadowReset()
     g_shadowAmbiguous.clear();
     g_shadowProjectFile.clear();
     g_shadowReading = false;
+    g_shadowDiskAttempted = false;
+    g_shadowInitialDefinitions.clear();
 }
 static void ShadowSelectProject(const char* file)
 {
@@ -118,24 +368,54 @@ static collectionItemType* ShadowDefinition(entitytype& source)
         if (&item != match && !item.collectionFields.empty() && IsEqualGUID(item.definitionGUID, match->definitionGUID)) return nullptr;
     return match;
 }
-static void ShadowStage(entitytype& source, const char* provenance)
+static ShadowAuditProfile ShadowAuditFromProfile(entityeleproftype& p)
 {
-    auto* item = ShadowDefinition(source);
-    if (!item) return;
-    std::string key = PersistentGUIDToString(item->definitionGUID);
-    if (g_shadowAmbiguous.count(key)) return;
+    ShadowAuditProfile out;
+    out.name_s = p.name_s.Get();
+    out.aimain_s = p.aimain_s.Get();
+#define IG_COPY_AUDIT(field) out.field = p.field
+    IG_COPY_AUDIT(physics);
+    IG_COPY_AUDIT(iscollectable);
+    IG_COPY_AUDIT(isProjectGlobal);
+    IG_COPY_AUDIT(quantity);
+    IG_COPY_AUDIT(spawnatstart);
+    IG_COPY_AUDIT(phyweight);
+    IG_COPY_AUDIT(phyfriction);
+    IG_COPY_AUDIT(strength);
+    IG_COPY_AUDIT(isimmobile);
+#undef IG_COPY_AUDIT
+    return out;
+}
+static bool ShadowAcceptCandidate(const std::string& key)
+{
+    if (g_shadowAmbiguous.count(key)) return false;
     if (g_shadowPending.count(key))
     {
         g_shadowPending.erase(key);
         g_shadowAmbiguous.insert(key);
         ShadowLog("duplicate candidate rejected " + key);
-        return;
+        return false;
     }
+    return true;
+}
+static void ShadowStage(entitytype& source, const char* provenance)
+{
+    auto* item = ShadowDefinition(source);
+    if (!item) return;
+    std::string key = PersistentGUIDToString(item->definitionGUID);
+    if (g_shadowInitialDefinitions.count(key) && !g_shadowTemplates.count(key)) return;
+    if (!ShadowAcceptCandidate(key)) return;
     ShadowCollectionTemplate candidate;
     candidate.title = item->collectionFields[0].Get();
     candidate.assetPath = t.entitybank_s[source.bankindex].Get();
-    candidate.profile = source.eleprof; // proper C++ value copy, never memcpy
-    ShadowStripReferences(candidate.profile);
+    candidate.audit = ShadowAuditFromProfile(source.eleprof);
+    // Only retain a full legacy profile when seeding a new definition. There
+    // is no need to copy derived/unserialized fields for audit comparisons.
+    if (!g_shadowTemplates.count(key))
+    {
+        candidate.profile.reset(new entityeleproftype(source.eleprof));
+        ShadowStripReferences(*candidate.profile);
+    }
     candidate.provenance = provenance;
     g_shadowPending.emplace(key, std::move(candidate));
 }
@@ -146,8 +426,8 @@ static std::string ShadowDifferences(ShadowCollectionTemplate& a, ShadowCollecti
     std::string diff;
     if (stricmp(a.title.c_str(), b.title.c_str()) != 0) diff += " title";
     if (stricmp(a.assetPath.c_str(), b.assetPath.c_str()) != 0) diff += " asset";
-    if (strcmp(a.profile.aimain_s.Get(), b.profile.aimain_s.Get()) != 0) diff += " behavior";
-#define IG_SHADOW_COMPARE(field) if (a.profile.field != b.profile.field) diff += " " #field
+    if (a.audit.aimain_s != b.audit.aimain_s) diff += " behavior";
+#define IG_SHADOW_COMPARE(field) if (a.audit.field != b.audit.field) diff += " " #field
     IG_SHADOW_COMPARE(physics);
     IG_SHADOW_COMPARE(iscollectable);
     IG_SHADOW_COMPARE(isProjectGlobal);
@@ -166,8 +446,8 @@ static void ShadowReport(const std::string& key, ShadowCollectionTemplate& basel
     std::string differences = ShadowDifferences(baseline, candidate);
     if (differences.empty()) return;
     ShadowLog(std::string(stage) + " differs " + key + " [" + candidate.title + "] fields:" + differences +
-        " (baseline retained; global " + std::to_string(baseline.profile.isProjectGlobal) + " -> " +
-        std::to_string(candidate.profile.isProjectGlobal) + ")");
+        " (baseline retained; global " + std::to_string(baseline.audit.isProjectGlobal) + " -> " +
+        std::to_string(candidate.audit.isProjectGlobal) + ")");
 }
 static void ShadowFinish(bool valid, const char* stage)
 {
@@ -190,9 +470,95 @@ static void ShadowFinish(bool valid, const char* stage)
 // Observer failure must not prevent a legacy load/save from completing.
 static void ShadowDisableAfterError() noexcept
 {
-    ShadowReset();
-    OutputDebugStringA("IG TEMPLATE SHADOW: observer exception; cache reset, legacy path unchanged\n");
+    g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = false;
+    OutputDebugStringA("IG TEMPLATE SHADOW: observer exception; baseline retained, legacy path unchanged\n");
 }
+// Resolve against the freshly loaded TSV, not level-local banks or live
+// entities. ELE v342 contains no definition GUID or asset path of its own.
+static collectionItemType* ShadowDiskDefinition(const ShadowDiskRecord& record)
+{
+    if (record.maintype <= 0 || record.bankindex <= 0 || record.name_s.empty()) return nullptr;
+    collectionItemType* match = nullptr;
+    for (auto& item : g_collectionList)
+    {
+        if (item.collectionFields.empty() || stricmp(item.collectionFields[0].Get(), record.name_s.c_str()) != 0) continue;
+        if (match) return nullptr;
+        match = &item;
+    }
+    if (!match || match->collectionFields.size() < 2 || IsPersistentGUIDEmpty(match->definitionGUID)) return nullptr;
+    const char* path = match->collectionFields[1].Get();
+    if (!*path || stricmp(path, "none") == 0 || stricmp(path, "default") == 0) return nullptr;
+    for (auto& item : g_collectionList)
+        if (&item != match && !item.collectionFields.empty() && IsEqualGUID(item.definitionGUID, match->definitionGUID)) return nullptr;
+    return match;
+}
+static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes)
+{
+    // Entire structural decode must succeed before any candidate is staged.
+    auto records = DecodeShadowELE342(bytes);
+    size_t unresolved = 0;
+    for (auto& record : records)
+    {
+        auto* item = ShadowDiskDefinition(record);
+        if (!item) { ++unresolved; continue; }
+        std::string key = PersistentGUIDToString(item->definitionGUID);
+        if (!ShadowAcceptCandidate(key)) continue;
+        ShadowCollectionTemplate candidate;
+        candidate.title = item->collectionFields[0].Get();
+        candidate.assetPath = item->collectionFields[1].Get();
+        candidate.audit = record;
+        candidate.serializedRecord.assign(bytes.begin() + record.begin, bytes.begin() + record.end);
+        candidate.provenance = "independent ELE v342 (TSV-title matched)";
+        g_shadowPending.emplace(key, std::move(candidate));
+    }
+    ShadowLog("independent disk records=" + std::to_string(records.size()) +
+        " unmatched=" + std::to_string(unresolved) +
+        " ambiguous=" + std::to_string(g_shadowAmbiguous.size()) +
+        " candidates=" + std::to_string(g_shadowPending.size()));
+    ShadowFinish(true, "independent disk load");
+}
+static void ShadowInitializeDisk(const char* name)
+{
+    if (!name || !*name) return;
+    try
+    {
+        const std::string path = ShadowProjectFile(name);
+        ShadowSelectProject(path.c_str());
+        if (g_shadowDiskAttempted) return;
+        g_shadowDiskAttempted = true;
+        g_shadowPending.clear(); g_shadowAmbiguous.clear();
+        for (auto& item : g_collectionList)
+            if (!item.collectionFields.empty() && !IsPersistentGUIDEmpty(item.definitionGUID))
+                g_shadowInitialDefinitions.insert(PersistentGUIDToString(item.definitionGUID));
+        ShadowLog("independent disk begin definitions=" + std::to_string(g_shadowInitialDefinitions.size()));
+        // Use the engine's project-aware file resolver, but only open for read.
+        std::unique_ptr<FILE, decltype(&fclose)> file(GG_fopen((char*)path.c_str(), "rb"), &fclose);
+        if (!file) { ShadowLog("independent disk unavailable; existing unseeded definitions retained as unresolved"); return; }
+        if (fseek(file.get(), 0, SEEK_END) != 0) throw std::runtime_error("seek failed");
+        long length = ftell(file.get());
+        if (length < 8 || length > 64L * 1024 * 1024) throw std::runtime_error("invalid or oversized ELE file");
+        if (fseek(file.get(), 0, SEEK_SET) != 0) throw std::runtime_error("rewind failed");
+        std::vector<unsigned char> bytes(static_cast<size_t>(length));
+        if (fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size() || ferror(file.get()))
+            throw std::runtime_error("short ELE read");
+        if (fgetc(file.get()) != EOF || ferror(file.get())) throw std::runtime_error("ELE changed while reading");
+        ShadowSeedDiskBytes(bytes);
+    }
+    catch (const std::exception& error)
+    {
+        // Structural failure cannot publish candidates. Do not clear the
+        // initial-definition quarantine or interrupt the legacy load.
+        g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = false;
+        OutputDebugStringA("IG TEMPLATE SHADOW: independent disk rejected: ");
+        OutputDebugStringA(error.what()); OutputDebugStringA("\n");
+    }
+    catch (...)
+    {
+        g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = false;
+        OutputDebugStringA("IG TEMPLATE SHADOW: independent disk observer failed\n");
+    }
+}
+
 void rpg_shadow_begin_load(const char* file)
 {
     try { ShadowSelectProject(file); g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = true; }
@@ -236,8 +602,7 @@ void rpg_shadow_compare_live(const char* name)
             ShadowCollectionTemplate candidate;
             candidate.title = item.collectionFields[0].Get();
             candidate.assetPath = t.entitybank_s[t.entityelement[e].bankindex].Get();
-            candidate.profile = t.entityelement[e].eleprof;
-            ShadowStripReferences(candidate.profile);
+            candidate.audit = ShadowAuditFromProfile(t.entityelement[e].eleprof);
             ShadowReport(key, found->second, candidate, "live representative");
             ++compared;
         }
@@ -681,6 +1046,9 @@ bool load_rpg_system_items(char* name)
 
 	g_collectionMasterList.swap(loadedItems);
 	g_collectionList = g_collectionMasterList;
+
+    // Capture the saved template baseline before map reconciliation can alter it.
+    ShadowInitializeDisk(name);
 
 	timestampactivity(0, "loading collection complete");
 
