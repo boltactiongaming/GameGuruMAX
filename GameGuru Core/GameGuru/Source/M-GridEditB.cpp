@@ -43444,12 +43444,219 @@ void switch_to_regular_projects(void)
 	FileRedirectChangeWritableArea(szEXE);
 }
 
+// Shared by normal save and the local Save As commit path.
+static void remember_saved_storyboard(const char* name)
+{
+	//Add newly saved project to recent list.
+	int firstempty = -1;
+	int i = 0;
+	for (; i < REMEMBERLASTFILES; i++) {
+		if (firstempty == -1 && strlen(pref.last_project_files[i]) <= 0)
+			firstempty = i;
+		if (strlen(pref.last_project_files[i]) > 0 && stricmp(name, pref.last_project_files[i]) == 0) { //already there
+			break;
+		}
+	}
+	if (i >= REMEMBERLASTFILES) {
+		if (firstempty == -1) {
+			//No empty slots , rotate.
+			for (int ii = 0; ii < REMEMBERLASTFILES - 1; ii++) {
+				strcpy(pref.last_project_files[ii], pref.last_project_files[ii + 1]);
+			}
+			strcpy(pref.last_project_files[REMEMBERLASTFILES - 1], name);
+		}
+		else
+			strcpy(pref.last_project_files[firstempty], name);
+	}
+}
+
+// IG-C3d1d2b.3a: stage a complete local project before replacing the destination.
+// No resolver/root changes are permitted in this path. Same-parent directory
+// moves protect ordinary errors; this is not a crash-recovery journal.
+static bool save_storyboard_as_local(const char* name)
+{
+    const char* root = GG_GetWritePath();
+    if (!root || !*root || !name || !*name || strpbrk(name, "\\/:*?\"<>|") ||
+        name[strlen(name)-1] == '.' || name[strlen(name)-1] == ' ' ||
+        stricmp(name, Storyboard.gamename) == 0 || strlen(name) >= sizeof(Storyboard.gamename))
+    {
+        strcpy(SaveProjectAsError, "Error: Choose a valid, different project name.");
+        return false;
+    }
+    for (const char* ch = name; *ch; ++ch)
+        if (static_cast<unsigned char>(*ch) < 32)
+        {
+            strcpy(SaveProjectAsError, "Error: Invalid project name.");
+            return false;
+        }
+    if (strlen(name) > 240)
+    {
+        strcpy(SaveProjectAsError, "Error: Project name too long.");
+        return false;
+    }
+    std::string path(root);
+    if (path.back() != '\\' && path.back() != '/') path += '\\';
+    path += "Files\\projectbank\\"; path += name;
+    if (!(path.size() >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) &&
+        !(path.size() >= 2 && path[0] == '\\' && path[1] == '\\'))
+    {
+        strcpy(SaveProjectAsError, "Error: Invalid writable project root.");
+        return false;
+    }
+    char normalized[MAX_PATH];
+    DWORD count = GetFullPathNameA(path.c_str(), MAX_PATH, normalized, nullptr);
+    if (!count || count >= MAX_PATH || count + 64 >= MAX_PATH)
+    {
+        strcpy(SaveProjectAsError, "Error: Destination project path too long.");
+        return false;
+    }
+    const std::string destination(normalized);
+    const std::string stage = destination + ".ig-saveas-stage";
+    const std::string expectedOwner = destination + "\\collection - items.ele";
+    const std::string projectFilename = STORYBOARDVERSION > 202 ?
+        "project" + std::to_string(STORYBOARDVERSION) + ".dat" : "project.dat";
+    const std::string stagedProject = stage + "\\" + projectFilename;
+    const DWORD attrs = GetFileAttributesA(destination.c_str());
+    const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
+    if ((existed && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) ||
+        (!existed && GetLastError() != ERROR_FILE_NOT_FOUND))
+    {
+        strcpy(SaveProjectAsError, "Error: Cannot inspect destination project directory.");
+        return false;
+    }
+    if (existed)
+    {
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT)
+        {
+            strcpy(SaveProjectAsError, "Error: Destination is a linked folder; choose another name.");
+            return false;
+        }
+        const DWORD marker = GetFileAttributesA((destination + "\\remoteproject.txt").c_str());
+        if (marker != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+        {
+            strcpy(SaveProjectAsError, "Error: Cannot replace a remote project marker in local Save As.");
+            return false;
+        }
+    }
+    if (existed && askBoxCancel("Project already exists, do you want to overwrite ?", "Confirmation") != 1)
+    {
+        OutputDebugStringA("IG SAVE AS: overwrite cancelled; source retained\n");
+        return false;
+    }
+    // Reserve an unused staging directory; never delete an abandoned transaction.
+    if (!CreateDirectoryA(stage.c_str(), nullptr))
+    {
+        strcpy(SaveProjectAsError, "Error: Cannot create staging folder. Check for an existing .ig-saveas-stage folder.");
+        return false;
+    }
+    // Remove only files that this transaction can have created, never recurse.
+    const auto cleanupStage = [&]()
+    {
+        const char* files[] = { "collection - items.tsv", "collection - items.tsv.tmp",
+            "collection - items.ele", "collection - items.ele.ig-stage", "collection - items.ele.ig-rollback",
+            "collection - quests.tsv" };
+        for (const char* file : files) DeleteFileA((stage + "\\" + file).c_str());
+        DeleteFileA(stagedProject.c_str());
+        if (!RemoveDirectoryA(stage.c_str()))
+            OutputDebugStringA("IG SAVE AS: staging cleanup incomplete; inspect .ig-saveas-stage\n");
+    };
+    std::string preparedOwner;
+    if (!rpg_stage_local_save_as(Storyboard.gamename, name, stage.c_str(), preparedOwner) ||
+        stricmp(preparedOwner.c_str(), expectedOwner.c_str()) != 0)
+    {
+        cleanupStage();
+        strcpy(SaveProjectAsError, "Error: Collection copy failed or edits are pending. Save source edits and check debug output.");
+        return false;
+    }
+    // Preserve the existing raw storyboard format. Temporarily supply the new
+    // identity only for the synchronous write, then restore before publication.
+    // No large second StoryboardStruct allocation (roughly 59 MB in this build).
+    char originalName[sizeof(Storyboard.gamename)];
+    strcpy(originalName, Storyboard.gamename);
+    const auto originalReadonly = Storyboard.project_readonly;
+    const auto originalChanged = Storyboard.iChanged;
+    FILE* file = fopen(stagedProject.c_str(), "wb");
+    bool ok = file != nullptr;
+    if (file)
+    {
+        strcpy(Storyboard.gamename, name);
+        Storyboard.project_readonly = 0;
+        // Match normal save: serialize the current dirty flag, clear only on success.
+        ok = fwrite(&Storyboard, 1, sizeof(Storyboard), file) == sizeof(Storyboard);
+        strcpy(Storyboard.gamename, originalName);
+        Storyboard.project_readonly = originalReadonly;
+        Storyboard.iChanged = originalChanged;
+        if (fflush(file) != 0) ok = false;
+        if (fclose(file) != 0) ok = false;
+    }
+    if (!ok)
+    {
+        cleanupStage();
+        strcpy(SaveProjectAsError, "Error: Storyboard staging failed. Source and destination retained.");
+        return false;
+    }
+    // Only back up the existing destination after ALL staging writes succeeded.
+    std::string backup;
+    if (existed)
+    {
+        bool moved = false;
+        for (int i = 1; i <= 1000; ++i)
+        {
+            backup = destination + "_backup_" + std::to_string(i);
+            if (GetFileAttributesA(backup.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) break;
+            if (MoveFileExA(destination.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH))
+            { moved = true; break; }
+            const DWORD error = GetLastError();
+            if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;
+        }
+        if (!moved)
+        {
+            cleanupStage();
+            strcpy(SaveProjectAsError, "Error: Cannot back up existing destination. No project replaced.");
+            return false;
+        }
+    }
+    if (!MoveFileExA(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH))
+    {
+        if (existed && !MoveFileExA(backup.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH))
+        {
+            // Keep both complete directories for manual recovery.
+            OutputDebugStringA("IG SAVE AS: destination rollback failed; backup and stage retained\n");
+            strcpy(SaveProjectAsError, "Error: Destination rollback failed. Preserve backup and staging folders for recovery.");
+        }
+        else
+        {
+            cleanupStage();
+            strcpy(SaveProjectAsError, "Error: Destination publication failed. Previous destination retained.");
+        }
+        return false;
+    }
+    // Commit point: all files now exist in the final directory. Activate only now.
+    rpg_commit_local_save_as(preparedOwner);
+    strcpy(Storyboard.gamename, name);
+    Storyboard.project_readonly = 0;
+    Storyboard.iChanged = false;
+    strcpy(pref.cLastUsedStoryboardProject, name);
+    cLastProjectList = "";
+    remember_saved_storyboard(name);
+    OutputDebugStringA("IG SAVE AS: local project published; source files untouched\n");
+    return true;
+}
+
 int save_create_storyboard_project(void)
 {
 	int iRet = 0;
 	static int iSetKeyboardFocusHere = 10;
+    static bool folderDraftActive = false;
+    static char folderDraft[sizeof(Storyboard.customprojectfolder)];
 	if (bTriggerSaveAs)
 	{
+        if (!folderDraftActive)
+        {
+            strcpy(folderDraft, Storyboard.customprojectfolder);
+            folderDraftActive = true;
+        }
 		//Ask to save as.
 
 		ImGui::OpenPopup("Save As#Storyboard");
@@ -43578,26 +43785,26 @@ int save_create_storyboard_project(void)
 			float path_gadget_size = ImGui::GetFontSize() * 2.0;
 			ImGui::PushItemWidth(-10 - path_gadget_size);
 			static bool bSeparateProjectFolder = false;
-			if (strlen(Storyboard.customprojectfolder) == 0) bSeparateProjectFolder = false;
-			if (strlen(Storyboard.customprojectfolder) > 0) bSeparateProjectFolder = true;
+			if (strlen(folderDraft) == 0) bSeparateProjectFolder = false;
+			if (strlen(folderDraft) > 0) bSeparateProjectFolder = true;
 			if (ImGui::Checkbox("Separate project folder", &bSeparateProjectFolder))
 			{
 				if(bSeparateProjectFolder==false)
 				{
-					strcpy(Storyboard.customprojectfolder, "");
+					strcpy(folderDraft, "");
 				}
 				else
 				{
-					if (strlen(Storyboard.customprojectfolder) == 0)
+					if (strlen(folderDraft) == 0)
 					{
-						strcpy(Storyboard.customprojectfolder, "C:\\Dropbox\\");
+						strcpy(folderDraft, "C:\\Dropbox\\");
 					}
 				}
 			}
 			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose whether the game project should be a completely separate project area");
 			if (bSeparateProjectFolder)
 			{
-				ImGui::InputText("##InputCustomNewProjectFolder", &Storyboard.customprojectfolder[0], 250, ImGuiInputTextFlags_ReadOnly);
+				ImGui::InputText("##InputCustomNewProjectFolder", &folderDraft[0], sizeof(folderDraft), ImGuiInputTextFlags_ReadOnly);
 				if (!pref.iTurnOffEditboxTooltip && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Location of separate project folder");
 				if (ImGui::MaxIsItemFocused()) bImGuiGotFocus = true;
 				ImGui::SameLine();
@@ -43611,8 +43818,12 @@ int save_create_storyboard_project(void)
 					SetDir(tOldDir.Get());
 					if (cFileSelected && strlen(cFileSelected) > 0)
 					{
-						strcpy(Storyboard.customprojectfolder, cFileSelected);
-						if (Storyboard.customprojectfolder[strlen(Storyboard.customprojectfolder) - 1] != '\\') strcat(Storyboard.customprojectfolder, "\\");
+						if (strlen(cFileSelected) + 2 <= sizeof(folderDraft))
+                        {
+                            strcpy(folderDraft, cFileSelected);
+                            if (folderDraft[strlen(folderDraft) - 1] != '\\') strcat(folderDraft, "\\");
+                        }
+                        else strcpy(SaveProjectAsError, "Error: Project folder path too long.");
 					}
 				}
 				if (ImGui::IsItemHovered()) ImGui::SetTooltip("Specify location for separate project folder");
@@ -43631,6 +43842,31 @@ int save_create_storyboard_project(void)
 
 			if (bClicked || bForceClicked)
 			{
+                extern char szBeforeChangeWriteDir[MAX_PATH];
+                // Trim before selecting any destination, not after changing roots.
+                std::string cleanName = SaveProjectAsName;
+                cleanName.erase(cleanName.find_last_not_of(" \t") + 1);
+                strcpy(SaveProjectAsName, cleanName.c_str());
+                if (!bTriggerSaveAsAfterNewLevel && *Storyboard.gamename &&
+                    !*Storyboard.customprojectfolder && !*szBeforeChangeWriteDir && !*folderDraft)
+                {
+                    if (save_storyboard_as_local(SaveProjectAsName))
+                    {
+                        bTriggerSaveAs = false;
+                        bTriggerSaveAsAfterNewLevel = false;
+                        iRet = 1;
+                    }
+                }
+                else if (!bTriggerSaveAsAfterNewLevel && *Storyboard.gamename)
+                {
+                    // Existing remote/custom Save As requires root and marker rollback.
+                    // Do not silently fall through to the known incomplete legacy copy.
+                    strcpy(SaveProjectAsError, "Error: Remote project Save As is not supported in this QA build.");
+                }
+                else
+                {
+                    // Legacy new-project creation is unchanged in this phase.
+                    strcpy(Storyboard.customprojectfolder, folderDraft);
 				// and in case this was a remote project, restore to writables regular
 				extern void switch_to_regular_projects(void);
 				switch_to_regular_projects();
@@ -43821,8 +44057,9 @@ int save_create_storyboard_project(void)
 				{
 					strcpy(SaveProjectAsError, "Error: Please give your game project a name before saving.");
 				}
+                } // legacy creation
 			}
-			if (!bTriggerSaveAsAfterNewLevel)
+			if (iRet == 0 && !bTriggerSaveAsAfterNewLevel)
 			{
 				ImGui::SameLine();
 				if (ImGui::StyleButton("Cancel", ImVec2(ImGui::GetContentRegionAvail().x - 10.0f, 0.0f)))
@@ -43845,6 +44082,7 @@ int save_create_storyboard_project(void)
 	{
 		iSetKeyboardFocusHere = 10;
 	}
+    if (!bTriggerSaveAs || iRet != 0) folderDraftActive = false;
 	return iRet;
 }
 
@@ -44950,30 +45188,7 @@ void save_storyboard(char *name,bool bSaveAs)
 		//Failed ?
 		return;
 	}
-	if (1)
-	{
-		//Add newly saved project to recent list.
-		int firstempty = -1;
-		int i = 0;
-		for (; i < REMEMBERLASTFILES; i++) {
-			if (firstempty == -1 && strlen(pref.last_project_files[i]) <= 0)
-				firstempty = i;
-			if (strlen(pref.last_project_files[i]) > 0 && stricmp(savename.Get(), pref.last_project_files[i]) == 0) { //already there
-				break;
-			}
-		}
-		if (i >= REMEMBERLASTFILES) {
-			if (firstempty == -1) {
-				//No empty slots , rotate.
-				for (int ii = 0; ii < REMEMBERLASTFILES - 1; ii++) {
-					strcpy(pref.last_project_files[ii], pref.last_project_files[ii + 1]);
-				}
-				strcpy(pref.last_project_files[REMEMBERLASTFILES - 1], savename.Get());
-			}
-			else
-				strcpy(pref.last_project_files[firstempty], savename.Get());
-		}
-	}
+	remember_saved_storyboard(savename.Get());
 
 	Storyboard.iChanged = false;
 }

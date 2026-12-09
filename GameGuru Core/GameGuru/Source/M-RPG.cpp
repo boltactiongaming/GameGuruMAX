@@ -33,6 +33,7 @@
 
 // Globals
 extern StoryboardStruct Storyboard;
+
 std::vector<cstr> g_collectionLabels;
 std::vector<collectionItemType> g_collectionMasterList;
 std::vector<collectionItemType> g_collectionList;
@@ -1538,70 +1539,185 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
     return true;
 }
 
+// Shared quest text writer: same TSV layout, without the fixed-size line buffer.
+static bool WriteQuestCollectionTSV(FILE* file)
+{
+    std::string line;
+    for (size_t i = 0; i < g_collectionQuestLabels.size(); ++i)
+    {
+        if (i) line += '\t';
+        line += g_collectionQuestLabels[i].Get();
+    }
+    line += '\n';
+    if (fputs(line.c_str(), file) == EOF) return false;
+    for (auto& quest : g_collectionQuestList)
+    {
+        line.clear();
+        for (size_t i = 0; i < quest.collectionFields.size(); ++i)
+        {
+            if (i) line += '\t';
+            const char* value = quest.collectionFields[i].Get();
+            line += *value ? value : " ";
+        }
+        line += '\n';
+        if (fputs(line.c_str(), file) == EOF) return false;
+    }
+    return ferror(file) == 0;
+}
+
 bool save_rpg_system_quests(char* name)
 {
-	// nothing to save if no collection to save
-	if (g_collectionQuestLabels.size() == 0)
-		return true;
+    if (g_collectionQuestLabels.empty()) return true;
+    timestampactivity(0, "saving collection - quests.tsv");
+    char collectionfilename[MAX_PATH];
+    const int length = snprintf(collectionfilename, sizeof(collectionfilename),
+        "projectbank\\%s\\collection - quests.tsv", name);
+    if (length < 0 || length >= sizeof(collectionfilename)) return false;
+    GG_GetRealPath(collectionfilename, 1);
+    if (FileExist(collectionfilename) == 1) DeleteFileA(collectionfilename);
+    FILE* file = GG_fopen(collectionfilename, "w");
+    if (!file) return false;
+    bool success = WriteQuestCollectionTSV(file);
+    if (fflush(file) != 0) success = false;
+    if (fclose(file) != 0) success = false;
+    if (success) timestampactivity(0, "DONE saving collection - quests.tsv");
+    return success;
+}
 
-	timestampactivity(0, "saving collection - quests.tsv");
+// IG-C3d1d2b.3a: stage current metadata and an exact copy of the committed ELE.
+// No live entity reconstruction and no change to the source project or cache.
+// The caller owns the fresh staging directory and removes it on failure.
+bool rpg_stage_local_save_as(const char* sourceName, const char* destinationName,
+    const char* stageDirectory, std::string& preparedOwner)
+{
+    try
+    {
+        preparedOwner.clear();
+        const std::string source = ShadowProjectFile(sourceName);
+        std::string destination = ShadowProjectFile(destinationName);
+        if (source.empty() || destination.empty() || stricmp(source.c_str(), destination.c_str()) == 0)
+            return CollectionSaveError("Save As requires distinct valid project paths");
+        if ((!g_shadowProjectFile.empty() && stricmp(source.c_str(), g_shadowProjectFile.c_str()) != 0) ||
+            (g_shadowProjectFile.empty() && (!g_collectionList.empty() || !g_shadowTemplates.empty())))
+            return CollectionSaveError("Save As source owner mismatch");
+        if (g_bChangedGameCollectionList || g_shadowReading)
+            return CollectionSaveError("Save As blocked: collection edits or load still pending");
 
-	// save master collection in file (contains all items in all game levels)
-	char collectionfilename[MAX_PATH];
-	strcpy(collectionfilename, "projectbank\\");
-	strcat(collectionfilename, name);
-	strcat(collectionfilename, "\\collection - quests.tsv");
-	GG_GetRealPath(collectionfilename, 1);
-	if (FileExist(collectionfilename) == 1) DeleteFileA(collectionfilename);
-	FILE* collectionFile = GG_fopen(collectionfilename, "w");
-	if (collectionFile)
-	{
-		// write all lines in TAB DELIMITED FILE
-		char pTab[2]; pTab[0] = 9; pTab[1] = 0;
-		char pCR[2]; pCR[0] = 10; pCR[1] = 0;
-		char theline[MAX_PATH];
+        // Validate without assigning new identities during a copy operation.
+        std::set<std::string> physical;
+        for (auto& item : g_collectionList)
+        {
+            if (item.collectionFields.empty()) continue;
+            if (item.collectionFields.size() < 2 || IsPersistentGUIDEmpty(item.definitionGUID))
+                return CollectionSaveError("Save As requires committed collection identities");
+            const char* profile = item.collectionFields[1].Get();
+            if (stricmp(profile, "none") == 0) continue;
+            const std::string key = PersistentGUIDToString(item.definitionGUID);
+            if (!*profile || stricmp(profile, "default") == 0)
+                return CollectionSaveError("Save As cannot verify a legacy physical profile", item.collectionFields[0].Get());
+            auto cached = g_shadowTemplates.find(key);
+            if (cached != g_shadowTemplates.end() && stricmp(cached->second.assetPath.c_str(), profile) != 0)
+                return CollectionSaveError("Save As profile differs from committed template", item.collectionFields[0].Get());
+            if (cached == g_shadowTemplates.end() && !g_shadowInitialDefinitions.count(key))
+                return CollectionSaveError("Save As physical definition has not been committed", item.collectionFields[0].Get());
+            physical.insert(key);
+        }
+        for (const auto& cached : g_shadowTemplates)
+            if (!physical.count(cached.first))
+                return CollectionSaveError("Save As cache membership differs from current collection");
+        if (!ValidateItemCollectionForSave()) return false;
+        if (g_collectionLabels.empty() && !g_collectionList.empty())
+            return CollectionSaveError("Save As collection labels missing");
 
-		// first write collection labels
-		strcpy(theline, "");
-		for (int l = 0; l < g_collectionQuestLabels.size(); l++)
-		{
-			strcat(theline, g_collectionQuestLabels[l].Get());
-			strcat(theline, pTab);
-		}
-		
-		//PE: Possible crash here.
-		if (strlen(theline) > 0)
-			theline[strlen(theline) - 1] = 0;
+        const std::string prefix = std::string(stageDirectory) + "\\";
+        const std::string tsv = prefix + "collection - items.tsv";
+        const std::string ele = prefix + "collection - items.ele";
+        const std::string tsvStage = tsv + ".tmp";
+        const std::string eleStage = ele + ".ig-stage";
+        const std::string quest = prefix + "collection - quests.tsv";
+        if (eleStage.size() >= MAX_PATH || (ele + ".ig-rollback").size() >= MAX_PATH)
+            return CollectionSaveError("Save As staging path too long");
 
-		strcat(theline, pCR);
-		fwrite (theline, strlen (theline) * sizeof (char), 1, collectionFile);
+        const DWORD attrs = GetFileAttributesA(source.c_str());
+        const bool hasELE = attrs != INVALID_FILE_ATTRIBUTES;
+        if (!hasELE && GetLastError() != ERROR_FILE_NOT_FOUND)
+            return CollectionSaveError("Save As cannot inspect source ELE");
+        if (!hasELE && (!physical.empty() || !g_shadowTemplates.empty()))
+            return CollectionSaveError("Save As source ELE missing; source retained");
+        if (hasELE)
+        {
+            const std::string sourceTSV = source.substr(0, source.size() - 3) + "tsv";
+            const DWORD tsvAttrs = GetFileAttributesA(sourceTSV.c_str());
+            if (tsvAttrs == INVALID_FILE_ATTRIBUTES || (tsvAttrs & FILE_ATTRIBUTE_DIRECTORY) ||
+                (attrs & FILE_ATTRIBUTE_DIRECTORY) || !CopyFileA(source.c_str(), eleStage.c_str(), TRUE))
+                return CollectionSaveError("Save As cannot copy committed ELE from writable source");
+            // Validate the actual staged bytes, using the existing independent decoder.
+            std::unique_ptr<FILE, decltype(&fclose)> file(fopen(eleStage.c_str(), "rb"), &fclose);
+            if (!file || fseek(file.get(), 0, SEEK_END) != 0)
+                return CollectionSaveError("Save As cannot read staged ELE");
+            const long length = ftell(file.get());
+            if (length < 8 || length > 64L * 1024 * 1024 || fseek(file.get(), 0, SEEK_SET) != 0)
+                return CollectionSaveError("Save As invalid staged ELE size");
+            std::vector<unsigned char> bytes(static_cast<size_t>(length));
+            if (fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size() || ferror(file.get()))
+                return CollectionSaveError("Save As short staged ELE read");
+            std::set<std::string> matched;
+            for (auto& record : DecodeShadowELE342(bytes))
+            {
+                auto* item = ShadowDiskDefinition(record);
+                if (!item) continue; // historical retired/metadata-only rows may remain on disk
+                const std::string key = PersistentGUIDToString(item->definitionGUID);
+                if (!matched.insert(key).second)
+                    return CollectionSaveError("Save As ambiguous physical record", item->collectionFields[0].Get());
+            }
+            if (matched != physical)
+                return CollectionSaveError("Save As missing or unmatched committed physical record");
+        }
+        if (!g_collectionLabels.empty())
+        {
+            FILE* file = fopen(tsvStage.c_str(), "w");
+            if (!file) return CollectionSaveError("Save As cannot open staged TSV");
+            bool ok = WriteItemCollectionTSV(file);
+            if (fflush(file) != 0) ok = false;
+            if (fclose(file) != 0) ok = false;
+            if (!ok) return CollectionSaveError("Save As staged TSV write failed");
+            if (!PublishCollectionFiles(tsv.c_str(), tsvStage.c_str(),
+                hasELE ? ele.c_str() : nullptr, hasELE ? eleStage.c_str() : nullptr)) return false;
+        }
+        else if (hasELE) return CollectionSaveError("Save As cannot publish ELE without labels");
+        if (!g_collectionQuestLabels.empty())
+        {
+            FILE* file = fopen(quest.c_str(), "w");
+            if (!file) return CollectionSaveError("Save As cannot open staged quests");
+            bool ok = WriteQuestCollectionTSV(file);
+            if (fflush(file) != 0) ok = false;
+            if (fclose(file) != 0) ok = false;
+            if (!ok) return CollectionSaveError("Save As staged quests write failed");
+        }
+        // Allocate the new owner before the directory publication boundary.
+        preparedOwner.swap(destination);
+        OutputDebugStringA("IG SAVE AS: collection staging complete; committed ELE preserved\n");
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        OutputDebugStringA("IG SAVE AS: staging rejected: ");
+        OutputDebugStringA(error.what()); OutputDebugStringA("\n");
+        return false;
+    }
+    catch (...) { return CollectionSaveError("Save As staging exception"); }
+}
 
-		// then for each item a line is created with all attribs - was g_collectionMasterList
-		for (int i = 0; i < g_collectionQuestList.size(); i++)
-		{
-			strcpy(theline, "");
-			for (int l = 0; l < g_collectionQuestList[i].collectionFields.size(); l++)
-			{
-				LPSTR pStrToAdd = g_collectionQuestList[i].collectionFields[l].Get();
-				if(strlen(pStrToAdd)>0)
-					strcat(theline, pStrToAdd);
-				else
-					strcat(theline, " ");
-				strcat(theline, pTab);
-			}
-			//PE: Possible crash here.
-			if(strlen(theline) > 0)
-				theline[strlen(theline) - 1] = 0;
-			strcat(theline, pCR);
-			fwrite (theline, strlen (theline) * sizeof (char), 1, collectionFile);
-		}
-		fclose(collectionFile);
-		timestampactivity(0, "DONE saving collection - quests.tsv");
-
-	}
-
-	// success
-	return true;
+// The only caller commits this after the complete destination directory is published.
+// Swap a preallocated key: no reset, reseed, profile copy or allocation required.
+void rpg_commit_local_save_as(std::string& preparedOwner) noexcept
+{
+    g_shadowProjectFile.swap(preparedOwner);
+    g_collectionRetryAfter = 0;
+    char message[MAX_PATH + 128];
+    snprintf(message, sizeof(message), "IG SAVE AS: ownership transferred cached=%zu owner=%s\n",
+        g_shadowTemplates.size(), g_shadowProjectFile.c_str());
+    OutputDebugStringA(message);
 }
 
 bool save_rpg_system(char* name, bool bIncludeELEFile)
@@ -2162,7 +2278,6 @@ extern int g_iIconImageInPropertiesLastEntIndex;
 extern int g_iIconImageInProperties;
 extern cstr g_iconImageInPropertiesLastName_s;
 extern float fPropertiesColoumWidth;
-extern StoryboardStruct Storyboard;
 
 
 int getNextUniqueQuestNumber()

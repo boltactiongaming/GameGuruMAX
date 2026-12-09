@@ -4,6 +4,7 @@
 
 // Includes
 #include "cstr.h"
+#include <string>
 
 // Data structures
 #ifndef COLLECTIONDEFINED
@@ -35,6 +36,10 @@ bool load_rpg_system(char* name);
 bool save_rpg_system(char* name, bool bIncludeELEFile);
 extern bool g_bChangedGameCollectionList;
 void rpg_save_pending_collection_edits(char* name);
+// Local Save As: prepare collection files in a fresh directory, then rekey only after publication.
+bool rpg_stage_local_save_as(const char* sourceName, const char* destinationName,
+    const char* stageDirectory, std::string& preparedOwner);
+void rpg_commit_local_save_as(std::string& preparedOwner) noexcept;
 cstr get_rpg_imagefinalfile(cstr entityfile);
 bool fill_rpg_item_defaults_passedin(collectionItemType* item, int entid, int e, LPSTR pTitle, LPSTR pImageFile);
 bool fill_rpg_item_defaults(collectionItemType* item, int entid, int e);
