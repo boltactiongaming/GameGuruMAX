@@ -33,6 +33,8 @@ extern std::vector<collectionQuestType> g_collectionQuestList;
 void init_rpg_system(void);
 bool load_rpg_system(char* name);
 bool save_rpg_system(char* name, bool bIncludeELEFile);
+extern bool g_bChangedGameCollectionList;
+void rpg_save_pending_collection_edits(char* name);
 cstr get_rpg_imagefinalfile(cstr entityfile);
 bool fill_rpg_item_defaults_passedin(collectionItemType* item, int entid, int e, LPSTR pTitle, LPSTR pImageFile);
 bool fill_rpg_item_defaults(collectionItemType* item, int entid, int e);

@@ -8181,16 +8181,8 @@ void mapeditorexecutable_loop(void)
 							}
 						}
 
-						// save any changes to game collection list 
-						if (g_bChangedGameCollectionList == true)
-						{
-							// go through all object parents to ensure
-							refresh_rpg_parents_of_items();
-							
-							// save collection item list out
-							save_rpg_system(pref.cLastUsedStoryboardProject, true);
-							g_bChangedGameCollectionList = false;
-						}
+						// Save pending edits through the shared commit/retry boundary.
+						rpg_save_pending_collection_edits(pref.cLastUsedStoryboardProject);
 
 						// Custom Materials now an advanced feature
 						if ( bMaterialsUsed == true && pref.iObjectEnableAdvanced && t.entityprofile[iMasterID].ismarker == 0 && bIsThisAnEBE == false)

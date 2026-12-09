@@ -27690,7 +27690,7 @@ void DisplayFPEGeneral(bool readonly, int entid, entityeleproftype *edit_gridele
 				}
 			}
 
-			bool g_bChangedGameCollectionList = false;
+			// Use the shared pending flag; a failed save must survive this frame.
 			ImGui::Indent(10);
 			bool bProjectWide = edit_grideleprof->isProjectGlobal;
 			if (ImGui::Checkbox("Is Project Global?", &bProjectWide))
@@ -27757,16 +27757,8 @@ void DisplayFPEGeneral(bool readonly, int entid, entityeleproftype *edit_gridele
 				}
 				if (ImGui::IsItemHovered()) ImGui::SetTooltip("Delete this project global object item from the main collection list of the game project");
 			}
-			// save any changes to game collection list 
-			if (g_bChangedGameCollectionList == true)
-			{
-				// go through all object parents to ensure
-				refresh_rpg_parents_of_items();
-
-				// save collection item list out
-				save_rpg_system(pref.cLastUsedStoryboardProject, true);
-				g_bChangedGameCollectionList = false;
-			}
+			// Save pending edits through the shared commit/retry boundary.
+			rpg_save_pending_collection_edits(pref.cLastUsedStoryboardProject);
 
 			if (elementID > 0 && elementID < t.entityelement.size() )
 			{

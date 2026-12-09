@@ -298,6 +298,9 @@ static bool g_shadowDiskAttempted = false;
 // Existing definitions that could not be resolved from the disk baseline must
 // not quietly acquire a map-dependent baseline later in the same session.
 static std::set<std::string> g_shadowInitialDefinitions;
+// IG-C3d1d2a: a shared retry deadline for both editor collection panels.
+extern bool g_bChangedGameCollectionList;
+static ULONGLONG g_collectionRetryAfter = 0;
 
 static void ShadowLog(const std::string& message)
 {
@@ -398,12 +401,12 @@ static bool ShadowAcceptCandidate(const std::string& key)
     }
     return true;
 }
-static void ShadowStage(entitytype& source, const char* provenance)
+static void ShadowStage(entitytype& source, const char* provenance, bool allowNew = true)
 {
     auto* item = ShadowDefinition(source);
     if (!item) return;
     std::string key = PersistentGUIDToString(item->definitionGUID);
-    if (g_shadowInitialDefinitions.count(key) && !g_shadowTemplates.count(key)) return;
+    if ((!allowNew || g_shadowInitialDefinitions.count(key)) && !g_shadowTemplates.count(key)) return;
     if (!ShadowAcceptCandidate(key)) return;
     ShadowCollectionTemplate candidate;
     candidate.title = item->collectionFields[0].Get();
@@ -566,7 +569,7 @@ void rpg_shadow_begin_load(const char* file)
 }
 void rpg_shadow_capture_loaded(int e)
 {
-    try { if (g_shadowReading && e > 0 && e <= g.entityelementlist && e < t.entityelement.size()) ShadowStage(t.entityelement[e], "collection ELE decode"); }
+    try { if (g_shadowReading && e > 0 && e <= g.entityelementlist && e < t.entityelement.size()) ShadowStage(t.entityelement[e], "collection ELE decode", !g_shadowDiskAttempted); }
     catch (...) { ShadowDisableAfterError(); }
 }
 void rpg_shadow_end_load(bool valid)
@@ -574,14 +577,72 @@ void rpg_shadow_end_load(bool valid)
     try { if (g_shadowReading) ShadowFinish(valid, "disk load"); }
     catch (...) { ShadowDisableAfterError(); }
 }
-static void ShadowObserveCommitted(const char* name, std::vector<entitytype>& records)
+// Called only after the TSV (and, if requested, ELE) was published. A
+// successful save authorizes membership changes, not profile replacement.
+// Metadata-only publication can retire definitions but never seed a profile.
+static void ShadowObserveCommitted(const char* name, std::vector<entitytype>& records,
+    bool includeELE = true)
 {
     try
     {
-        ShadowSelectProject(ShadowProjectFile(name).c_str());
+        if (!name || !*name) return;
+        const std::string path = ShadowProjectFile(name);
+        // Save As/export must not evict the active project's baseline. The
+        // actual project transition and physical path identity are 1d2b.
+        if (!g_shadowProjectFile.empty() && stricmp(g_shadowProjectFile.c_str(), path.c_str()) != 0)
+        {
+            ShadowLog("foreign publication ignored; active baseline retained");
+            return;
+        }
+        if (g_shadowProjectFile.empty())
+        {
+            if (!includeELE) return; // no physical baseline to select yet
+            ShadowSelectProject(path.c_str());
+        }
+        std::set<std::string> committed;
+        for (auto& item : g_collectionList)
+            if (!item.collectionFields.empty() && !IsPersistentGUIDEmpty(item.definitionGUID))
+                committed.insert(PersistentGUIDToString(item.definitionGUID));
+
         g_shadowPending.clear(); g_shadowAmbiguous.clear();
-        for (size_t i = 1; i < records.size(); ++i) ShadowStage(records[i], "first successful collection save");
-        ShadowFinish(true, "committed save");
+        if (includeELE)
+            for (size_t i = 1; i < records.size(); ++i)
+                ShadowStage(records[i], "first successful collection save");
+
+        // Prepare all comparisons/log messages before mutating membership.
+        // Transfer already allocated map nodes: no profile copies or new
+        // allocations during publication of the staged cache changes.
+        size_t seeded = 0, retired = 0;
+        for (auto& row : g_shadowPending)
+        {
+            auto found = g_shadowTemplates.find(row.first);
+            if (found != g_shadowTemplates.end())
+                ShadowReport(row.first, found->second, row.second, "committed save");
+            else
+            {
+                ShadowLog("seed " + row.first + " [" + row.second.title + "] from " + row.second.provenance);
+                ++seeded;
+            }
+        }
+        for (auto& row : g_shadowTemplates)
+            if (!committed.count(row.first))
+            {
+                ShadowLog("retire " + row.first + " [" + row.second.title + "] after committed definition removal");
+                ++retired;
+            }
+        for (auto it = g_shadowTemplates.begin(); it != g_shadowTemplates.end(); )
+            if (!committed.count(it->first)) it = g_shadowTemplates.erase(it); else ++it;
+        // An unresolved definition also has a lifecycle. Deleting it removes
+        // its quarantine entry; other unresolved definitions stay quarantined.
+        for (auto it = g_shadowInitialDefinitions.begin(); it != g_shadowInitialDefinitions.end(); )
+            if (!committed.count(*it)) it = g_shadowInitialDefinitions.erase(it); else ++it;
+        g_shadowTemplates.merge(g_shadowPending); // existing keys are not overwritten
+        g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = false;
+        ShadowLog("committed save cached=" + std::to_string(g_shadowTemplates.size()));
+        ShadowLog("lifecycle committed definitions=" + std::to_string(committed.size()) +
+            " seeded=" + std::to_string(seeded) + " retired=" + std::to_string(retired) +
+            " cached=" + std::to_string(g_shadowTemplates.size()) +
+            (includeELE ? " (TSV+ELE)" : " (TSV only)"));
     }
     catch (...) { ShadowDisableAfterError(); }
 }
@@ -615,6 +676,8 @@ void rpg_shadow_compare_live(const char* name)
 void init_rpg_system(void)
 {
     ShadowReset();
+    g_bChangedGameCollectionList = false;
+    g_collectionRetryAfter = 0;
 	// clear collection list
 	g_collectionMasterList.clear();
 	g_collectionList.clear();
@@ -1394,7 +1457,7 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
         if (bIncludeELEFile) DeleteFileA(eleStage.c_str());
         return false;
     }
-    if (bIncludeELEFile) ShadowObserveCommitted(name, records);
+    ShadowObserveCommitted(name, records, bIncludeELEFile);
     OutputDebugStringA(bIncludeELEFile ? "IG COLLECTION SAVE: TSV and ELE committed\n" :
         "IG COLLECTION SAVE: TSV committed (metadata-only save)\n");
     timestampactivity(0, "DONE saving collection - items");
@@ -1476,6 +1539,25 @@ bool save_rpg_system(char* name, bool bIncludeELEFile)
 	}
 	else
 		return false;
+}
+
+// Both editor paths use the same pending flag. Do not clear it on failure
+// or spin on filesystem errors every editor frame. Reset on project init.
+void rpg_save_pending_collection_edits(char* name)
+{
+    if (!g_bChangedGameCollectionList || !name || !*name || g_collectionLabels.empty()) return;
+    if (GetTickCount64() < g_collectionRetryAfter) return;
+    refresh_rpg_parents_of_items();
+    if (save_rpg_system(name, true))
+    {
+        g_bChangedGameCollectionList = false;
+        g_collectionRetryAfter = 0;
+    }
+    else
+    {
+        g_collectionRetryAfter = GetTickCount64() + 5000;
+        OutputDebugStringA("IG COLLECTION SAVE: editor changes remain pending; retry deferred for 5 seconds\n");
+    }
 }
 
 cstr get_rpg_imagefinalfile(cstr entityfile)
