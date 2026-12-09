@@ -1587,14 +1587,18 @@ bool save_rpg_system_quests(char* name)
 // IG-C3d1d2b.3a: stage current metadata and an exact copy of the committed ELE.
 // No live entity reconstruction and no change to the source project or cache.
 // The caller owns the fresh staging directory and removes it on failure.
-bool rpg_stage_local_save_as(const char* sourceName, const char* destinationName,
+bool rpg_stage_local_save_as(const char* sourceName, const char* destinationOwner,
     const char* stageDirectory, std::string& preparedOwner)
 {
     try
     {
         preparedOwner.clear();
         const std::string source = ShadowProjectFile(sourceName);
-        std::string destination = ShadowProjectFile(destinationName);
+        if (!destinationOwner || strlen(destinationOwner) < 3 ||
+            !((destinationOwner[1] == ':' && (destinationOwner[2] == '\\' || destinationOwner[2] == '/')) ||
+              (destinationOwner[0] == '\\' && destinationOwner[1] == '\\')))
+            return CollectionSaveError("Save As destination owner must be an absolute path");
+        std::string destination = ShadowPhysicalFile(destinationOwner);
         if (source.empty() || destination.empty() || stricmp(source.c_str(), destination.c_str()) == 0)
             return CollectionSaveError("Save As requires distinct valid project paths");
         if ((!g_shadowProjectFile.empty() && stricmp(source.c_str(), g_shadowProjectFile.c_str()) != 0) ||

@@ -11,6 +11,7 @@
 #include "M-GridEditB.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <string>
 #include <time.h>
 #include <wininet.h>
@@ -38401,10 +38402,6 @@ void process_storeboard(bool bInitOnly)
 
 		if (TriggerLoadGameProject != "")
 		{
-			// and in case this was a remote project, restore to writables regular
-			extern void switch_to_regular_projects(void);
-			switch_to_regular_projects();
-
 			load_storyboard((char *)TriggerLoadGameProject.Get());
 			iGamePausedNodeID = storyboard_add_missing_nodex(8, preview_size_x, fNodeWidth, fNodeHeight + 20.0, false);
 			iLoadGameNodeID = storyboard_add_missing_nodex(3, preview_size_x, fNodeWidth, fNodeHeight + 20.0, false);
@@ -40247,16 +40244,16 @@ void process_storeboard(bool bInitOnly)
 						}
 						if (!bAbort)
 						{
-							iLevelEditorFromStoryboardID = -1;
-							//Back to welcome.
-							bWelcomeScreen_Window = true;
-							bStoryboardWindow = false;
-							cLastProjectList = ""; //Trigger a reload of projects, if anything changed.
-							bSortProjects = true;
-
-							// and in case this was a remote project, restore to writables regular
-							extern void switch_to_regular_projects(void);
-							switch_to_regular_projects();
+                            extern bool return_to_regular_project_root(void);
+                            if (return_to_regular_project_root())
+                            {
+							    iLevelEditorFromStoryboardID = -1;
+							    //Back to welcome.
+							    bWelcomeScreen_Window = true;
+							    bStoryboardWindow = false;
+							    cLastProjectList = "";
+							    bSortProjects = true;
+                            }
 						}
 					}
 					if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "Exit to Hub"); //Welcome Screen
@@ -43470,6 +43467,174 @@ static void remember_saved_storyboard(const char* name)
 	}
 }
 
+// IG-C3d1d2b.3b: opening a project must not publish a remote marker or
+// discard the current redirect state before its storyboard is validated.
+// Use the same existing filesystem globals; no new redirect subsystem.
+struct ProjectLoadRedirectGuard
+{
+    char write[MAX_PATH], root[MAX_PATH], before[MAX_PATH], additional[MAX_PATH];
+    bool useRoot, tempRoot, committed = false;
+    ProjectLoadRedirectGuard()
+    {
+        extern char szWriteDir[MAX_PATH], szRootWriteDir[MAX_PATH];
+        extern char szBeforeChangeWriteDir[MAX_PATH], szAddWriteDirAdditional[MAX_PATH];
+        extern bool bUseRootAsWriteArea, g_bSetWriteAsRootTemp;
+        strcpy(write, szWriteDir); strcpy(root, szRootWriteDir);
+        strcpy(before, szBeforeChangeWriteDir); strcpy(additional, szAddWriteDirAdditional);
+        useRoot = bUseRootAsWriteArea; tempRoot = g_bSetWriteAsRootTemp;
+    }
+    ~ProjectLoadRedirectGuard()
+    {
+        if (committed) return;
+        extern char szWriteDir[MAX_PATH], szRootWriteDir[MAX_PATH];
+        extern char szBeforeChangeWriteDir[MAX_PATH], szAddWriteDirAdditional[MAX_PATH];
+        extern bool bUseRootAsWriteArea, g_bSetWriteAsRootTemp;
+        strcpy(szWriteDir, write); strcpy(szRootWriteDir, root);
+        strcpy(szBeforeChangeWriteDir, before); strcpy(szAddWriteDirAdditional, additional);
+        bUseRootAsWriteArea = useRoot; g_bSetWriteAsRootTemp = tempRoot;
+    }
+    bool select_regular()
+    {
+        extern char szWriteDir[MAX_PATH], szRootWriteDir[MAX_PATH];
+        extern char szBeforeChangeWriteDir[MAX_PATH], szAddWriteDirAdditional[MAX_PATH];
+        extern bool bUseRootAsWriteArea, g_bSetWriteAsRootTemp;
+        if (!*root) return false;
+        // When returning from a remote root, reconstruct the normal fallback
+        // used by FileRedirectChangeWritableArea without its test-file writes.
+        if (*before)
+        {
+            char fallback[MAX_PATH] = "";
+            if (*pref.cCustomWriteFolder)
+            {
+                char module[MAX_PATH] = "", exe[MAX_PATH] = "";
+                DWORD len = GetModuleFileNameA(NULL, module, MAX_PATH);
+                if (!len || len >= MAX_PATH ||
+                    _splitpath_s(module, NULL, 0, NULL, 0, exe, MAX_PATH, NULL, 0) != 0 ||
+                    SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, SHGFP_TYPE_CURRENT, fallback) != S_OK)
+                    return false;
+                std::string path = std::string(fallback) + "\\GameGuruApps\\" + exe + "\\";
+                if (path.size() >= MAX_PATH) return false;
+                strcpy(fallback, path.c_str());
+            }
+            strcpy(szAddWriteDirAdditional, fallback);
+        }
+        strcpy(szWriteDir, root);
+        szBeforeChangeWriteDir[0] = 0;
+        bUseRootAsWriteArea = false; g_bSetWriteAsRootTemp = false;
+        return true;
+    }
+    bool select_remote(const char* folder, const char* name)
+    {
+        extern char szWriteDir[MAX_PATH], szBeforeChangeWriteDir[MAX_PATH];
+        extern char szAddWriteDirAdditional[MAX_PATH];
+        // The legacy resolver only supports drive-absolute paths (not UNC).
+        if (!folder || strlen(folder) < 3 || folder[1] != ':' ||
+            (folder[2] != '\\' && folder[2] != '/')) return false;
+        std::string path(folder);
+        if (path.back() != '\\' && path.back() != '/') path += '\\';
+        path += name;
+        char normalized[MAX_PATH];
+        DWORD len = GetFullPathNameA(path.c_str(), MAX_PATH, normalized, NULL);
+        if (!len || len >= MAX_PATH || len + strlen(name) + 64 >= MAX_PATH) return false;
+        DWORD attrs = GetFileAttributesA(normalized);
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return false;
+        // A project under the regular writable root may be legitimate, but a
+        // remote root identical to it is not an isolated project.
+        path = normalized;
+        if (path.back() != '\\') path += '\\';
+        if (stricmp(path.c_str(), root) == 0) return false;
+        strcpy(szBeforeChangeWriteDir, root);
+        strcpy(szWriteDir, path.c_str());
+        strcpy(szAddWriteDirAdditional, root);
+        return true;
+    }
+};
+
+// Preserve the existing CRLF text format, but don't delete the old updater
+// setting until the replacement is fully written. Used only after decode.
+static bool publish_project_load_updater_path(const char* path)
+{
+    std::string destination(defaultWriteFolder);
+    if (destination.size() < 3 || destination[1] != ':' ||
+        (destination[2] != '\\' && destination[2] != '/')) return false;
+    if (destination.back() != '\\' && destination.back() != '/') destination += '\\';
+    destination += "writepath.ini";
+    const std::string stage = destination + ".ig-load-stage";
+    if (stage.size() >= MAX_PATH) return false;
+    const std::string contents = std::string(path) + "\r\n";
+    HANDLE file = CreateFileA(stage.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, contents.data(), static_cast<DWORD>(contents.size()), &written, NULL) &&
+        written == contents.size();
+    if (!FlushFileBuffers(file)) ok = false;
+    if (!CloseHandle(file)) ok = false;
+    if (ok) ok = MoveFileExA(stage.c_str(), destination.c_str(),
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) DeleteFileA(stage.c_str());
+    return ok;
+}
+
+bool return_to_regular_project_root(void)
+{
+    ProjectLoadRedirectGuard redirect;
+    if (!*redirect.before) return true;
+    if (!redirect.select_regular() || !publish_project_load_updater_path(pref.cCustomWriteFolder))
+    {
+        strcpy(cTriggerMessage, "Could not restore regular project folder. Current project retained.");
+        bTriggerMessage = true;
+        return false;
+    }
+    redirect.committed = true;
+    extern int g_iRefreshLibraryFoldersAfterDelay;
+    g_iRefreshLibraryFoldersAfterDelay = 10;
+    return true;
+}
+
+// IG-C3d1d2b.3b: share the exact collection/storyboard staging with 3a.
+static bool stage_save_as_storyboard(const char* name, const char* folder,
+    const std::string& stage, const std::string& owner, std::string& preparedOwner)
+{
+    if (!rpg_stage_local_save_as(Storyboard.gamename, owner.c_str(), stage.c_str(), preparedOwner) ||
+        stricmp(preparedOwner.c_str(), owner.c_str()) != 0) return false;
+    const std::string projectFilename = STORYBOARDVERSION > 202 ?
+        "project" + std::to_string(STORYBOARDVERSION) + ".dat" : "project.dat";
+    const std::string stagedProject = stage + "\\" + projectFilename;
+    char originalName[sizeof(Storyboard.gamename)], originalFolder[sizeof(Storyboard.customprojectfolder)];
+    strcpy(originalName, Storyboard.gamename);
+    strcpy(originalFolder, Storyboard.customprojectfolder);
+    const auto originalReadonly = Storyboard.project_readonly;
+    FILE* file = fopen(stagedProject.c_str(), "wb");
+    if (!file) return false;
+    strcpy(Storyboard.gamename, name);
+    strcpy(Storyboard.customprojectfolder, folder);
+    Storyboard.project_readonly = 0;
+    bool ok = fwrite(&Storyboard, 1, sizeof(Storyboard), file) == sizeof(Storyboard);
+    strcpy(Storyboard.gamename, originalName);
+    strcpy(Storyboard.customprojectfolder, originalFolder);
+    Storyboard.project_readonly = originalReadonly;
+    if (fflush(file) != 0) ok = false;
+    if (fclose(file) != 0) ok = false;
+    return ok;
+}
+
+// Return a backup path only on a successful rename. Do not overwrite backups.
+static bool backup_save_as_directory(const std::string& destination, std::string& backup)
+{
+    for (int i = 1; i <= 1000; ++i)
+    {
+        backup = destination + "_backup_" + std::to_string(i);
+        if (GetFileAttributesA(backup.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) break;
+        if (MoveFileExA(destination.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD error = GetLastError();
+        if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;
+    }
+    backup.clear();
+    return false;
+}
+
 // IG-C3d1d2b.3a: stage a complete local project before replacing the destination.
 // No resolver/root changes are permitted in this path. Same-parent directory
 // moves protect ordinary errors; this is not a crash-recovery journal.
@@ -43561,61 +43726,19 @@ static bool save_storyboard_as_local(const char* name)
             OutputDebugStringA("IG SAVE AS: staging cleanup incomplete; inspect .ig-saveas-stage\n");
     };
     std::string preparedOwner;
-    if (!rpg_stage_local_save_as(Storyboard.gamename, name, stage.c_str(), preparedOwner) ||
-        stricmp(preparedOwner.c_str(), expectedOwner.c_str()) != 0)
+    if (!stage_save_as_storyboard(name, "", stage, expectedOwner, preparedOwner))
     {
         cleanupStage();
-        strcpy(SaveProjectAsError, "Error: Collection copy failed or edits are pending. Save source edits and check debug output.");
-        return false;
-    }
-    // Preserve the existing raw storyboard format. Temporarily supply the new
-    // identity only for the synchronous write, then restore before publication.
-    // No large second StoryboardStruct allocation (roughly 59 MB in this build).
-    char originalName[sizeof(Storyboard.gamename)];
-    strcpy(originalName, Storyboard.gamename);
-    const auto originalReadonly = Storyboard.project_readonly;
-    const auto originalChanged = Storyboard.iChanged;
-    FILE* file = fopen(stagedProject.c_str(), "wb");
-    bool ok = file != nullptr;
-    if (file)
-    {
-        strcpy(Storyboard.gamename, name);
-        Storyboard.project_readonly = 0;
-        // Match normal save: serialize the current dirty flag, clear only on success.
-        ok = fwrite(&Storyboard, 1, sizeof(Storyboard), file) == sizeof(Storyboard);
-        strcpy(Storyboard.gamename, originalName);
-        Storyboard.project_readonly = originalReadonly;
-        Storyboard.iChanged = originalChanged;
-        if (fflush(file) != 0) ok = false;
-        if (fclose(file) != 0) ok = false;
-    }
-    if (!ok)
-    {
-        cleanupStage();
-        strcpy(SaveProjectAsError, "Error: Storyboard staging failed. Source and destination retained.");
+        strcpy(SaveProjectAsError, "Error: Collection or storyboard staging failed. Source and destination retained.");
         return false;
     }
     // Only back up the existing destination after ALL staging writes succeeded.
     std::string backup;
-    if (existed)
+    if (existed && !backup_save_as_directory(destination, backup))
     {
-        bool moved = false;
-        for (int i = 1; i <= 1000; ++i)
-        {
-            backup = destination + "_backup_" + std::to_string(i);
-            if (GetFileAttributesA(backup.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
-            if (GetLastError() != ERROR_FILE_NOT_FOUND) break;
-            if (MoveFileExA(destination.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH))
-            { moved = true; break; }
-            const DWORD error = GetLastError();
-            if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) break;
-        }
-        if (!moved)
-        {
-            cleanupStage();
-            strcpy(SaveProjectAsError, "Error: Cannot back up existing destination. No project replaced.");
-            return false;
-        }
+        cleanupStage();
+        strcpy(SaveProjectAsError, "Error: Cannot back up existing destination. No project replaced.");
+        return false;
     }
     if (!MoveFileExA(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH))
     {
@@ -43642,6 +43765,530 @@ static bool save_storyboard_as_local(const char* name)
     remember_saved_storyboard(name);
     OutputDebugStringA("IG SAVE AS: local project published; source files untouched\n");
     return true;
+}
+
+// Remote Save As: publish the entire new writable root, then its regular-root
+// locator. The updater path is the last fallible publication before activation.
+// Shared assets are never overwritten. This is ordinary-error rollback, not a
+// cross-volume crash journal. All paths below are explicit physical paths.
+namespace saveas_fs = std::filesystem;
+static saveas_fs::path save_as_disk_path(const std::string& physical) { return saveas_fs::path(physical); }
+
+static std::string save_as_absolute(const char* path)
+{
+    if (!path || strlen(path) < 3 || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return {};
+    char full[MAX_PATH];
+    DWORD n = GetFullPathNameA(path, MAX_PATH, full, nullptr);
+    if (!n || n >= MAX_PATH) return {};
+    char longPath[MAX_PATH];
+    DWORD longLen = GetLongPathNameA(full, longPath, MAX_PATH);
+    std::string result(longLen && longLen < MAX_PATH ? longPath : full);
+    for (char& ch : result) if (ch == '/') ch = '\\';
+    while (result.size() > 3 && result.back() == '\\') result.pop_back();
+    return result;
+}
+static std::string save_as_join(const std::string& a, const std::string& b)
+{
+    return a + (a.empty() || a.back() == '\\' ? "" : "\\") + b;
+}
+static bool save_as_within(const std::string& child, const std::string& parent)
+{
+    if (child.empty() || parent.empty()) return false;
+    if (stricmp(child.c_str(), parent.c_str()) == 0) return true;
+    std::string prefix = save_as_join(parent, "");
+    return strnicmp(child.c_str(), prefix.c_str(), prefix.size()) == 0;
+}
+// Reject linked directories in every existing component, not just the leaf.
+static bool save_as_plain_directory(const std::string& path)
+{
+    if (path.size() < 3) return false;
+    for (size_t end = 3;;)
+    {
+        end = path.find('\\', end);
+        const std::string component = path.substr(0, end);
+        DWORD attrs = GetFileAttributesA(component.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+            (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        if (end == std::string::npos) return true;
+        ++end;
+    }
+}
+static bool save_as_equal_files(const std::string& a, const std::string& b)
+{
+    FILE* left = fopen(a.c_str(), "rb");
+    if (!left) return false;
+    FILE* right = fopen(b.c_str(), "rb");
+    if (!right) { fclose(left); return false; }
+    unsigned char x[8192], y[8192];
+    bool same = true;
+    for (;;)
+    {
+        size_t nx = fread(x, 1, sizeof(x), left), ny = fread(y, 1, sizeof(y), right);
+        if (nx != ny || memcmp(x, y, nx) || ferror(left) || ferror(right)) { same = false; break; }
+        if (nx < sizeof(x)) break;
+    }
+    fclose(left); fclose(right);
+    return same;
+}
+// Existing default-media manifest, shared by legacy new-project creation and
+// staged remote Save As. The engine's file collection is transient scratch data.
+static void collect_remote_project_seed_files()
+{
+	// all the files/folders that are needed by the standalone regardless
+	addfoldertocollection ("audiobank\\materials");
+	addfoldertocollection ("audiobank\\materials\\dirt");
+	addfoldertocollection ("audiobank\\materials\\grass");
+	addfoldertocollection ("audiobank\\materials\\gravel");
+	addfoldertocollection ("audiobank\\materials\\metal");
+	addfoldertocollection ("audiobank\\materials\\puddle");
+	addfoldertocollection ("audiobank\\materials\\sand");
+	addfoldertocollection ("audiobank\\materials\\snow");
+	addfoldertocollection ("audiobank\\materials\\underwater");
+	addfoldertocollection ("audiobank\\materials\\wood");
+	addtocollection ("audiobank\\misc\\ammo.wav");
+	addtocollection ("audiobank\\misc\\explode.wav");
+	addtocollection ("audiobank\\misc\\silence.wav");
+	addtocollection ("audiobank\\misc\\bullet_flyby_01.wav");
+	addtocollection ("audiobank\\misc\\bullet_flyby_02.wav");
+	addtocollection ("audiobank\\misc\\bullet_flyby_03.wav");
+	addtocollection ("audiobank\\misc\\bullet_flyby_04.wav");
+	addtocollection ("audiobank\\misc\\melee.wav");
+	addtocollection ("audiobank\\misc\\melee1.wav");
+	addtocollection ("audiobank\\misc\\melee2.wav");
+	addtocollection ("audiobank\\misc\\melee3.wav");
+	addtocollection ("audiobank\\misc\\melee4.wav");
+	addtocollection ("audiobank\\misc\\melee5.wav");
+	addtocollection ("audiobank\\misc\\melee6.wav");
+	addfoldertocollection ("charactercreatorplus\\skins");
+	addfoldertocollection ("databank");
+	addtocollection ("editors\\keymap\\default.ini");
+	addfoldertocollection ("editors\\lut");
+	addfoldertocollection ("editors\\templates\\backdrops");
+	addfoldertocollection ("editors\\templates\\buttons");
+	addfoldertocollection ("editors\\templates\\fonts");
+	addfoldertocollection ("editors\\templates\\screeneditor");
+	addtocollection ("editors\\uiv3\\loadingsplash.jpg");
+	addtocollection ("editors\\uiv3\\roboto-medium.ttf");
+	addfoldertocollection ("effectbank\\common");
+	addfoldertocollection ("effectbank\\explosion");
+	addfoldertocollection ("effectbank\\particles");
+	addfoldertocollection ("effectbank\\particles\\weather");
+	addfoldertocollection ("languagebank\\english\\artwork\\watermark");
+	addfoldertocollection ("languagebank\\english\\textfiles");
+	addfoldertocollection ("languagebank\\neutral\\gamecore\\huds\\ammohealth");
+	//addfoldertocollection ("languagebank\\neutral\\gamecore\\huds\\sliders");
+	addfoldertocollection ("languagebank\\neutral\\gamecore\\huds\\panels"); // used in LUA command
+	addfoldertocollection ("fontbank");
+	addfoldertocollection ("gamecore\\bulletholes");
+	addfoldertocollection ("gamecore\\decals\\splat");
+	addfoldertocollection ("gamecore\\decals\\bloodsplat");
+	addfoldertocollection ("gamecore\\decals\\dust");
+	addfoldertocollection ("gamecore\\decals\\impact");
+	addfoldertocollection ("gamecore\\decals\\gunsmoke");
+	addfoldertocollection ("gamecore\\decals\\smoke1");
+	addfoldertocollection ("gamecore\\decals\\sparks");
+	addfoldertocollection ("gamecore\\decals\\muzzleflash4");
+	addfoldertocollection ("gamecore\\decals\\splash_droplets");
+	addfoldertocollection ("gamecore\\decals\\splash_foam");
+	addfoldertocollection ("gamecore\\decals\\splash_large");
+	addfoldertocollection ("gamecore\\decals\\splash_misty");
+	addfoldertocollection ("gamecore\\decals\\splash_ripple");
+	addfoldertocollection ("gamecore\\decals\\splash_small");
+	addfoldertocollection ("gamecore\\decals\\splinters");
+	addfoldertocollection ("gamecore\\vrcontroller");
+	addfoldertocollection ("gamecore\\vrcontroller\\oculus");
+	addfoldertocollection ("gamecore\\muzzleflash");
+	addfoldertocollection ("gamecore\\projectiletypes");
+	addfoldertocollection ("gamecore\\projectiletypes\\common\\explode");
+	addfoldertocollection ("gamecore\\projectiletypes\\enhanced\\m67");
+	addfoldertocollection ("gamecore\\vrcontroller");
+	addfoldertocollection ("grassbank");
+	addfoldertocollection ("imagebank\\hud");
+	addfoldertocollection ("imagebank\\hud library\\max");
+	addfoldertocollection ("lensflares");
+	addallinfoldertocollection("particlesbank", "particlesbank"); // all particles so do not miss any for standalone (only 4MB for defaults)
+	addfoldertocollection ("terraintextures");
+	addfoldertocollection ("terraintextures\\mat1");
+	addfoldertocollection ("terraintextures\\mat2");
+	addfoldertocollection ("terraintextures\\mat3");
+	addfoldertocollection ("terraintextures\\mat4");
+	addfoldertocollection ("terraintextures\\mat5");
+	addfoldertocollection ("terraintextures\\mat6");
+	addfoldertocollection ("terraintextures\\mat7");
+	addfoldertocollection ("terraintextures\\mat8");
+	addfoldertocollection ("terraintextures\\mat9");
+	addfoldertocollection ("terraintextures\\mat10");
+	addfoldertocollection ("terraintextures\\mat11");
+	addfoldertocollection ("terraintextures\\mat12");
+	addfoldertocollection ("terraintextures\\mat13");
+	addfoldertocollection ("terraintextures\\mat14");
+	addfoldertocollection ("terraintextures\\mat15");
+	addfoldertocollection ("terraintextures\\mat16");
+	addfoldertocollection ("terraintextures\\mat17");
+	addfoldertocollection ("terraintextures\\mat18");
+	addfoldertocollection ("terraintextures\\mat19");
+	addfoldertocollection ("terraintextures\\mat20");
+	addfoldertocollection ("terraintextures\\mat21");
+	addfoldertocollection ("terraintextures\\mat22");
+	addfoldertocollection ("terraintextures\\mat23");
+	addfoldertocollection ("terraintextures\\mat24");
+	addfoldertocollection ("terraintextures\\mat25");
+	addfoldertocollection ("terraintextures\\mat26");
+	addfoldertocollection ("terraintextures\\mat27");
+	addfoldertocollection ("terraintextures\\mat28");
+	addfoldertocollection ("terraintextures\\mat29");
+	addfoldertocollection ("terraintextures\\mat30");
+	addfoldertocollection ("terraintextures\\mat31");
+	addfoldertocollection ("terraintextures\\mat32");
+	addtocollection ("titlesbank\\default\\cursor.png");
+	addtocollection ("titlesbank\\default\\cursor-33.png");
+	addtocollection ("titlesbank\\default\\cursor-big.png");
+	addfoldertocollection ("treebank");
+	addfoldertocollection ("treebank\\billboards");
+	addfoldertocollection ("treebank\\textures");
+}
+
+// Only files actually present in the legacy seed manifest are copied. Some
+// versions omit optional default files; missing files are counted and logged.
+// A present file that cannot be copied rejects the transaction.
+static bool stage_remote_seed_media(const std::string& sourceRoot, const std::string& stageRoot)
+{
+    extern bool g_bMakingAStandaloneUsingFileCollectionArray;
+    extern char szRootDir[MAX_PATH];
+    if (g_bMakingAStandaloneUsingFileCollectionArray) return false;
+    std::vector<std::string> previous;
+    for (int i = 1; i <= g.filecollectionmax; ++i) previous.emplace_back(t.filecollection_s[i].Get());
+    const int previousSize = ArrayCount(t.filecollection_s);
+    cstr previousDir = GetDir();
+    bool ok = true;
+    int missing = 0;
+    g.filecollectionmax = 0;
+    Undim(t.filecollection_s); Dim(t.filecollection_s, 500);
+    try
+    {
+        collect_remote_project_seed_files();
+        for (int i = 1; i <= g.filecollectionmax; ++i)
+        {
+            std::string rel = t.filecollection_s[i].Get();
+            for (char& ch : rel) if (ch == '/') ch = '\\';
+            if (rel.empty()) continue;
+            if (rel[0] == '\\' || rel.find(':') != std::string::npos ||
+                rel == ".." || rel.find("..\\") != std::string::npos || rel.find("\\..") != std::string::npos)
+            { ok = false; break; }
+            std::string src = save_as_join(save_as_join(sourceRoot, "Files"), rel);
+            DWORD attrs = GetFileAttributesA(src.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES)
+            {
+                DWORD error = GetLastError();
+                if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) { ok = false; break; }
+                src = save_as_join(save_as_join(szRootDir, "Files"), rel);
+                attrs = GetFileAttributesA(src.c_str());
+            }
+            if (attrs == INVALID_FILE_ATTRIBUTES)
+            {
+                DWORD error = GetLastError();
+                if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) { ok = false; break; }
+                ++missing; continue;
+            }
+            if (attrs & FILE_ATTRIBUTE_DIRECTORY) { ok = false; break; }
+            const std::string dst = save_as_join(save_as_join(stageRoot, "Files"), rel);
+            if (src.size() >= MAX_PATH || dst.size() >= MAX_PATH) { ok = false; break; }
+            std::error_code ec;
+            saveas_fs::create_directories(save_as_disk_path(dst).parent_path(), ec);
+            if (ec || !CopyFileA(src.c_str(), dst.c_str(), TRUE)) { ok = false; break; }
+        }
+    }
+    catch (...) { ok = false; }
+    SetDir(previousDir.Get());
+    Undim(t.filecollection_s);
+    if (previousSize > 0 || !previous.empty())
+        Dim(t.filecollection_s, previousSize > static_cast<int>(previous.size()) ? previousSize : static_cast<int>(previous.size()) + 1);
+    g.filecollectionmax = static_cast<int>(previous.size());
+    for (int i = 1; i <= g.filecollectionmax; ++i) t.filecollection_s[i] = (char*)previous[i-1].c_str();
+    if (missing)
+    {
+        char message[128];
+        snprintf(message, sizeof(message), "IG SAVE AS: legacy seed manifest absent files=%d (not present in source or install)\n", missing);
+        OutputDebugStringA(message);
+    }
+    return ok;
+}
+
+// Preserve media by relative Files path, excluding project descriptors and
+// runtime-only caches. For conversion to shared storage, verify visibility and
+// byte equality instead of overwriting or importing any shared asset.
+static bool save_as_private_media(const std::string& sourceRoot, const std::string& stageRoot,
+    const std::string& regularRoot, const std::string& regularFallback, bool toRemote)
+{
+    extern char szRootDir[MAX_PATH];
+    const std::string sourceFiles = save_as_join(sourceRoot, "Files");
+    const std::string stageFiles = save_as_join(stageRoot, "Files");
+    std::error_code ec;
+    const auto base = save_as_disk_path(sourceFiles);
+    if (!save_as_plain_directory(sourceFiles)) return false;
+    saveas_fs::recursive_directory_iterator it(base, ec), end;
+    while (!ec && it != end)
+    {
+        std::string rel = it->path().lexically_relative(base).generic_string();
+        for (char& ch : rel) if (ch == '/') ch = '\\';
+        const std::string src = save_as_join(sourceFiles, rel);
+        if (src.size() >= MAX_PATH) return false;
+        DWORD attrs = GetFileAttributesA(src.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        const bool dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool runtime = save_as_within(rel, "levelbank\\testmap") || save_as_within(rel, "gamesaves") || save_as_within(rel, "navbank");
+        const size_t slash = rel.find_last_of('\\');
+        const std::string leaf = slash == std::string::npos ? rel : rel.substr(slash + 1);
+        const bool project = strnicmp(rel.c_str(), "projectbank\\", 12) == 0;
+        const bool descriptor = project && !dir &&
+            (stricmp(leaf.c_str(), "remoteproject.txt") == 0 ||
+             stricmp(leaf.c_str(), "collection - items.tsv") == 0 ||
+             stricmp(leaf.c_str(), "collection - items.ele") == 0 ||
+             stricmp(leaf.c_str(), "collection - quests.tsv") == 0 ||
+             (leaf.size() >= 11 && strnicmp(leaf.c_str(), "project", 7) == 0 &&
+              stricmp(leaf.c_str() + leaf.size() - 4, ".dat") == 0));
+        if (runtime && dir) it.disable_recursion_pending();
+        if (!runtime && !descriptor && !dir)
+        {
+            if (toRemote)
+            {
+                const std::string dst = save_as_join(stageFiles, rel);
+                if (dst.size() >= MAX_PATH) return false;
+                saveas_fs::create_directories(save_as_disk_path(dst).parent_path(), ec);
+                if (ec || !CopyFileA(src.c_str(), dst.c_str(), TRUE)) return false;
+            }
+            else
+            {
+                std::string visible = save_as_join(save_as_join(regularRoot, "Files"), rel);
+                DWORD found = GetFileAttributesA(visible.c_str());
+                if (found == INVALID_FILE_ATTRIBUTES && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) return false;
+                if (found == INVALID_FILE_ATTRIBUTES && !regularFallback.empty())
+                {
+                    visible = save_as_join(save_as_join(regularFallback, "Files"), rel);
+                    found = GetFileAttributesA(visible.c_str());
+                }
+                if (found == INVALID_FILE_ATTRIBUTES && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND) return false;
+                if (found == INVALID_FILE_ATTRIBUTES)
+                {
+                    visible = save_as_join(save_as_join(szRootDir, "Files"), rel);
+                    found = GetFileAttributesA(visible.c_str());
+                }
+                if (found == INVALID_FILE_ATTRIBUTES || (found & FILE_ATTRIBUTE_DIRECTORY) ||
+                    !save_as_equal_files(src, visible))
+                {
+                    OutputDebugStringA("IG SAVE AS: private media requires manual migration: ");
+                    OutputDebugStringA(rel.c_str()); OutputDebugStringA("\n");
+                    return false;
+                }
+            }
+        }
+        it.increment(ec);
+    }
+    return !ec;
+}
+
+static bool save_as_locator_matches(const std::string& marker, const std::string& folder)
+{
+    DWORD attrs = GetFileAttributesA(marker.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+    FILE* f = fopen(marker.c_str(), "rb");
+    if (!f) return false;
+    char line[MAX_PATH + 2] = "";
+    bool ok = fgets(line, sizeof(line), f) != nullptr && !ferror(f);
+    fclose(f);
+    line[strcspn(line, "\r\n")] = 0;
+    return ok && stricmp(save_as_absolute(line).c_str(), folder.c_str()) == 0;
+}
+
+static bool save_storyboard_as_remote_transition(const char* name, const char* folderDraft)
+{
+    ProjectLoadRedirectGuard redirect;
+    const bool fromRemote = *redirect.before != 0;
+    const bool toRemote = folderDraft && *folderDraft;
+    const auto reject = [&](const char* message) { strcpy(SaveProjectAsError, message); return false; };
+    if (!name || !*name || strlen(name) >= sizeof(Storyboard.gamename) ||
+        strpbrk(name, "\\/:*?\"<>|") || name[strlen(name)-1] == '.' || name[strlen(name)-1] == ' ' ||
+        stricmp(name, Storyboard.gamename) == 0)
+        return reject("Error: Choose a valid, different project name.");
+    for (const char* ch = name; *ch; ++ch)
+        if (static_cast<unsigned char>(*ch) < 32) return reject("Error: Invalid project name.");
+    if (redirect.useRoot || redirect.tempRoot || fromRemote != (*Storyboard.customprojectfolder != 0))
+        return reject("Error: Source writable-root state is inconsistent.");
+    const std::string regular = save_as_absolute(redirect.root);
+    const std::string source = save_as_absolute(redirect.write);
+    const std::string folder = toRemote ? save_as_absolute(folderDraft) : std::string();
+    const std::string customFolder = toRemote ? save_as_join(folder, "") : std::string();
+    const std::string destinationRoot = toRemote ? save_as_join(folder, name) : regular;
+    const std::string bank = save_as_join(regular, "Files\\projectbank");
+    const std::string locator = save_as_join(bank, name);
+    const std::string destination = toRemote ? destinationRoot : locator;
+    const std::string stage = destination + ".ig-saveas-stage";
+    const std::string markerStage = locator + ".ig-saveas-stage";
+    const std::string project = toRemote ? save_as_join(destinationRoot, std::string("Files\\projectbank\\") + name) : destination;
+    const std::string stagedProject = toRemote ? save_as_join(stage, std::string("Files\\projectbank\\") + name) : stage;
+    const std::string expectedOwner = save_as_join(project, "collection - items.ele");
+    if (regular.empty() || source.empty() || !save_as_plain_directory(bank) ||
+        !save_as_plain_directory(source) || expectedOwner.size() + 64 >= MAX_PATH ||
+        markerStage.size() + 32 >= MAX_PATH || stagedProject.size() + 64 >= MAX_PATH || customFolder.size() >= sizeof(Storyboard.customprojectfolder))
+        return reject("Error: Invalid or linked project root, or destination path too long.");
+    if (toRemote && (folder.empty() || !save_as_plain_directory(folder) ||
+        save_as_within(destinationRoot, regular) || save_as_within(regular, destinationRoot) ||
+        save_as_within(destinationRoot, source) || save_as_within(source, destinationRoot)))
+        return reject("Error: Choose an existing separate folder outside the source and regular roots.");
+    extern char szRootDir[MAX_PATH];
+    const std::string install = save_as_absolute(szRootDir);
+    if (toRemote && (install.empty() || save_as_within(destinationRoot, install) || save_as_within(install, destinationRoot)))
+        return reject("Error: Separate project cannot overlap the installation directory.");
+    if ((!toRemote && (save_as_within(destination, source) || save_as_within(source, destination))) ||
+        (!fromRemote && stricmp(source.c_str(), regular.c_str()) != 0) ||
+        (fromRemote && stricmp(source.c_str(), save_as_absolute(save_as_join(Storyboard.customprojectfolder, Storyboard.gamename).c_str()).c_str()) != 0))
+        return reject("Error: Source writable root does not match the storyboard.");
+    // MAX has only one additional read root. A custom local root with a second
+    // distinct fallback cannot be represented after switching to a remote root.
+    const std::string oldFallback = save_as_absolute(redirect.additional);
+    if (toRemote && *redirect.additional && stricmp(oldFallback.c_str(), regular.c_str()) != 0)
+        return reject("Error: Additional source media root requires manual migration before remote Save As.");
+    // A local storyboard found through install fallback would mask a locator.
+    if (toRemote)
+    {
+        const std::string fallbackProject = save_as_join(save_as_join(install, "Files\\projectbank"), name);
+        if (GetFileAttributesA(fallbackProject.c_str()) != INVALID_FILE_ATTRIBUTES ||
+            (GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND))
+            return reject("Error: Destination name conflicts with an installed project.");
+    }
+    DWORD attrs = GetFileAttributesA(destination.c_str());
+    const bool existed = attrs != INVALID_FILE_ATTRIBUTES;
+    if ((existed && (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))) ||
+        (!existed && GetLastError() != ERROR_FILE_NOT_FOUND))
+        return reject("Error: Cannot inspect destination project folder.");
+    bool locatorExists = false;
+    if (toRemote)
+    {
+        attrs = GetFileAttributesA(locator.c_str());
+        locatorExists = attrs != INVALID_FILE_ATTRIBUTES;
+        if ((!locatorExists && GetLastError() != ERROR_FILE_NOT_FOUND) ||
+            (locatorExists && (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT))) ||
+            existed != locatorExists ||
+            (locatorExists && !save_as_locator_matches(save_as_join(locator, "remoteproject.txt"), folder)))
+            return reject("Error: Destination or locator already belongs to a different project. Choose a new name.");
+        if (locatorExists)
+        {
+            for (const std::string& filename : { std::string("project.dat"), "project" + std::to_string(STORYBOARDVERSION) + ".dat" })
+            {
+                DWORD local = GetFileAttributesA(save_as_join(locator, filename).c_str());
+                if (local != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+                    return reject("Error: Destination locator conflicts with a local storyboard.");
+            }
+        }
+    }
+    else if (existed)
+    {
+        attrs = GetFileAttributesA(save_as_join(destination, "remoteproject.txt").c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+            return reject("Error: Cannot replace a remote locator with a local project.");
+    }
+    if (existed && askBoxCancel("Project already exists, do you want to overwrite ?", "Confirmation") != 1)
+    {
+        OutputDebugStringA("IG SAVE AS: overwrite cancelled; source retained\n");
+        return false;
+    }
+    // A remote-to-local conversion does not import private assets into the
+    // shared root. Resolve the intended normal fallback, then restore source
+    // state before inspecting or serializing the source collection.
+    if (fromRemote && !toRemote)
+    {
+        std::string fallback;
+        {
+            ProjectLoadRedirectGuard probe;
+            if (!probe.select_regular()) return reject("Error: Cannot resolve normal writable root.");
+            extern char szAddWriteDirAdditional[MAX_PATH];
+            fallback = save_as_absolute(szAddWriteDirAdditional);
+        }
+        if (!save_as_private_media(source, "", regular, fallback, false))
+            return reject("Error: Private media differs from shared files. Migrate it manually or keep a separate project.");
+    }
+    if (!CreateDirectoryA(stage.c_str(), nullptr)) return reject("Error: Cannot reserve Save As staging folder.");
+    bool markerReserved = false, markerPublished = false, published = false;
+    std::string backup;
+    // Staging folders are ours only when CreateDirectory succeeded. Retain
+    // populated stages on failure rather than recursively deleting media.
+    const auto failure = [&](const char* message)
+    {
+        bool restored = true;
+        if (markerPublished && !MoveFileExA(locator.c_str(), markerStage.c_str(), MOVEFILE_WRITE_THROUGH)) restored = false;
+        if (published && !MoveFileExA(destination.c_str(), stage.c_str(), MOVEFILE_WRITE_THROUGH)) restored = false;
+        if (!backup.empty() && !MoveFileExA(backup.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) restored = false;
+        if (markerReserved && restored)
+        {
+            DeleteFileA(save_as_join(markerStage, "remoteproject.txt").c_str());
+            RemoveDirectoryA(markerStage.c_str());
+        }
+        // Leave any populated stage as an explicit recovery artifact.
+        RemoveDirectoryA(stage.c_str());
+        OutputDebugStringA(restored ? "IG SAVE AS: remote transaction aborted; source retained; inspect staging folder\n" :
+            "IG SAVE AS: remote rollback incomplete; preserve backup and staging folders\n");
+        return reject(restored ? message : "Error: Save As rollback incomplete. Preserve backup and staging folders.");
+    };
+    try
+    {
+        std::error_code ec;
+        if (toRemote)
+        {
+            saveas_fs::create_directories(save_as_disk_path(stagedProject), ec);
+            if (ec) return failure("Error: Cannot create staged project directory.");
+        }
+        std::string preparedOwner;
+        if (!stage_save_as_storyboard(name, customFolder.c_str(), stagedProject, expectedOwner, preparedOwner))
+            return failure("Error: Collection or storyboard staging failed. Source retained.");
+        if (toRemote && !fromRemote && !stage_remote_seed_media(source, stage))
+            return failure("Error: Default media staging failed. Source retained; inspect staging folder.");
+        if (toRemote && fromRemote && !save_as_private_media(source, stage, regular, "", true))
+            return failure("Error: Private media staging failed. Source retained; inspect staging folder.");
+        if (toRemote && !locatorExists)
+        {
+            if (!CreateDirectoryA(markerStage.c_str(), nullptr)) return failure("Error: Cannot reserve locator staging folder.");
+            markerReserved = true;
+            FILE* marker = fopen(save_as_join(markerStage, "remoteproject.txt").c_str(), "wb");
+            if (!marker) return failure("Error: Cannot write staged remote locator.");
+            const std::string contents = customFolder + "\r\n";
+            bool ok = fwrite(contents.data(), 1, contents.size(), marker) == contents.size();
+            if (fflush(marker) != 0) ok = false;
+            if (fclose(marker) != 0) ok = false;
+            if (!ok) return failure("Error: Remote locator staging failed.");
+        }
+        if (existed && !backup_save_as_directory(destination, backup)) return failure("Error: Cannot back up destination project.");
+        if (!MoveFileExA(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH))
+            return failure("Error: Destination publication failed. Source retained.");
+        published = true;
+        if (markerReserved)
+        {
+            if (!MoveFileExA(markerStage.c_str(), locator.c_str(), MOVEFILE_WRITE_THROUGH))
+                return failure("Error: Remote locator publication failed. Source retained.");
+            markerPublished = true;
+        }
+        if (!redirect.select_regular() || (toRemote && !redirect.select_remote(customFolder.c_str(), name)))
+            return failure("Error: Destination writable root rejected. Source retained.");
+        if (!publish_project_load_updater_path(toRemote ? GG_GetWritePath() : pref.cCustomWriteFolder))
+            return failure("Error: Updater path publication failed. Source retained.");
+        // No more fallible filesystem operations after updater publication.
+        redirect.committed = true;
+        rpg_commit_local_save_as(preparedOwner);
+        strcpy(Storyboard.gamename, name);
+        strcpy(Storyboard.customprojectfolder, customFolder.c_str());
+        Storyboard.project_readonly = 0; Storyboard.iChanged = false;
+        strcpy(pref.cLastUsedStoryboardProject, name);
+        extern int g_iRefreshLibraryFoldersAfterDelay;
+        g_iRefreshLibraryFoldersAfterDelay = 10;
+        cLastProjectList = "";
+        remember_saved_storyboard(name);
+        OutputDebugStringA("IG SAVE AS: remote transition published; source files untouched\n");
+        return true;
+    }
+    catch (...)
+    {
+        if (redirect.committed) throw; // publication already committed; never roll it back
+        return failure("Error: Save As staging or publication exception. Source retained.");
+    }
 }
 
 int save_create_storyboard_project(void)
@@ -43859,9 +44506,12 @@ int save_create_storyboard_project(void)
                 }
                 else if (!bTriggerSaveAsAfterNewLevel && *Storyboard.gamename)
                 {
-                    // Existing remote/custom Save As requires root and marker rollback.
-                    // Do not silently fall through to the known incomplete legacy copy.
-                    strcpy(SaveProjectAsError, "Error: Remote project Save As is not supported in this QA build.");
+                    if (save_storyboard_as_remote_transition(SaveProjectAsName, folderDraft))
+                    {
+                        bTriggerSaveAs = false;
+                        bTriggerSaveAsAfterNewLevel = false;
+                        iRet = 1;
+                    }
                 }
                 else
                 {
@@ -43933,118 +44583,7 @@ int save_create_storyboard_project(void)
 								Undim (t.filecollection_s);
 								Dim (t.filecollection_s, 500);
 
-								// all the files/folders that are needed by the standalone regardless
-								addfoldertocollection ("audiobank\\materials");
-								addfoldertocollection ("audiobank\\materials\\dirt");
-								addfoldertocollection ("audiobank\\materials\\grass");
-								addfoldertocollection ("audiobank\\materials\\gravel");
-								addfoldertocollection ("audiobank\\materials\\metal");
-								addfoldertocollection ("audiobank\\materials\\puddle");
-								addfoldertocollection ("audiobank\\materials\\sand");
-								addfoldertocollection ("audiobank\\materials\\snow");
-								addfoldertocollection ("audiobank\\materials\\underwater");
-								addfoldertocollection ("audiobank\\materials\\wood");
-								addtocollection ("audiobank\\misc\\ammo.wav");
-								addtocollection ("audiobank\\misc\\explode.wav");
-								addtocollection ("audiobank\\misc\\silence.wav");
-								addtocollection ("audiobank\\misc\\bullet_flyby_01.wav");
-								addtocollection ("audiobank\\misc\\bullet_flyby_02.wav");
-								addtocollection ("audiobank\\misc\\bullet_flyby_03.wav");
-								addtocollection ("audiobank\\misc\\bullet_flyby_04.wav");
-								addtocollection ("audiobank\\misc\\melee.wav");
-								addtocollection ("audiobank\\misc\\melee1.wav");
-								addtocollection ("audiobank\\misc\\melee2.wav");
-								addtocollection ("audiobank\\misc\\melee3.wav");
-								addtocollection ("audiobank\\misc\\melee4.wav");
-								addtocollection ("audiobank\\misc\\melee5.wav");
-								addtocollection ("audiobank\\misc\\melee6.wav");
-								addfoldertocollection ("charactercreatorplus\\skins");
-								addfoldertocollection ("databank");
-								addtocollection ("editors\\keymap\\default.ini");
-								addfoldertocollection ("editors\\lut");
-								addfoldertocollection ("editors\\templates\\backdrops");
-								addfoldertocollection ("editors\\templates\\buttons");
-								addfoldertocollection ("editors\\templates\\fonts");
-								addfoldertocollection ("editors\\templates\\screeneditor");
-								addtocollection ("editors\\uiv3\\loadingsplash.jpg");
-								addtocollection ("editors\\uiv3\\roboto-medium.ttf");
-								addfoldertocollection ("effectbank\\common");
-								addfoldertocollection ("effectbank\\explosion");
-								addfoldertocollection ("effectbank\\particles");
-								addfoldertocollection ("effectbank\\particles\\weather");
-								addfoldertocollection ("languagebank\\english\\artwork\\watermark");
-								addfoldertocollection ("languagebank\\english\\textfiles");
-								addfoldertocollection ("languagebank\\neutral\\gamecore\\huds\\ammohealth");
-								//addfoldertocollection ("languagebank\\neutral\\gamecore\\huds\\sliders");
-								addfoldertocollection ("languagebank\\neutral\\gamecore\\huds\\panels"); // used in LUA command
-								addfoldertocollection ("fontbank");
-								addfoldertocollection ("gamecore\\bulletholes");
-								addfoldertocollection ("gamecore\\decals\\splat");
-								addfoldertocollection ("gamecore\\decals\\bloodsplat");
-								addfoldertocollection ("gamecore\\decals\\dust");
-								addfoldertocollection ("gamecore\\decals\\impact");
-								addfoldertocollection ("gamecore\\decals\\gunsmoke");
-								addfoldertocollection ("gamecore\\decals\\smoke1");
-								addfoldertocollection ("gamecore\\decals\\sparks");
-								addfoldertocollection ("gamecore\\decals\\muzzleflash4");
-								addfoldertocollection ("gamecore\\decals\\splash_droplets");
-								addfoldertocollection ("gamecore\\decals\\splash_foam");
-								addfoldertocollection ("gamecore\\decals\\splash_large");
-								addfoldertocollection ("gamecore\\decals\\splash_misty");
-								addfoldertocollection ("gamecore\\decals\\splash_ripple");
-								addfoldertocollection ("gamecore\\decals\\splash_small");
-								addfoldertocollection ("gamecore\\decals\\splinters");
-								addfoldertocollection ("gamecore\\vrcontroller");
-								addfoldertocollection ("gamecore\\vrcontroller\\oculus");
-								addfoldertocollection ("gamecore\\muzzleflash");
-								addfoldertocollection ("gamecore\\projectiletypes");
-								addfoldertocollection ("gamecore\\projectiletypes\\common\\explode");
-								addfoldertocollection ("gamecore\\projectiletypes\\enhanced\\m67");
-								addfoldertocollection ("gamecore\\vrcontroller");
-								addfoldertocollection ("grassbank");
-								addfoldertocollection ("imagebank\\hud");
-								addfoldertocollection ("imagebank\\hud library\\max");
-								addfoldertocollection ("lensflares");
-								addallinfoldertocollection("particlesbank", "particlesbank"); // all particles so do not miss any for standalone (only 4MB for defaults)
-								addfoldertocollection ("terraintextures");
-								addfoldertocollection ("terraintextures\\mat1");
-								addfoldertocollection ("terraintextures\\mat2");
-								addfoldertocollection ("terraintextures\\mat3");
-								addfoldertocollection ("terraintextures\\mat4");
-								addfoldertocollection ("terraintextures\\mat5");
-								addfoldertocollection ("terraintextures\\mat6");
-								addfoldertocollection ("terraintextures\\mat7");
-								addfoldertocollection ("terraintextures\\mat8");
-								addfoldertocollection ("terraintextures\\mat9");
-								addfoldertocollection ("terraintextures\\mat10");
-								addfoldertocollection ("terraintextures\\mat11");
-								addfoldertocollection ("terraintextures\\mat12");
-								addfoldertocollection ("terraintextures\\mat13");
-								addfoldertocollection ("terraintextures\\mat14");
-								addfoldertocollection ("terraintextures\\mat15");
-								addfoldertocollection ("terraintextures\\mat16");
-								addfoldertocollection ("terraintextures\\mat17");
-								addfoldertocollection ("terraintextures\\mat18");
-								addfoldertocollection ("terraintextures\\mat19");
-								addfoldertocollection ("terraintextures\\mat20");
-								addfoldertocollection ("terraintextures\\mat21");
-								addfoldertocollection ("terraintextures\\mat22");
-								addfoldertocollection ("terraintextures\\mat23");
-								addfoldertocollection ("terraintextures\\mat24");
-								addfoldertocollection ("terraintextures\\mat25");
-								addfoldertocollection ("terraintextures\\mat26");
-								addfoldertocollection ("terraintextures\\mat27");
-								addfoldertocollection ("terraintextures\\mat28");
-								addfoldertocollection ("terraintextures\\mat29");
-								addfoldertocollection ("terraintextures\\mat30");
-								addfoldertocollection ("terraintextures\\mat31");
-								addfoldertocollection ("terraintextures\\mat32");
-								addtocollection ("titlesbank\\default\\cursor.png");
-								addtocollection ("titlesbank\\default\\cursor-33.png");
-								addtocollection ("titlesbank\\default\\cursor-big.png");
-								addfoldertocollection ("treebank");
-								addfoldertocollection ("treebank\\billboards");
-								addfoldertocollection ("treebank\\textures");
+								collect_remote_project_seed_files();
 
 								// finally copy all indicated files to remote project area for initial file set
 								extern void mapfile_copyallfilecollectiontopreferredprojectfolder (void);
@@ -45213,58 +45752,88 @@ void storyboard_reset_ingamehidden(StoryboardStruct* pStoryboard)
 	}
 }
 
+
+// Resolve a remote storyboard without falling back to a same-named project
+// in the regular writable area or installation. The existing decoder will
+// reopen the same physical path; require the resolver to leave it unchanged.
+static bool remote_project_storyboard_path(char* project, const char* name)
+{
+    const char* root = GG_GetWritePath();
+    if (!root || !*root) return false;
+    const std::string prefix = std::string(root) + "Files\\projectbank\\" + name + "\\";
+    const std::string current = prefix + "project" + std::to_string(STORYBOARDVERSION) + ".dat";
+    const std::string legacy = prefix + "project.dat";
+    for (const std::string* candidate : { &current, &legacy })
+    {
+        if (candidate->size() >= MAX_PATH) return false;
+        char resolved[MAX_PATH]; strcpy(resolved, candidate->c_str());
+        GG_GetRealPath(resolved, 0, true);
+        if (stricmp(resolved, candidate->c_str()) != 0) return false;
+        FILE* file = fopen(candidate->c_str(), "rb");
+        if (!file) continue;
+        fclose(file);
+        strcpy(project, candidate->c_str());
+        return true;
+    }
+    return false;
+}
+
 void load_storyboard(char *name)
 {
 	extern void ResetStoryboardListenForKeys();
-	ResetStoryboardListenForKeys();
-
-	if (!name) return;
-	if (strlen(name) <= 0) return;
-
+	if (!name || !*name || strlen(name) >= sizeof(Storyboard.gamename) ||
+        strlen(name) + 32 >= MAX_PATH || strpbrk(name, "\\/:*?\"<>|") ||
+        name[strlen(name)-1] == '.' || name[strlen(name)-1] == ' ') return;
+    // name can alias Storyboard.gamename or pref; preserve it across assignment.
+    char requestedName[sizeof(Storyboard.gamename)];
+    strcpy(requestedName, name); name = requestedName;
+    // Ensure lazy filesystem setup has taken place before the snapshot.
+    if (!*GG_GetWritePath())
+    {
+        char initialize[MAX_PATH] = "projectbank\\";
+        GG_GetRealPath(initialize, 0);
+    }
+    ProjectLoadRedirectGuard redirect;
+    if (!redirect.select_regular())
+    {
+        strcpy(cTriggerMessage, "Could not select regular project folder.");
+        bTriggerMessage = true;
+        return;
+    }
+    char selectedFolder[sizeof(Storyboard.customprojectfolder)] = "";
+    bool remoteSelected = false;
 	bool bProjectLoaded = false;
 	char project[MAX_PATH];
-
 	sprintf(project, "projectbank\\%s\\project%d.dat", name, STORYBOARDVERSION);
 	FILE* projectfile = GG_fopen(project, "rb");
-	if (projectfile == NULL)
+	if (!projectfile)
 	{
-		strcpy(project, "projectbank\\");
-		strcat(project, name);
-		strcat(project, "\\project.dat");
+		sprintf(project, "projectbank\\%s\\project.dat", name);
 		projectfile = GG_fopen(project, "rb");
 	}
-	if (projectfile==NULL)
+	if (!projectfile)
 	{
-		// switch to remote project
-		strcpy(project, "projectbank\\");
-		strcat(project, name);
-		strcat(project, "\\remoteproject.txt");
-		if (GG_FileExists(project))
-		{
-			// get remote folder
-			OpenToRead(1, project);
-			LPSTR pRemoteProject = ReadString(1);
-			CloseFile(1);
-
-			// switch to it now
-			strcpy(Storyboard.customprojectfolder, pRemoteProject);
-			switch_to_remote_project(name);
-
-			sprintf(project, "projectbank\\%s\\project%d.dat", name, STORYBOARDVERSION);
-			projectfile = GG_fopen(project, "rb");
-
-			if (projectfile == NULL)
-			{
-				// proceed as normal, loading now from the remote folder
-				strcpy(project, "projectbank\\");
-				strcat(project, name);
-				strcat(project, "\\project.dat");
-				projectfile = GG_fopen(project, "rb");
-			}
-			// remote project has own media, so update the library to include them!
-			extern int g_iRefreshLibraryFoldersAfterDelay;
-			g_iRefreshLibraryFoldersAfterDelay = 10;
-		}
+        // Read the existing locator, never recreate it during a load.
+        sprintf(project, "projectbank\\%s\\remoteproject.txt", name);
+        FILE* marker = GG_fopen(project, "rb");
+        if (marker)
+        {
+            char line[MAX_PATH + 2] = "";
+            bool valid = fgets(line, sizeof(line), marker) != nullptr && !ferror(marker);
+            fclose(marker);
+            size_t len = strcspn(line, "\r\n");
+            line[len] = 0;
+            if (valid && len > 0 && len + 2 <= sizeof(selectedFolder))
+            {
+                strcpy(selectedFolder, line);
+                if (selectedFolder[len-1] != '\\') strcat(selectedFolder, "\\");
+                if (redirect.select_remote(selectedFolder, name) && remote_project_storyboard_path(project, name))
+                {
+                    projectfile = fopen(project, "rb");
+                    remoteSelected = projectfile != nullptr;
+                }
+            }
+        }
 	}
 	if (projectfile)
 	{
@@ -45280,8 +45849,20 @@ void load_storyboard(char *name)
 		bUpgradeAndBackupOldProject = false;
 
 		char sig[12] = "Storyboard\0";
-		if (bStoryboardDecoded && checkproject.sig[0] == 'S' && checkproject.sig[8] == 'r')
+        const bool decoded = bStoryboardDecoded && checkproject.sig[0] == 'S' && checkproject.sig[8] == 'r';
+        // Publish updater settings only for a validated transition. A failed
+        // write leaves the previous file intact and the guard restores roots.
+        const bool updaterOK = !decoded || (!remoteSelected && !*redirect.before) ||
+            publish_project_load_updater_path(remoteSelected ? GG_GetWritePath() : pref.cCustomWriteFolder);
+		if (decoded && updaterOK)
 		{
+            redirect.committed = true;
+            ResetStoryboardListenForKeys();
+            if (remoteSelected || *redirect.before)
+            {
+                extern int g_iRefreshLibraryFoldersAfterDelay;
+                g_iRefreshLibraryFoldersAfterDelay = 10;
+            }
 			//Valid Sig - Cleanup old project.
 			for (int i = 0; i < STORYBOARD_MAXNODES; i++)
 			{
@@ -45299,10 +45880,8 @@ void load_storyboard(char *name)
 
 			// LB: can have a scenario that moves a remote project but project holds the OLD path
 			// so prefer the current one than any held in the old project file
-			char pCurrentPathIsBest[MAX_PATH];
-			strcpy(pCurrentPathIsBest, Storyboard.customprojectfolder);
 			Storyboard = checkproject;
-			strcpy(Storyboard.customprojectfolder, pCurrentPathIsBest);
+			strcpy(Storyboard.customprojectfolder, remoteSelected ? selectedFolder : "");
 
 			bStoryboardFirstRunSetInitPos = false; //Load new thumbs, and reposition new nodes.
 			Storyboard.iChanged = false;
@@ -45338,7 +45917,7 @@ void load_storyboard(char *name)
 		}
 		else
 		{
-			strcpy(cTriggerMessage, "Could not load project, bad signature.");
+			strcpy(cTriggerMessage, updaterOK ? "Could not load project, bad signature." : "Could not update project writable path; previous project retained.");
 			bTriggerMessage = true;
 			// projectfile was already closed before decoding.
 		}
@@ -45350,7 +45929,7 @@ void load_storyboard(char *name)
 	}
 
 	// IG-C3d1d2b: a failed storyboard decode cannot clear the current RPG state.
-	// Full writable-root rollback belongs to the project transition transaction.
+	// The redirect guard restores the previous writable roots on this return.
 	if (!bProjectLoaded)
 	{
 		OutputDebugStringA("IG TEMPLATE SHADOW: storyboard load failed; RPG baseline retained\n");
@@ -45511,8 +46090,11 @@ bool load__storyboard_into_struct(const char *filepath, StoryboardStruct& storyb
 		//PE: None yet. but like: storyboard.project_active = 1
 
 		size_t size = fread(&storyboard, 1, sizeof(storyboard), projectfile);
+        const bool readError = ferror(projectfile) != 0;
 		//Valid pref:
 		fclose(projectfile);
+        if (readError || (storyboard.iStoryboardVersion == STORYBOARDVERSION && size != sizeof(storyboard)))
+            return false;
 		char sig[12] = "Storyboard\0";
 		if (storyboard.sig[0] == 'S' && storyboard.sig[8] == 'r')
 		{
@@ -52463,11 +53045,6 @@ void storyboard_openproject(float preview_size_x, float fNodeWidth, float fNodeH
 				}
 				else
 				{
-					// and in case this was a remote project, restore to writables regular
-					extern void switch_to_regular_projects(void);
-					switch_to_regular_projects();
-
-					//Open
 					load_storyboard((char*)current_project_selected.c_str());
 					iGamePausedNodeID = storyboard_add_missing_nodex(8, preview_size_x, fNodeWidth, fNodeHeight + 20.0, false);
 					iLoadGameNodeID = storyboard_add_missing_nodex(3, preview_size_x, fNodeWidth, fNodeHeight + 20.0, false);
