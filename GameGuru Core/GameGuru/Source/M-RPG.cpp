@@ -32,6 +32,7 @@
 #include "..\..\GameGuru\Imgui\imgui_gg_dx11.h"
 
 // Globals
+extern StoryboardStruct Storyboard;
 std::vector<cstr> g_collectionLabels;
 std::vector<collectionItemType> g_collectionMasterList;
 std::vector<collectionItemType> g_collectionList;
@@ -316,18 +317,49 @@ static void ShadowReset()
     g_shadowDiskAttempted = false;
     g_shadowInitialDefinitions.clear();
 }
-static void ShadowSelectProject(const char* file)
+// IG-C3d1d2b: use the intended writable project path, never a read fallback.
+// GG_GetWritePath is the normal editor write root (not the Files directory).
+// Do not consult the process CWD or create directories to establish identity.
+static std::string ShadowPhysicalFile(const char* file)
 {
-    if (stricmp(g_shadowProjectFile.c_str(), file) != 0)
+    if (!file || !*file) return {};
+    std::string path(file);
+    for (char& ch : path) if (ch == '/') ch = '\\';
+    if (strnicmp(path.c_str(), "projectbank\\", 12) == 0 ||
+        strnicmp(path.c_str(), "Files\\projectbank\\", 18) == 0)
     {
-        ShadowReset();
-        g_shadowProjectFile = file;
-        ShadowLog("project baseline reset");
+        const char* root = GG_GetWritePath();
+        if (!root || !*root) return {};
+        const bool hasFiles = strnicmp(path.c_str(), "Files\\", 6) == 0;
+        std::string prefix(root);
+        for (char& ch : prefix) if (ch == '/') ch = '\\';
+        if (prefix.back() != '\\') prefix += '\\';
+        path = prefix + (hasFiles ? "" : "Files\\") + path;
     }
+    // Reject relative and drive-relative paths, including an uninitialized root.
+    if (!(path.size() >= 3 && path[1] == ':' && path[2] == '\\') &&
+        !(path.size() >= 2 && path[0] == '\\' && path[1] == '\\')) return {};
+    char normalized[MAX_PATH];
+    const DWORD length = GetFullPathNameA(path.c_str(), MAX_PATH, normalized, nullptr);
+    if (!length || length >= MAX_PATH) return {};
+    return normalized;
 }
 static std::string ShadowProjectFile(const char* name)
 {
-    return std::string("projectbank\\") + name + "\\collection - items.ele";
+    if (!name || !*name || strpbrk(name, "\\/:") ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return {};
+    return ShadowPhysicalFile((std::string("projectbank\\") + name + "\\collection - items.ele").c_str());
+}
+static void ShadowSelectProject(const char* file)
+{
+    if (!file || !*file) return;
+    if (stricmp(g_shadowProjectFile.c_str(), file) != 0)
+    {
+        std::string next(file); // allocate before discarding the old baseline
+        ShadowReset();
+        g_shadowProjectFile.swap(next);
+        ShadowLog("project baseline reset owner=" + g_shadowProjectFile);
+    }
 }
 static void ShadowStripReferences(entityeleproftype& p)
 {
@@ -526,6 +558,7 @@ static void ShadowInitializeDisk(const char* name)
     try
     {
         const std::string path = ShadowProjectFile(name);
+        if (path.empty()) { ShadowLog("independent disk skipped; invalid writable project path"); return; }
         ShadowSelectProject(path.c_str());
         if (g_shadowDiskAttempted) return;
         g_shadowDiskAttempted = true;
@@ -534,8 +567,23 @@ static void ShadowInitializeDisk(const char* name)
             if (!item.collectionFields.empty() && !IsPersistentGUIDEmpty(item.definitionGUID))
                 g_shadowInitialDefinitions.insert(PersistentGUIDToString(item.definitionGUID));
         ShadowLog("independent disk begin definitions=" + std::to_string(g_shadowInitialDefinitions.size()));
-        // Use the engine's project-aware file resolver, but only open for read.
-        std::unique_ptr<FILE, decltype(&fclose)> file(GG_fopen((char*)path.c_str(), "rb"), &fclose);
+        // The shadow baseline must not combine a fallback TSV with a local ELE,
+        // or load an ELE from another root. Legacy readers remain unchanged.
+        const std::string tsvPath = path.substr(0, path.size() - 3) + "tsv";
+        char resolvedTSV[MAX_PATH];
+        const int tsvLength = snprintf(resolvedTSV, sizeof(resolvedTSV),
+            "projectbank\\%s\\collection - items.tsv", name);
+        if (tsvLength < 0 || tsvLength >= sizeof(resolvedTSV))
+            throw std::runtime_error("TSV path too long");
+        GG_GetRealPath(resolvedTSV, 0);
+        const DWORD attrs = GetFileAttributesA(tsvPath.c_str());
+        if (stricmp(ShadowPhysicalFile(resolvedTSV).c_str(), tsvPath.c_str()) != 0 ||
+            attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            ShadowLog("independent disk skipped; no TSV at writable owner (fallback definitions unresolved)");
+            return;
+        }
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), &fclose);
         if (!file) { ShadowLog("independent disk unavailable; existing unseeded definitions retained as unresolved"); return; }
         if (fseek(file.get(), 0, SEEK_END) != 0) throw std::runtime_error("seek failed");
         long length = ftell(file.get());
@@ -564,7 +612,18 @@ static void ShadowInitializeDisk(const char* name)
 
 void rpg_shadow_begin_load(const char* file)
 {
-    try { ShadowSelectProject(file); g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = true; }
+    try
+    {
+        g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = false;
+        const std::string path = ShadowPhysicalFile(file);
+        if (path.empty() || g_shadowProjectFile.empty() ||
+            stricmp(g_shadowProjectFile.c_str(), path.c_str()) != 0)
+        {
+            ShadowLog("foreign ELE observation skipped; active baseline retained");
+            return;
+        }
+        g_shadowReading = true;
+    }
     catch (...) { ShadowDisableAfterError(); }
 }
 void rpg_shadow_capture_loaded(int e)
@@ -581,14 +640,22 @@ void rpg_shadow_end_load(bool valid)
 // successful save authorizes membership changes, not profile replacement.
 // Metadata-only publication can retire definitions but never seed a profile.
 static void ShadowObserveCommitted(const char* name, std::vector<entitytype>& records,
-    bool includeELE = true)
+    bool includeELE, const char* publishedTSV, const char* publishedELE)
 {
     try
     {
         if (!name || !*name) return;
         const std::string path = ShadowProjectFile(name);
-        // Save As/export must not evict the active project's baseline. The
-        // actual project transition and physical path identity are 1d2b.
+        // Compare actual publication targets as well as the intended owner.
+        if (path.empty()) { ShadowLog("publication observation skipped; invalid writable project path"); return; }
+        const std::string expectedTSV = path.substr(0, path.size() - 3) + "tsv";
+        if (stricmp(ShadowPhysicalFile(publishedTSV).c_str(), expectedTSV.c_str()) != 0 ||
+            (includeELE && stricmp(ShadowPhysicalFile(publishedELE).c_str(), path.c_str()) != 0))
+        {
+            ShadowLog("publication outside writable owner ignored; active baseline retained");
+            return;
+        }
+        // A foreign publication cannot select or evict the current baseline.
         if (!g_shadowProjectFile.empty() && stricmp(g_shadowProjectFile.c_str(), path.c_str()) != 0)
         {
             ShadowLog("foreign publication ignored; active baseline retained");
@@ -596,7 +663,7 @@ static void ShadowObserveCommitted(const char* name, std::vector<entitytype>& re
         }
         if (g_shadowProjectFile.empty())
         {
-            if (!includeELE) return; // no physical baseline to select yet
+            if (!includeELE || stricmp(Storyboard.gamename, name) != 0) return;
             ShadowSelectProject(path.c_str());
         }
         std::set<std::string> committed;
@@ -651,7 +718,13 @@ void rpg_shadow_compare_live(const char* name)
     if (!name || !*name) return;
     try
     {
-        ShadowSelectProject(ShadowProjectFile(name).c_str());
+        const std::string path = ShadowProjectFile(name);
+        if (path.empty() || g_shadowProjectFile.empty() ||
+            stricmp(g_shadowProjectFile.c_str(), path.c_str()) != 0)
+        {
+            ShadowLog("foreign live comparison skipped; active baseline retained");
+            return;
+        }
         size_t compared = 0, missing = 0;
         for (auto& item : g_collectionList)
         {
@@ -1457,7 +1530,8 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
         if (bIncludeELEFile) DeleteFileA(eleStage.c_str());
         return false;
     }
-    ShadowObserveCommitted(name, records, bIncludeELEFile);
+    ShadowObserveCommitted(name, records, bIncludeELEFile, collectionfilename,
+        bIncludeELEFile ? collectionELEfilename : nullptr);
     OutputDebugStringA(bIncludeELEFile ? "IG COLLECTION SAVE: TSV and ELE committed\n" :
         "IG COLLECTION SAVE: TSV committed (metadata-only save)\n");
     timestampactivity(0, "DONE saving collection - items");
@@ -1547,6 +1621,15 @@ void rpg_save_pending_collection_edits(char* name)
 {
     if (!g_bChangedGameCollectionList || !name || !*name || g_collectionLabels.empty()) return;
     if (GetTickCount64() < g_collectionRetryAfter) return;
+    // Do not publish pending edits belonging to another physical project.
+    const std::string path = ShadowProjectFile(name);
+    if (path.empty() || (!g_shadowProjectFile.empty() &&
+        stricmp(g_shadowProjectFile.c_str(), path.c_str()) != 0))
+    {
+        g_collectionRetryAfter = GetTickCount64() + 5000;
+        ShadowLog("pending collection save deferred; writable owner mismatch");
+        return;
+    }
     refresh_rpg_parents_of_items();
     if (save_rpg_system(name, true))
     {

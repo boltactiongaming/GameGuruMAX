@@ -45060,12 +45060,12 @@ void load_storyboard(char *name)
 		bUpgradeAndBackupOldProject = true;
 
 		bool load__storyboard_into_struct(const char*, StoryboardStruct&);
-		load__storyboard_into_struct(project, checkproject);
+		const bool bStoryboardDecoded = load__storyboard_into_struct(project, checkproject);
 
 		bUpgradeAndBackupOldProject = false;
 
 		char sig[12] = "Storyboard\0";
-		if (checkproject.sig[0] == 'S' && checkproject.sig[8] == 'r')
+		if (bStoryboardDecoded && checkproject.sig[0] == 'S' && checkproject.sig[8] == 'r')
 		{
 			//Valid Sig - Cleanup old project.
 			for (int i = 0; i < STORYBOARD_MAXNODES; i++)
@@ -45125,13 +45125,21 @@ void load_storyboard(char *name)
 		{
 			strcpy(cTriggerMessage, "Could not load project, bad signature.");
 			bTriggerMessage = true;
-			fclose(projectfile);
+			// projectfile was already closed before decoding.
 		}
 	}
 	else
 	{
 		strcpy(cTriggerMessage, "Could not find project.");
 		bTriggerMessage = true;
+	}
+
+	// IG-C3d1d2b: a failed storyboard decode cannot clear the current RPG state.
+	// Full writable-root rollback belongs to the project transition transaction.
+	if (!bProjectLoaded)
+	{
+		OutputDebugStringA("IG TEMPLATE SHADOW: storyboard load failed; RPG baseline retained\n");
+		return;
 	}
 
 	// Reset all node and image IDs to default - they don't need their state retained by saving, and under some circumstances when loading them, they can be duplicated, causing problems with selecting nodes and images.
