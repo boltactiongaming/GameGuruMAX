@@ -27738,6 +27738,9 @@ void DisplayFPEGeneral(bool readonly, int entid, entityeleproftype *edit_gridele
 
 			if (bHaveProjectGlobalObject && iCollectionItemIndex >= 0)
 			{
+                // Collectable items expose the same action in Collectable Settings.
+                if (!bRubberbandActive && edit_grideleprof == &t.entityelement[elementID].eleprof && !edit_grideleprof->iscollectable)
+                    rpg_draw_custom_collection_defaults(iCollectionItemIndex, elementID);
 				//PE: Delete Project Global Object
 				float but_gadget_size = ImGui::GetFontSize() * 12.0;
 				float w = ImGui::GetWindowContentRegionWidth() - 10.0;
@@ -44105,7 +44108,11 @@ static bool save_storyboard_as_remote_transition(const char* name, const char* f
     ProjectLoadRedirectGuard redirect;
     const bool fromRemote = *redirect.before != 0;
     const bool toRemote = folderDraft && *folderDraft;
-    const auto reject = [&](const char* message) { strcpy(SaveProjectAsError, message); return false; };
+    const auto reject = [&](const char* message) {
+        strcpy(SaveProjectAsError, message);
+        OutputDebugStringA("IG SAVE AS: "); OutputDebugStringA(message); OutputDebugStringA("\n");
+        return false;
+    };
     if (!name || !*name || strlen(name) >= sizeof(Storyboard.gamename) ||
         strpbrk(name, "\\/:*?\"<>|") || name[strlen(name)-1] == '.' || name[strlen(name)-1] == ' ' ||
         stricmp(name, Storyboard.gamename) == 0)
@@ -44307,11 +44314,11 @@ int save_create_storyboard_project(void)
 		//Ask to save as.
 
 		ImGui::OpenPopup("Save As#Storyboard");
-		ImGui::SetNextWindowSize(ImVec2(0, 532), ImGuiCond_Once);
+		ImGui::SetNextWindowSize(ImVec2(0, *SaveProjectAsError ? 640.0f : 532.0f), ImGuiCond_Always);
 		static int popwinheight = 0;
 		if (popwinheight > 800 || iSkibFramesBeforeLaunch > 0)
 		{
-			ImGui::SetNextWindowSize(ImVec2(0, 532), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(0, *SaveProjectAsError ? 640.0f : 532.0f), ImGuiCond_Always);
 		}
 		ImGui::SetNextWindowPosCenter(ImGuiCond_Always);
 		bool bSaveAsWindow = true;
@@ -44377,11 +44384,7 @@ int save_create_storyboard_project(void)
 			ImGui::Text("");
 
 
-			if (strlen(SaveProjectAsError) > 0)
-			{
-				ImGui::Text(SaveProjectAsError);
-				ImGui::Text("");
-			}
+            // Error is drawn below the action buttons, including the same frame as rejection.
 			if (bTriggerSaveAsAfterNewLevel)
 			{
 				ImGui::SetWindowFontScale(1.4);
@@ -44609,6 +44612,11 @@ int save_create_storyboard_project(void)
 					iRet = 2;
 				}
 			}
+            if (iRet == 0 && *SaveProjectAsError)
+            {
+                ImGui::SetWindowFontScale(1.0);
+                ImGui::TextWrapped("%s", SaveProjectAsError);
+            }
 			ImGui::SetWindowFontScale(1.0);
 			ImGui::Text("");
 

@@ -41,9 +41,10 @@ std::vector<cstr> g_collectionQuestLabels;
 std::vector<collectionQuestType> g_collectionQuestMasterList;
 std::vector<collectionQuestType> g_collectionQuestList;
 
-// IG-C3d1b: observational only. A cache entry owns a configuration copy,
+// IG-C3d1b began as observation only. A cache entry owns a configuration copy,
 // not an entity slot, bank ID, world transform or instance identity.
-// Nothing reads this cache to make gameplay or serialization decisions.
+// IG-C3d1d2c: the committed serialized bytes are authoritative for collection saves.
+// Gameplay spawning still uses the legacy path until 3d.2.
 // IG-C3d1c: current-format read-only observation. ELE stores level-local bank
 // numbers, NOT asset paths or definition GUIDs. Match only unique TSV titles;
 // the resulting provenance is deliberately not certified for gameplay use.
@@ -297,6 +298,9 @@ static std::set<std::string> g_shadowAmbiguous;
 static std::string g_shadowProjectFile;
 static bool g_shadowReading = false;
 static bool g_shadowDiskAttempted = false;
+// Only a missing ELE or a recognized older version can bootstrap from legacy
+// live sources. A damaged/unmatched current-format record is not a new default.
+static bool g_shadowLegacyBootstrap = false;
 // Existing definitions that could not be resolved from the disk baseline must
 // not quietly acquire a map-dependent baseline later in the same session.
 static std::set<std::string> g_shadowInitialDefinitions;
@@ -316,6 +320,7 @@ static void ShadowReset()
     g_shadowProjectFile.clear();
     g_shadowReading = false;
     g_shadowDiskAttempted = false;
+    g_shadowLegacyBootstrap = false;
     g_shadowInitialDefinitions.clear();
 }
 // IG-C3d1d2b: use the intended writable project path, never a read fallback.
@@ -577,6 +582,10 @@ static void ShadowInitializeDisk(const char* name)
         if (tsvLength < 0 || tsvLength >= sizeof(resolvedTSV))
             throw std::runtime_error("TSV path too long");
         GG_GetRealPath(resolvedTSV, 0);
+        const DWORD eleAttrs = GetFileAttributesA(path.c_str());
+        const DWORD eleError = eleAttrs == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+        g_shadowLegacyBootstrap = eleAttrs == INVALID_FILE_ATTRIBUTES &&
+            (eleError == ERROR_FILE_NOT_FOUND || eleError == ERROR_PATH_NOT_FOUND);
         const DWORD attrs = GetFileAttributesA(tsvPath.c_str());
         if (stricmp(ShadowPhysicalFile(resolvedTSV).c_str(), tsvPath.c_str()) != 0 ||
             attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
@@ -594,6 +603,15 @@ static void ShadowInitializeDisk(const char* name)
         if (fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size() || ferror(file.get()))
             throw std::runtime_error("short ELE read");
         if (fgetc(file.get()) != EOF || ferror(file.get())) throw std::runtime_error("ELE changed while reading");
+        g_shadowLegacyBootstrap = false;
+        int version = 0;
+        memcpy(&version, bytes.data(), sizeof(version));
+        if (version >= 101 && version < 342)
+        {
+            g_shadowLegacyBootstrap = true;
+            ShadowLog("legacy ELE version; validated live sources may initialize current-format defaults");
+            return;
+        }
         ShadowSeedDiskBytes(bytes);
     }
     catch (const std::exception& error)
@@ -637,80 +655,37 @@ void rpg_shadow_end_load(bool valid)
     try { if (g_shadowReading) ShadowFinish(valid, "disk load"); }
     catch (...) { ShadowDisableAfterError(); }
 }
-// Called only after the TSV (and, if requested, ELE) was published. A
-// successful save authorizes membership changes, not profile replacement.
-// Metadata-only publication can retire definitions but never seed a profile.
-static void ShadowObserveCommitted(const char* name, std::vector<entitytype>& records,
-    bool includeELE, const char* publishedTSV, const char* publishedELE)
+// Metadata-only publication can retire a definition but cannot seed or
+// replace a physical template. Full publication uses the prepared byte map.
+static void ShadowObserveMetadataCommitted(const char* name, const char* publishedTSV)
 {
     try
     {
-        if (!name || !*name) return;
         const std::string path = ShadowProjectFile(name);
-        // Compare actual publication targets as well as the intended owner.
-        if (path.empty()) { ShadowLog("publication observation skipped; invalid writable project path"); return; }
-        const std::string expectedTSV = path.substr(0, path.size() - 3) + "tsv";
-        if (stricmp(ShadowPhysicalFile(publishedTSV).c_str(), expectedTSV.c_str()) != 0 ||
-            (includeELE && stricmp(ShadowPhysicalFile(publishedELE).c_str(), path.c_str()) != 0))
-        {
-            ShadowLog("publication outside writable owner ignored; active baseline retained");
+        if (path.empty() || g_shadowProjectFile.empty() ||
+            stricmp(g_shadowProjectFile.c_str(), path.c_str()) != 0 ||
+            stricmp(ShadowPhysicalFile(publishedTSV).c_str(),
+                (path.substr(0, path.size() - 3) + "tsv").c_str()) != 0)
             return;
-        }
-        // A foreign publication cannot select or evict the current baseline.
-        if (!g_shadowProjectFile.empty() && stricmp(g_shadowProjectFile.c_str(), path.c_str()) != 0)
-        {
-            ShadowLog("foreign publication ignored; active baseline retained");
-            return;
-        }
-        if (g_shadowProjectFile.empty())
-        {
-            if (!includeELE || stricmp(Storyboard.gamename, name) != 0) return;
-            ShadowSelectProject(path.c_str());
-        }
         std::set<std::string> committed;
         for (auto& item : g_collectionList)
             if (!item.collectionFields.empty() && !IsPersistentGUIDEmpty(item.definitionGUID))
                 committed.insert(PersistentGUIDToString(item.definitionGUID));
-
-        g_shadowPending.clear(); g_shadowAmbiguous.clear();
-        if (includeELE)
-            for (size_t i = 1; i < records.size(); ++i)
-                ShadowStage(records[i], "first successful collection save");
-
-        // Prepare all comparisons/log messages before mutating membership.
-        // Transfer already allocated map nodes: no profile copies or new
-        // allocations during publication of the staged cache changes.
-        size_t seeded = 0, retired = 0;
-        for (auto& row : g_shadowPending)
-        {
-            auto found = g_shadowTemplates.find(row.first);
-            if (found != g_shadowTemplates.end())
-                ShadowReport(row.first, found->second, row.second, "committed save");
-            else
-            {
-                ShadowLog("seed " + row.first + " [" + row.second.title + "] from " + row.second.provenance);
-                ++seeded;
-            }
-        }
-        for (auto& row : g_shadowTemplates)
-            if (!committed.count(row.first))
-            {
-                ShadowLog("retire " + row.first + " [" + row.second.title + "] after committed definition removal");
-                ++retired;
-            }
+        size_t retired = 0;
         for (auto it = g_shadowTemplates.begin(); it != g_shadowTemplates.end(); )
-            if (!committed.count(it->first)) it = g_shadowTemplates.erase(it); else ++it;
-        // An unresolved definition also has a lifecycle. Deleting it removes
-        // its quarantine entry; other unresolved definitions stay quarantined.
+        {
+            if (!committed.count(it->first))
+            {
+                ShadowLog("retire " + it->first + " [" + it->second.title + "] after committed definition removal");
+                it = g_shadowTemplates.erase(it); ++retired;
+            }
+            else ++it;
+        }
         for (auto it = g_shadowInitialDefinitions.begin(); it != g_shadowInitialDefinitions.end(); )
             if (!committed.count(*it)) it = g_shadowInitialDefinitions.erase(it); else ++it;
-        g_shadowTemplates.merge(g_shadowPending); // existing keys are not overwritten
-        g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = false;
-        ShadowLog("committed save cached=" + std::to_string(g_shadowTemplates.size()));
         ShadowLog("lifecycle committed definitions=" + std::to_string(committed.size()) +
-            " seeded=" + std::to_string(seeded) + " retired=" + std::to_string(retired) +
-            " cached=" + std::to_string(g_shadowTemplates.size()) +
-            (includeELE ? " (TSV+ELE)" : " (TSV only)"));
+            " seeded=0 retired=" + std::to_string(retired) +
+            " cached=" + std::to_string(g_shadowTemplates.size()) + " (TSV only)");
     }
     catch (...) { ShadowDisableAfterError(); }
 }
@@ -1368,66 +1343,218 @@ static bool CollectionSaveError(const char* reason, const char* title = nullptr)
     return false;
 }
 
-static bool BuildCollectionELERecords(std::vector<entitytype>& records)
+// A full save is assembled in TSV order from immutable committed records and
+// only the live records that actually need encoding. No live bank/slot is
+// required for a committed physical definition (the loader resolves by title).
+struct CollectionELEWriteRow
+{
+    std::string key, title;
+    const std::vector<unsigned char>* preserved = nullptr;
+    bool physical = false;
+    bool explicitUpdate = false;
+};
+
+static bool ValidateCommittedCollectionBindings()
+{
+    for (auto& item : g_collectionList)
+    {
+        if (item.collectionFields.empty()) continue;
+        auto cached = g_shadowTemplates.find(PersistentGUIDToString(item.definitionGUID));
+        if (cached == g_shadowTemplates.end()) continue;
+        if (item.collectionFields.size() < 2 ||
+            stricmp(item.collectionFields[0].Get(), cached->second.title.c_str()) != 0 ||
+            stricmp(item.collectionFields[1].Get(), cached->second.assetPath.c_str()) != 0)
+            return CollectionSaveError("committed definition title or asset changed; recreate the definition explicitly",
+                item.collectionFields[0].Get());
+        for (auto& other : g_collectionList)
+            if (&other != &item && !other.collectionFields.empty() &&
+                stricmp(item.collectionFields[0].Get(), other.collectionFields[0].Get()) == 0)
+                return CollectionSaveError("ambiguous committed template title", item.collectionFields[0].Get());
+    }
+    return true;
+}
+
+static bool BuildCollectionELERecords(std::vector<entitytype>& records,
+    std::vector<CollectionELEWriteRow>& plan, int updateRow, int updateEntity)
 {
     records.clear();
     records.resize(1); // ELE indices are one-based; slot zero is never written.
+    plan.clear();
     std::vector<int> usedSources;
-    for (auto& item : g_collectionList)
+    bool foundUpdate = false;
+    for (size_t row = 0; row < g_collectionList.size(); ++row)
     {
-        if (item.collectionFields.empty()) continue; // same filtering as TSV
+        auto& item = g_collectionList[row];
+        if (item.collectionFields.empty()) continue;
         const char* title = item.collectionFields[0].Get();
         if (!*title || item.collectionFields.size() < 2)
             return CollectionSaveError("invalid title or profile field", title);
         const char* profile = item.collectionFields[1].Get();
         const bool metadataOnlyProfile = stricmp(profile, "none") == 0;
-        const bool legacyProfile = metadataOnlyProfile || !*profile ||
-            stricmp(profile, "default") == 0;
-        const int e = item.iEntityElementE;
-        bool valid = e > 0 && e <= g.entityelementlist &&
-            e < t.entityelement.size();
+        const bool legacyProfile = metadataOnlyProfile || !*profile || stricmp(profile, "default") == 0;
+        const bool update = updateRow >= 0 && row == static_cast<size_t>(updateRow);
+        CollectionELEWriteRow entry;
+        entry.key = PersistentGUIDToString(item.definitionGUID);
+        entry.title = title;
+        entry.physical = !legacyProfile;
+        entry.explicitUpdate = update;
+        if (update && legacyProfile)
+            return CollectionSaveError("custom defaults require an explicit physical asset", title);
+        auto cached = g_shadowTemplates.find(entry.key);
+        // A uniquely resolved definition is required, even when there is no
+        // live entity to inspect. Preserve exact bytes, including non-audit fields.
+        int matchingTitles = 0;
+        for (auto& other : g_collectionList)
+            if (!other.collectionFields.empty() && stricmp(other.collectionFields[0].Get(), title) == 0)
+                ++matchingTitles;
+        if (!legacyProfile && matchingTitles != 1)
+            return CollectionSaveError("ambiguous template title; previous files retained", title);
+        if (!update && cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty())
+        {
+            entry.preserved = &cached->second.serializedRecord;
+            plan.push_back(std::move(entry));
+            continue;
+        }
+        if (!legacyProfile && !update && g_shadowInitialDefinitions.count(entry.key) &&
+            !g_shadowLegacyBootstrap)
+            return CollectionSaveError("unresolved committed physical template; apply custom defaults to repair", title);
+        const int e = update ? updateEntity : item.iEntityElementE;
+        bool valid = e > 0 && e <= g.entityelementlist && e < t.entityelement.size();
         if (valid)
         {
-            const auto& source = t.entityelement[e];
+            auto& source = t.entityelement[e];
             const int bank = source.bankindex;
             valid = source.maintype != 0 && bank > 0 && bank <= g.entidmaster &&
                 bank < t.entitybank_s.size() && bank < t.entityprofile.size() &&
-                stricmp(t.entityelement[e].eleprof.name_s.Get(), title) == 0;
+                stricmp(source.eleprof.name_s.Get(), title) == 0;
             if (valid)
             {
-                // Explicit asset path survives bank compaction; a stale numerical
-                // bank reference alone must not invalidate that verified source.
-                if (!legacyProfile)
-                    valid = stricmp(t.entitybank_s[bank].Get(), profile) == 0;
-                else if (item.iEntityID > 0)
-                    valid = item.iEntityID == bank;
+                if (!legacyProfile) valid = stricmp(t.entitybank_s[bank].Get(), profile) == 0;
+                else if (item.iEntityID > 0) valid = item.iEntityID == bank;
             }
+            // Explicit selection is verified independently of the mutable collection slot.
+            if (valid && update)
+                valid = !IsPersistentGUIDEmpty(source.persistentGUID) && source.staticflag == 0 &&
+                    ShadowDefinition(source) == &item;
         }
         if (!valid)
         {
-            // Stock metadata-only items and weapons held by NPCs use profile=None.
-            // They may have no entity, or refer to the holder, not a pickup model.
-            if (metadataOnlyProfile)
+            if (metadataOnlyProfile && !update)
             {
                 OutputDebugStringA("IG COLLECTION SAVE: skipped metadata-only definition\n");
                 continue;
             }
             return CollectionSaveError("missing or invalid physical template; previous files retained", title);
         }
-        int matchingTitles = 0;
-        for (auto& other : g_collectionList)
-            if (!other.collectionFields.empty() &&
-                stricmp(other.collectionFields[0].Get(), title) == 0)
-                ++matchingTitles;
         if (matchingTitles != 1)
             return CollectionSaveError("ambiguous template title; previous files retained", title);
         for (int used : usedSources)
-            if (used == e)
-                return CollectionSaveError("duplicate template source; previous files retained", title);
+            if (used == e) return CollectionSaveError("duplicate template source; previous files retained", title);
         usedSources.push_back(e);
         records.push_back(t.entityelement[e]);
+        // Snapshot only; never alter the selected entity. Collection identity
+        // is stored in TSV and the collection writer excludes instance GUIDs.
+        if (update)
+        {
+            auto& copy = records.back();
+            ShadowStripReferences(copy.eleprof);
+            copy.creationOfGroupID = 0;
+            foundUpdate = true;
+        }
+        plan.push_back(std::move(entry));
     }
-    return true;
+    return updateRow < 0 || foundUpdate;
+}
+
+static std::vector<unsigned char> ReadCollectionStageBytes(const char* path)
+{
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path, "rb"), &fclose);
+    if (!file || fseek(file.get(), 0, SEEK_END) != 0) throw std::runtime_error("cannot read staged ELE");
+    const long length = ftell(file.get());
+    if (length < 8 || length > 64L * 1024 * 1024 || fseek(file.get(), 0, SEEK_SET) != 0)
+        throw std::runtime_error("invalid staged ELE length");
+    std::vector<unsigned char> bytes(static_cast<size_t>(length));
+    if (fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size() || ferror(file.get()) ||
+        fgetc(file.get()) != EOF || ferror(file.get())) throw std::runtime_error("short/changed staged ELE");
+    return bytes;
+}
+
+// The existing checked writer encodes the selected/new/legacy rows. Merge
+// those complete v342 records with committed bytes and validate the final file
+// BEFORE the existing paired publisher touches either destination.
+static bool AssembleCollectionELE(const char* stage, std::vector<entitytype>& records,
+    const std::vector<CollectionELEWriteRow>& plan, ShadowTemplateMap& prepared)
+{
+    try
+    {
+        std::vector<unsigned char> generated;
+        std::vector<ShadowDiskRecord> decoded;
+        if (records.size() > 1)
+        {
+            if (!entity_writecollectionelementsdata(stage, records)) return false;
+            generated = ReadCollectionStageBytes(stage);
+            decoded = DecodeShadowELE342(generated);
+            if (decoded.size() != records.size() - 1) return false;
+        }
+        if (plan.size() > 100000) return false;
+        const int header[2] = {342, static_cast<int>(plan.size())};
+        const auto* headerBytes = reinterpret_cast<const unsigned char*>(header);
+        std::vector<unsigned char> assembled(headerBytes, headerBytes + sizeof(header));
+        size_t next = 0;
+        for (const auto& row : plan)
+        {
+            const unsigned char* first;
+            size_t size;
+            if (row.preserved)
+            {
+                first = row.preserved->data(); size = row.preserved->size();
+            }
+            else
+            {
+                if (next >= decoded.size()) return false;
+                const auto& rec = decoded[next++];
+                if (stricmp(rec.name_s.c_str(), row.title.c_str()) != 0) return false;
+                first = generated.data() + rec.begin; size = rec.end - rec.begin;
+            }
+            if (size > 64u * 1024 * 1024 - assembled.size()) return false;
+            assembled.insert(assembled.end(), first, first + size);
+        }
+        if (next != decoded.size()) return false;
+        auto finalRecords = DecodeShadowELE342(assembled);
+        if (finalRecords.size() != plan.size()) return false;
+        for (size_t i = 0; i < plan.size(); ++i)
+        {
+            const auto& row = plan[i]; const auto& rec = finalRecords[i];
+            if (stricmp(row.title.c_str(), rec.name_s.c_str()) != 0) return false;
+            if (!row.physical) continue;
+            auto* item = ShadowDiskDefinition(rec);
+            if (!item || PersistentGUIDToString(item->definitionGUID) != row.key) return false;
+            ShadowCollectionTemplate entry;
+            entry.title = item->collectionFields[0].Get();
+            entry.assetPath = item->collectionFields[1].Get();
+            entry.audit = rec;
+            entry.serializedRecord.assign(assembled.begin() + rec.begin, assembled.begin() + rec.end);
+            entry.provenance = row.explicitUpdate ? "explicit custom defaults" :
+                (row.preserved ? "retained committed ELE" : "first successful collection save");
+            if (!prepared.emplace(row.key, std::move(entry)).second) return false;
+        }
+        // No allocations or decoding remain after the paired publication.
+        HANDLE file = CreateFileA(stage, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        bool ok = WriteFile(file, assembled.data(), static_cast<DWORD>(assembled.size()), &written, NULL) != FALSE &&
+            written == assembled.size();
+        if (ok && !FlushFileBuffers(file)) ok = false;
+        if (!CloseHandle(file)) ok = false;
+        return ok;
+    }
+    catch (const std::exception& error)
+    {
+        OutputDebugStringA("IG COLLECTION SAVE: staging rejected: ");
+        OutputDebugStringA(error.what()); OutputDebugStringA("\n");
+        return false;
+    }
+    catch (...) { return false; }
 }
 
 // Stage both files first. If replacing the TSV fails after publishing the ELE,
@@ -1473,14 +1600,41 @@ static bool PublishCollectionFiles(const char* tsvPath, const char* tsvStage,
     return true;
 }
 
-bool save_rpg_system_items(char* name, bool bIncludeELEFile)
+static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
+    int updateRow = -1, int updateEntity = 0)
 {
-    if (g_collectionLabels.empty()) return true;
+    if (!name || !*name) return false;
+    if (g_collectionLabels.empty()) return updateRow < 0;
     if (!ValidateItemCollectionForSave()) return false;
-
+    std::string owner = ShadowProjectFile(name);
+    const bool activeOwner = !owner.empty() &&
+        (g_shadowProjectFile.empty() ? stricmp(Storyboard.gamename, name) == 0 :
+         stricmp(g_shadowProjectFile.c_str(), owner.c_str()) == 0);
+    if ((!activeOwner || g_shadowReading) && bIncludeELEFile)
+        return CollectionSaveError("full collection save rejected: writable project owner mismatch");
+    if (activeOwner && !ValidateCommittedCollectionBindings()) return false;
+    // Do not publish a new physical GUID in TSV alone: an older retired ELE
+    // row with the same title could otherwise seed the wrong GUID after restart.
+    if (activeOwner && !bIncludeELEFile && !g_shadowProjectFile.empty())
+    {
+        for (auto& item : g_collectionList)
+        {
+            if (item.collectionFields.size() < 2) continue;
+            const char* profile = item.collectionFields[1].Get();
+            if (!*profile || stricmp(profile, "none") == 0 || stricmp(profile, "default") == 0) continue;
+            const auto key = PersistentGUIDToString(item.definitionGUID);
+            if (!g_shadowTemplates.count(key) && !g_shadowInitialDefinitions.count(key))
+                return CollectionSaveError("new physical definition requires a paired collection save", item.collectionFields[0].Get());
+        }
+    }
+    if (updateRow >= 0 && (!bIncludeELEFile || !activeOwner || g_shadowReading ||
+        Storyboard.project_readonly != 0 || updateRow >= g_collectionList.size()))
+        return CollectionSaveError("custom defaults require the active writable project");
     // Preflight before opening or replacing either destination file.
     std::vector<entitytype> records;
-    if (bIncludeELEFile && !BuildCollectionELERecords(records)) return false;
+    std::vector<CollectionELEWriteRow> plan;
+    ShadowTemplateMap prepared;
+    if (bIncludeELEFile && !BuildCollectionELERecords(records, plan, updateRow, updateEntity)) return false;
 
     char collectionfilename[MAX_PATH];
     int pathLength = snprintf(collectionfilename, sizeof(collectionfilename),
@@ -1488,7 +1642,11 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
     if (pathLength < 0 || pathLength >= sizeof(collectionfilename))
         return CollectionSaveError("collection TSV path too long");
     GG_GetRealPath(collectionfilename, 1);
+    if (activeOwner && stricmp(ShadowPhysicalFile(collectionfilename).c_str(),
+        (owner.substr(0, owner.size() - 3) + "tsv").c_str()) != 0)
+        return CollectionSaveError("collection TSV target differs from writable owner");
     std::string tempFilename = std::string(collectionfilename) + ".tmp";
+    if (tempFilename.size() >= MAX_PATH) return CollectionSaveError("collection TSV staging path too long");
 
     char collectionELEfilename[MAX_PATH];
     std::string eleStage;
@@ -1499,10 +1657,14 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
         if (pathLength < 0 || pathLength >= sizeof(collectionELEfilename))
             return CollectionSaveError("collection ELE path too long");
         GG_GetRealPath(collectionELEfilename, 1);
+        if (stricmp(ShadowPhysicalFile(collectionELEfilename).c_str(), owner.c_str()) != 0)
+            return CollectionSaveError("collection ELE target differs from writable owner");
         eleStage = std::string(collectionELEfilename) + ".ig-stage";
+        if (eleStage.size() >= MAX_PATH || strlen(collectionELEfilename) + strlen(".ig-rollback") >= MAX_PATH)
+            return CollectionSaveError("collection ELE staging path too long");
     }
     timestampactivity(0, "saving collection - items.tsv (staged)");
-    FILE* collectionFile = GG_fopen((char*)tempFilename.c_str(), "w");
+    FILE* collectionFile = fopen(tempFilename.c_str(), "w");
     if (!collectionFile) return CollectionSaveError("unable to open temporary TSV");
     bool writeSuccess = WriteItemCollectionTSV(collectionFile);
     if (fflush(collectionFile) != 0) writeSuccess = false;
@@ -1515,7 +1677,7 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
     if (bIncludeELEFile)
     {
         timestampactivity(0, "saving collection - items.ele (staged)");
-        if (!entity_writecollectionelementsdata(eleStage.c_str(), records))
+        if (!AssembleCollectionELE(eleStage.c_str(), records, plan, prepared))
         {
             DeleteFileA(tempFilename.c_str());
             DeleteFileA(eleStage.c_str());
@@ -1531,12 +1693,105 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
         if (bIncludeELEFile) DeleteFileA(eleStage.c_str());
         return false;
     }
-    ShadowObserveCommitted(name, records, bIncludeELEFile, collectionfilename,
-        bIncludeELEFile ? collectionELEfilename : nullptr);
+    if (bIncludeELEFile)
+    {
+        // All entries (including original serialized bytes) were prepared and
+        // validated before publication. Swap, never re-observe mutable entities.
+        const size_t previous = g_shadowTemplates.size();
+        size_t retained = 0, seeded = 0, updated = 0, retired = 0;
+        for (const auto& row : plan)
+        {
+            if (!row.physical) continue;
+            if (row.explicitUpdate) ++updated;
+            else if (row.preserved) ++retained;
+            else ++seeded;
+        }
+        for (const auto& row : g_shadowTemplates)
+            if (!prepared.count(row.first)) ++retired;
+        g_shadowTemplates.swap(prepared);
+        if (g_shadowProjectFile.empty()) g_shadowProjectFile.swap(owner);
+        g_shadowPending.clear(); g_shadowAmbiguous.clear();
+        g_shadowLegacyBootstrap = false;
+        for (auto it = g_shadowInitialDefinitions.begin(); it != g_shadowInitialDefinitions.end(); )
+        {
+            bool present = false;
+            for (const auto& row : plan) if (row.key == *it) { present = true; break; }
+            if (!present) it = g_shadowInitialDefinitions.erase(it); else ++it;
+        }
+        char message[256];
+        snprintf(message, sizeof(message),
+            "IG COLLECTION DEFAULTS: committed retained=%zu seeded=%zu updated=%zu retired=%zu cached=%zu (previous=%zu)\n",
+            retained, seeded, updated, retired, g_shadowTemplates.size(), previous);
+        OutputDebugStringA(message);
+        for (const auto& row : plan)
+        {
+            if (!row.explicitUpdate) continue;
+            auto saved = g_shadowTemplates.find(row.key);
+            if (saved == g_shadowTemplates.end()) continue;
+            snprintf(message, sizeof(message),
+                "IG COLLECTION DEFAULTS: explicit update guid=%s strength=%d physics=%d global=%d\n",
+                row.key.c_str(), saved->second.audit.strength, saved->second.audit.physics,
+                saved->second.audit.isProjectGlobal);
+            OutputDebugStringA(message);
+        }
+    }
+    else ShadowObserveMetadataCommitted(name, collectionfilename);
     OutputDebugStringA(bIncludeELEFile ? "IG COLLECTION SAVE: TSV and ELE committed\n" :
         "IG COLLECTION SAVE: TSV committed (metadata-only save)\n");
     timestampactivity(0, "DONE saving collection - items");
     return true;
+}
+
+bool save_rpg_system_items(char* name, bool bIncludeELEFile)
+{
+    try { return SaveCollectionItemsInternal(name, bIncludeELEFile); }
+    catch (...) { return CollectionSaveError("collection save exception; inspect diagnostics"); }
+}
+
+// One-shot, synchronous authoring action. No selection index survives this
+// call. On rejection the old committed defaults and live entity stay intact.
+void rpg_draw_custom_collection_defaults(int row, int e)
+{
+    if (row < 0 || row >= g_collectionList.size() || e <= 0 || e > g.entityelementlist ||
+        e >= t.entityelement.size() || Storyboard.project_readonly != 0 || !*Storyboard.gamename)
+        return;
+    auto& item = g_collectionList[row];
+    auto& source = t.entityelement[e];
+    if (source.staticflag != 0 || IsPersistentGUIDEmpty(source.persistentGUID) ||
+        ShadowDefinition(source) != &item) return;
+    const std::string owner = ShadowProjectFile(Storyboard.gamename);
+    if (owner.empty() || g_shadowProjectFile.empty() ||
+        stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0) return;
+    const std::string selection = owner + "|" + PersistentGUIDToString(item.definitionGUID) +
+        "|" + PersistentGUIDToString(source.persistentGUID);
+    // State is scoped by project, definition and entity identity, not by a
+    // potentially recycled numeric entity slot. Apply is always a separate click.
+    static std::string lastSelection;
+    static bool armed = false;
+    static int result = 0;
+    if (selection != lastSelection)
+    {
+        lastSelection = selection;
+        armed = false; result = 0;
+    }
+    ImGui::PushID(selection.c_str());
+    if (ImGui::Checkbox("Use custom collection defaults", &armed)) result = 0;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this object's current settings as the collection defaults. Other placed objects are not changed.");
+    if (armed)
+    {
+        ImGui::TextWrapped("Apply this object's settings to the collection definition. This is a one-time update, not a link to this object.");
+        if (ImGui::StyleButton("Apply selected object's settings"))
+        {
+            bool ok = false;
+            try { ok = SaveCollectionItemsInternal(Storyboard.gamename, true, row, e); }
+            catch (...) { CollectionSaveError("custom defaults staging exception"); }
+            result = ok ? 1 : -1;
+            if (ok) armed = false;
+        }
+    }
+    if (result == 1) ImGui::TextWrapped("Custom collection defaults saved.");
+    if (result == -1) ImGui::TextWrapped("Could not save custom defaults. Previous defaults retained; see diagnostics and retry.");
+    ImGui::PopID();
 }
 
 // Shared quest text writer: same TSV layout, without the fixed-size line buffer.

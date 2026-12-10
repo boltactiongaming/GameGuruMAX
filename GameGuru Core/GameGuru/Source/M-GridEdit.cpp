@@ -8154,6 +8154,10 @@ void mapeditorexecutable_loop(void)
 									}
 									ImGui::Indent(-10);
 
+                                    // Explicit collection authoring is separate from metadata edits.
+                                    if (iCollectableSettingsMode == 1 && !bRubberbandActive)
+                                        rpg_draw_custom_collection_defaults(iCollectionItemIndex, iEntityIndex);
+
 									// option to delete a collectable from the global list
 									if (iCollectableSettingsMode == 1)
 									{

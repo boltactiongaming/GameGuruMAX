@@ -4987,7 +4987,7 @@ void c_entity_loadelementsdata ( void )
 		{
 			if (iElementsInFile > 0)//g.entityelementlist>0 )
 			{
-				bool bFirstTimeOnlyToGrabGroupDataOops = true;
+				bool bFirstTimeOnlyToGrabGroupDataOops = (g_iAddEntityElementsMode != 1);
 				if (g_iAddEntityElementsMode == 0)
 				{
 					UnDim (t.entityelement);
@@ -5485,7 +5485,7 @@ void c_entity_loadelementsdata ( void )
 						//PE: Also this was leaking mem , not sure where. anyway this hack fix it. New maps will only save it under t.e == 1
 						extern int g_iUniqueGroupID;
 						t.a = c_ReadLong(1); 
-						if (t.a > 0) g_iUniqueGroupID = t.a; // strange bug that resets this t.a to zero, the writer dumped in zeros!!
+						if (t.a > 0 && g_iAddEntityElementsMode != 1) g_iUniqueGroupID = t.a; // strange bug that resets this t.a to zero, the writer dumped in zeros!!
 						int iNumberOfGroups = 0;
 						t.a = c_ReadLong(1); iNumberOfGroups = t.a;
 						for (int gi = 0; gi < iNumberOfGroups; gi++)
@@ -5638,7 +5638,7 @@ void c_entity_loadelementsdata ( void )
 						for (int gi = 0; gi < iNumberOfGroups; gi++)
 						{
 							t.a_s = c_ReadString(1);
-							sEntityGroupListName[gi] = t.a_s;
+							if (g_iAddEntityElementsMode != 1) sEntityGroupListName[gi] = t.a_s;
 						}
 					}
 					if (t.versionnumberload >= 335)
@@ -7153,7 +7153,7 @@ static bool entity_saveelementsdata_internal(bool bForCollectionELE,
 				{
 					//PE: No relation between ent and all groups information, so only store it under ent = 1
 					extern int g_iUniqueGroupID;
-					if (ent > 1)
+					if (bForCollectionELE || ent > 1)
 					{
 						writer.WriteLong( 0 );
 						writer.WriteLong( 0 ); //PE: zero groups on other ent entrys.
@@ -7286,18 +7286,10 @@ static bool entity_saveelementsdata_internal(bool bForCollectionELE,
 				if (t.versionnumbersave >= 334)
 				{
 					extern cstr sEntityGroupListName[MAXGROUPSLISTS];
-					int iNumberOfGroups = MAXGROUPSLISTS;
+					int iNumberOfGroups = bForCollectionELE ? 0 : MAXGROUPSLISTS;
 					writer.WriteLong(iNumberOfGroups);
 					for (int gi = 0; gi < iNumberOfGroups; gi++)
-					{
-                        if (bForCollectionELE)
-                        {
-                            cstr groupName = sEntityGroupListName[gi];
-                            writer.WriteString(groupName.Get());
-                        }
-                        else
-                            writer.WriteString(sEntityGroupListName[gi].Get());
-					}
+						writer.WriteString(sEntityGroupListName[gi].Get());
 				}
 				if (t.versionnumbersave >= 335)
 				{
