@@ -54,6 +54,10 @@ struct entitytype;
 bool entity_decode_committed_collection_record(const std::vector<unsigned char>& bytes, int bank, entitytype& result);
 bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& result);
 int entity_spawn_committed_collection(entitytype& record, float x, float y, float z);
+// IG-C3d4: low-level identity-preserving allocation and guarded registry restore.
+int entity_restore_committed_collection(entitytype& record, const GUID& identity,
+    float x, float y, float z, float rx, float ry, float rz);
+int persistent_restore_collection_instance(const GUID& instance);
 
 // IG-C3d1b: load observation.
 void rpg_shadow_begin_load(const char* file);

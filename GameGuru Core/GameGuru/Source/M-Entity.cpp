@@ -8488,15 +8488,27 @@ void entity_addentitytomap_withidentity(const GUID& identity)
 // Do not use the editor placement path: it can propagate gun properties to
 // unrelated live entities and copy editor cursor state. Append past the stored
 // map boundary so the ordinary runtime cleanup path can safely delete this item.
-int entity_spawn_committed_collection(entitytype& record, float x, float y, float z)
+static int entity_materialize_committed_collection(entitytype& record, float x, float y, float z,
+    float rx, float ry, float rz, const GUID* existingIdentity)
 {
     const int bank = record.bankindex;
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz) ||
         bank <= 0 || bank > g.entidmaster || bank >= t.entityprofile.size() ||
         !ObjectExist(g.entitybankoffset + bank) || t.lightmapper.onlyloadstaticentitiesduringlightmapper == 1)
         return -1;
     GUID identity = {};
-    if (!GenerateEntityGUID(identity)) return -1;
+    if (existingIdentity)
+    {
+        identity = *existingIdentity;
+        if (IsEqualGUID(identity, GUID{})) return -1;
+        // A restore is a representation of an existing identity, not another
+        // instance. Do not allow a second live element for the same GUID.
+        for (int i = 1; i < t.entityelement.size(); ++i)
+            if (t.entityelement[i].bankindex > 0 && IsEqualGUID(t.entityelement[i].persistentGUID, identity))
+                return -1;
+    }
+    else if (!GenerateEntityGUID(identity)) return -1;
     const int oldList = g.entityelementlist;
     const int next = (oldList > t.storedentityelementlist ? oldList : t.storedentityelementlist) + 1;
     if (next <= 0 || (next < t.entityelement.size() &&
@@ -8506,7 +8518,7 @@ int entity_spawn_committed_collection(entitytype& record, float x, float y, floa
     record.persistentGUID = identity;
     record.maintype = 1; record.staticflag = 0; record.editorfixed = 0;
     record.x = x; record.y = y; record.z = z;
-    record.rx = record.ry = record.rz = 0;
+    record.rx = rx; record.ry = ry; record.rz = rz;
     record.quatmode = 0; record.quatx = record.quaty = record.quatz = 0; record.quatw = 1;
     record.eleprof.spawnatstart = 1;
     record.health = record.eleprof.strength > 0 ? record.eleprof.strength : 1;
@@ -8573,6 +8585,19 @@ int entity_spawn_committed_collection(entitytype& record, float x, float y, floa
     t.e = savedE; t.entid = savedEntid; t.gridentity = savedGrid; t.tupdatee = savedUpdate;
     t.bSpawnCalledFromLua = savedSpawn;
     return created ? next : -1;
+}
+
+// New definitions and crafting continue to mint a new instance identity.
+int entity_spawn_committed_collection(entitytype& record, float x, float y, float z)
+{
+    return entity_materialize_committed_collection(record,x,y,z,0,0,0,nullptr);
+}
+
+// Only call after checking the existing registry record and its ownership.
+int entity_restore_committed_collection(entitytype& record, const GUID& identity,
+    float x, float y, float z, float rx, float ry, float rz)
+{
+    return entity_materialize_committed_collection(record,x,y,z,rx,ry,rz,&identity);
 }
 
 bool bUpdateObjectList = false;
