@@ -12,6 +12,7 @@
 #include <iostream>
 #include <fstream>
 #include <iterator>
+#include <unordered_set>
 #include "master.h"
 //Persistent Game Registry/GUID
 #include "PersistentItemRegistry.h"
@@ -64,6 +65,87 @@ bool g_bResetHasForLevelGeneration = false;
 // Note for Lee: t.game.levelplrstatsetup = 0 is explicitly reset during level prep despite comments to opposite
 // I didn't want to cause regressive bugs, so I just added my own global to track
 bool g_bPersistentInitialLevelSetup = false;
+
+// IG-D: session-local provenance. Do not silently re-key copied maps or
+// authored entities. Phase 5 must audit before publishing a snapshot.
+static std::unordered_map<GUID, std::string, PersistentGUIDHash, PersistentGUIDEqual> g_persistentLevelPaths;
+static std::unordered_map<GUID, GUID, PersistentGUIDHash, PersistentGUIDEqual> g_persistentAuthoredOrigins;
+
+static void ClearPersistentSessionIntegrity()
+{
+    g_persistentLevelPaths.clear();
+    g_persistentAuthoredOrigins.clear();
+}
+
+static bool RejectPersistentLevel(const char* reason)
+{
+    g_persistentItemRegistry.BlockIntegrity();
+    char message[512];
+    snprintf(message, sizeof(message), "IG INTEGRITY: blocked session; %s\n", reason);
+    OutputDebugStringA(message);
+    return false;
+}
+
+static bool PersistentLevelPathKey(std::string& key)
+{
+    const char* name = g.projectfilename_s.Get();
+    if (!name || !*name) return false;
+    std::string path(name);
+    for (auto& ch : path) if (ch == '/') ch = '\\';
+    // Anchor relative mapbank paths to Files, not the transient scratch CWD.
+    if (!(path.size() > 2 && path[1] == ':' && path[2] == '\\') &&
+        !(path.size() > 1 && path[0] == '\\' && path[1] == '\\'))
+    {
+        if (path[0] == '\\' || (path.size() > 1 && path[1] == ':')) return false;
+        path = std::string(g.fpscrootdir_s.Get()) + "\\Files\\" + path;
+    }
+    char full[MAX_PATH] = {};
+    const DWORD n = GetFullPathNameA(path.c_str(), MAX_PATH, full, nullptr);
+    if (!n || n >= MAX_PATH) return false;
+    // The legacy resolver does not support UNC paths.
+    if (full[1] == ':') GG_GetRealPath(full, 0);
+    char canonical[MAX_PATH] = {};
+    const DWORD m = GetFullPathNameA(full, MAX_PATH, canonical, nullptr);
+    if (!m || m >= MAX_PATH) return false;
+    key.assign(canonical);
+    for (auto& ch : key)
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return true;
+}
+
+static bool CheckPersistentLevelIdentity(const GUID& level, const std::string& path)
+{
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return false;
+    if (IsPersistentGUIDEmpty(level) || path.empty()) return RejectPersistentLevel("missing level identity or path");
+    auto prior = g_persistentLevelPaths.find(level);
+    if (prior != g_persistentLevelPaths.end() && prior->second != path)
+        return RejectPersistentLevel("same level GUID used by different map paths");
+    for (const auto& row : g_persistentLevelPaths)
+        if (row.second == path && !IsEqualGUID(row.first, level))
+            return RejectPersistentLevel("map path changed level GUID during session");
+    return true;
+}
+
+// Origin is separate from current ownership: a picked-up, dropped or destroyed
+// authored item still belongs to the map that originally declared its identity.
+static bool CheckPersistentAuthoredIdentity(const GUID& instance, const GUID& level,
+    const GUID& definition, std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual>& seen)
+{
+    if (IsPersistentGUIDEmpty(instance) || IsPersistentGUIDEmpty(definition))
+        return RejectPersistentLevel("authored item missing identity");
+    if (!seen.insert(instance).second) return RejectPersistentLevel("duplicate authored item GUID in level");
+    const auto origin = g_persistentAuthoredOrigins.find(instance);
+    if (origin != g_persistentAuthoredOrigins.end() && !IsEqualGUID(origin->second, level))
+        return RejectPersistentLevel("authored item GUID reused by another level");
+    const auto* existing = g_persistentItemRegistry.Find(instance);
+    if (existing && !IsEqualGUID(existing->definitionGUID, definition))
+        return RejectPersistentLevel("authored item definition identity changed");
+    if (existing && origin == g_persistentAuthoredOrigins.end())
+        return RejectPersistentLevel("authored GUID collides with an unrelated registered instance");
+    return true;
+}
+
+
 
 // 
 //  Game Module to manage all game flow
@@ -2986,6 +3068,7 @@ bool game_masterroot_levelloop_initcode(int iUseVRTest)
 	g_bPersistentInitialLevelSetup = true; //See header for details
 	// Initialize persistent item state for a new game session.
 	g_persistentItemRegistry.Clear();
+	ClearPersistentSessionIntegrity();
 	ClearRuntimeInventoryContainerBindings();
 	g_persistentContainerRegistry.Clear();
 
@@ -3550,168 +3633,160 @@ float GetWAVtoLIPProgress(void);
 // Shadow mode: does not modify existing gameplay entities.
 static void RegisterLevelPersistentItems()
 {
-	if (IsPersistentGUIDEmpty(g_currentLevelGUID))
-	{
-		OutputDebugStringA(
-			"PERSISTENT ITEMS: Missing level GUID\n");
-		return;
-	}
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return;
+    try
+    {
+        std::string path;
+        if (!PersistentLevelPathKey(path)) { RejectPersistentLevel("cannot resolve map path"); return; }
+        if (!CheckPersistentLevelIdentity(g_currentLevelGUID, path)) return;
+        if (!g_persistentItemRegistry.AuditIntegrity()) { RejectPersistentLevel("registry audit failed before level registration"); return; }
+        std::vector<PersistentItemInstance> pending;
+        std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> seen;
 
-	int registered = 0;
-	int existing = 0;
-	int proxies = 0;
-	int unresolved = 0;
-	int rejected = 0;
+    	int registered = 0;
+    	int existing = 0;
+    	int proxies = 0;
+    	int unresolved = 0;
+    	int rejected = 0;
 
-	for (int e = 1;
-		e <= g.entityelementlist &&
-		e < t.entityelement.size();
-		e++)
-	{
-		auto& entity = t.entityelement[e];
+    	for (int e = 1;
+    		e <= g.entityelementlist &&
+    		e < t.entityelement.size();
+    		e++)
+    	{
+    		auto& entity = t.entityelement[e];
 
-		// Ignore vacant or invalid entity slots.
-		int entid = entity.bankindex;
+    		// Ignore vacant or invalid entity slots.
+    		int entid = entity.bankindex;
 
-		if (entid <= 0 ||
-			entid >= t.entityprofile.size())
-			continue;
+    		if (entid <= 0 ||
+    			entid >= t.entityprofile.size())
+    			continue;
 
-		// Ignore non-collectible entities.
-		if (entity.eleprof.iscollectable <= 0)
-			continue;
+    		// Ignore non-collectible entities.
+    		if (entity.eleprof.iscollectable <= 0)
+    			continue;
 
-		// Ignore hidden collection template entities.
-		if (entity.x == -99999 &&
-			entity.y == -99999 &&
-			entity.z == -99999)
-		{
-			proxies++;
-			continue;
-		}
+    		// Ignore hidden collection template entities.
+    		if (entity.x == -99999 &&
+    			entity.y == -99999 &&
+    			entity.z == -99999)
+    		{
+    			proxies++;
+    			continue;
+    		}
 
-		// Ignore entities already collected or consumed.
-		if (entity.collected != 0 ||
-			entity.consumed != 0)
-			continue;
+    		// Ignore entities already collected or consumed.
+    		if (entity.collected != 0 ||
+    			entity.consumed != 0)
+    			continue;
 
-		// Ignore entities not spawned at level start.
-		if (entity.eleprof.spawnatstart == 0)
-			continue;
+    		// Ignore entities not spawned at level start.
+    		if (entity.eleprof.spawnatstart == 0)
+    			continue;
 
-		// Physical instances must have valid identities.
-		if (IsPersistentGUIDEmpty(entity.persistentGUID))
-		{
-			rejected++;
-			continue;
-		}
+    		// Resolve collection using existing engine semantics.
+    		int collectionID = 0;
 
-		// Never overwrite an existing persistent record.
-		if (g_persistentItemRegistry.Contains(
-			entity.persistentGUID))
-		{
-			existing++;
-			continue;
-		}
+    		if (t.entityprofile[entid].isweapon > 0)
+    		{
+    			collectionID = find_rpg_collectionindex(
+    				t.entityprofile[entid].isweapon_s.Get());
+    		}
 
-		// Resolve collection using existing engine semantics.
-		int collectionID = 0;
+    		if (collectionID == 0)
+    		{
+    			collectionID = find_rpg_collectionindex(
+    				entity.eleprof.name_s.Get());
+    		}
 
-		if (t.entityprofile[entid].isweapon > 0)
-		{
-			collectionID = find_rpg_collectionindex(
-				t.entityprofile[entid].isweapon_s.Get());
-		}
+    		// Collection IDs are one-based.
+    		if (collectionID <= 0 ||
+    			collectionID > g_collectionList.size())
+    		{
+    			unresolved++;
 
-		if (collectionID == 0)
-		{
-			collectionID = find_rpg_collectionindex(
-				entity.eleprof.name_s.Get());
-		}
+    			std::string message =
+    				"PERSISTENT ITEMS: Unresolved definition: ";
 
-		// Collection IDs are one-based.
-		if (collectionID <= 0 ||
-			collectionID > g_collectionList.size())
-		{
-			unresolved++;
+    			message += entity.eleprof.name_s.Get();
+    			message += "\n";
 
-			std::string message =
-				"PERSISTENT ITEMS: Unresolved definition: ";
+    			OutputDebugStringA(message.c_str());
+    			continue;
+    		}
 
-			message += entity.eleprof.name_s.Get();
-			message += "\n";
+    		const auto& definition =
+    			g_collectionList[collectionID - 1];
 
-			OutputDebugStringA(message.c_str());
-			continue;
-		}
+            if (!CheckPersistentAuthoredIdentity(entity.persistentGUID, g_currentLevelGUID, definition.definitionGUID, seen)) return;
+            if (g_persistentItemRegistry.Contains(entity.persistentGUID)) { existing++; continue; }
 
-		const auto& definition =
-			g_collectionList[collectionID - 1];
+    		// Construct the persistent record.
+    		PersistentItemInstance item;
 
-		if (IsPersistentGUIDEmpty(
-			definition.definitionGUID))
-		{
-			rejected++;
-			continue;
-		}
+    		item.instanceGUID = entity.persistentGUID;
+    		item.definitionGUID = definition.definitionGUID;
 
-		// Construct the persistent record.
-		PersistentItemInstance item;
+    		item.quantity = entity.eleprof.quantity;
 
-		item.instanceGUID = entity.persistentGUID;
-		item.definitionGUID = definition.definitionGUID;
+    		if (item.quantity <= 0)
+    			item.quantity = 1;
 
-		item.quantity = entity.eleprof.quantity;
+    		item.location.type = ItemLocationType::World;
+    		item.location.levelGUID = g_currentLevelGUID;
 
-		if (item.quantity <= 0)
-			item.quantity = 1;
+    		item.location.x = entity.x;
+    		item.location.y = entity.y;
+    		item.location.z = entity.z;
 
-		item.location.type = ItemLocationType::World;
-		item.location.levelGUID = g_currentLevelGUID;
+    		item.location.rx = entity.rx;
+    		item.location.ry = entity.ry;
+    		item.location.rz = entity.rz;
 
-		item.location.x = entity.x;
-		item.location.y = entity.y;
-		item.location.z = entity.z;
+            pending.push_back(item);
+        }
+        // Unresolved legacy items may still participate in legacy gameplay. Do not
+        // represent a partially registered level as safe for authoritative saving.
+        if (unresolved || rejected) { RejectPersistentLevel("unresolved authored collectible definitions"); return; }
+        // Publish provenance before records (allocation failures latch the session;
+        // no further writes or restore attempts may use a partial provenance map).
+        g_persistentLevelPaths.emplace(g_currentLevelGUID, path);
+        for (const auto& guid : seen) g_persistentAuthoredOrigins.emplace(guid, g_currentLevelGUID);
+        if (!g_persistentItemRegistry.RegisterWorldBatch(pending))
+        {
+            RejectPersistentLevel("authored world batch rejected; previous records retained"); return;
+        }
+        registered = static_cast<int>(pending.size());
+        OutputDebugStringA((std::string("IG INTEGRITY: level accepted guid=") + PersistentGUIDToString(g_currentLevelGUID) +
+            " maps=" + std::to_string(g_persistentLevelPaths.size()) + " authored=" + std::to_string(g_persistentAuthoredOrigins.size()) + "\n").c_str());
 
-		item.location.rx = entity.rx;
-		item.location.ry = entity.ry;
-		item.location.rz = entity.rz;
+    	// Registration summary for this level.
+    	std::string levelMessage =
+    		"PERSISTENT ITEMS: Level ";
 
-		// Register without changing the physical entity.
-		if (g_persistentItemRegistry.Register(item))
-		{
-			registered++;
-		}
-		else
-		{
-			rejected++;
-		}
-	}
+    	levelMessage += PersistentGUIDToString(
+    		g_currentLevelGUID);
+    	levelMessage += "\n";
 
-	// Registration summary for this level.
-	std::string levelMessage =
-		"PERSISTENT ITEMS: Level ";
+    	OutputDebugStringA(levelMessage.c_str());
 
-	levelMessage += PersistentGUIDToString(
-		g_currentLevelGUID);
-	levelMessage += "\n";
+    	char summary[512];
 
-	OutputDebugStringA(levelMessage.c_str());
+    	snprintf(summary, sizeof(summary),
+    		"PERSISTENT ITEMS: New: %d | Existing: %d"
+    		" | Proxies: %d | Unresolved: %d"
+    		" | Rejected: %d | Registry total: %zu\n",
+    		registered,
+    		existing,
+    		proxies,
+    		unresolved,
+    		rejected,
+    		g_persistentItemRegistry.Count());
 
-	char summary[512];
-
-	snprintf(summary, sizeof(summary),
-		"PERSISTENT ITEMS: New: %d | Existing: %d"
-		" | Proxies: %d | Unresolved: %d"
-		" | Rejected: %d | Registry total: %zu\n",
-		registered,
-		existing,
-		proxies,
-		unresolved,
-		rejected,
-		g_persistentItemRegistry.Count());
-
-	OutputDebugStringA(summary);
+    	OutputDebugStringA(summary);
+    }
+    catch (...) { RejectPersistentLevel("level registration exception"); }
 }
 
 void game_preparelevel ( void )
@@ -4123,6 +4198,15 @@ void game_stopallsounds ( void )
 
 void game_freelevel ( void )
 {
+    const bool registryHealthy = g_persistentItemRegistry.AuditIntegrity();
+    if (!registryHealthy && !g_persistentItemRegistry.IsIntegrityBlocked())
+        RejectPersistentLevel("registry audit failed at level unload");
+    char integrityMessage[192];
+    snprintf(integrityMessage, sizeof(integrityMessage),
+        "IG INTEGRITY: unload audit=%s registry=%zu\n",
+        registryHealthy ? "PASS" : "BLOCKED", g_persistentItemRegistry.Count());
+    OutputDebugStringA(integrityMessage);
+
 	// remove any bulletholes
 	bulletholes_free();
 
@@ -4264,6 +4348,7 @@ void game_freegame ( void )
 	g_bPersistentInitialLevelSetup = false; //See header for details
 	// Release persistent item state at game-session termination.
 	g_persistentItemRegistry.Clear();
+	ClearPersistentSessionIntegrity();
 	ClearRuntimeInventoryContainerBindings();
 	g_persistentContainerRegistry.Clear();
 

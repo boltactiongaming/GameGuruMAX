@@ -4204,6 +4204,7 @@ static int TransferPersistentResourceQuantity(lua_State* L)
          if (!std::isfinite(value) || value < -1000000.0 || value > 1000000.0) return fail("invalid position");
          xyz[i] = static_cast<float>(value);
      }
+     if (g_persistentItemRegistry.IsIntegrityBlocked()) return fail("session integrity blocked");
      const GUID level = g_currentLevelGUID;
      if (IsPersistentGUIDEmpty(level)) return fail("no current persistent level");
      GUID definition = {};
@@ -4338,6 +4339,7 @@ static int TransferPersistentResourceQuantity(lua_State* L)
          char msg[256]; snprintf(msg,sizeof(msg),"PERSISTENT RESTORE: Rejected | %s\n",reason);
          OutputDebugStringA(msg); return -1;
      };
+     if(g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
      const GUID level=g_currentLevelGUID;
      if(IsPersistentGUIDEmpty(level) || IsPersistentGUIDEmpty(instance)) return reject("Missing identity or active level");
      const auto* found=g_persistentItemRegistry.Find(instance);
@@ -10076,6 +10078,7 @@ static int SplitPersistentResourceToWorld(lua_State* L)
         lua_pushinteger(L, 0);
         return 1;
     };
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
     if (LUA_GETTOP(L) != 4) return reject("Expected source and XYZ");
     for (int i = 1; i <= 4; ++i)
         if (lua_type(L,i) != LUA_TNUMBER) return reject("Invalid argument type");
@@ -10153,6 +10156,7 @@ static int SplitPersistentResourceToContainer(lua_State* L)
         lua_pushboolean(L, false);
         return 1;
     };
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
     if (LUA_GETTOP(L) != 3 || lua_type(L,1) != LUA_TNUMBER ||
         lua_type(L,2) != LUA_TSTRING || lua_type(L,3) != LUA_TNUMBER)
         return reject("Invalid arguments");
@@ -13849,6 +13853,7 @@ static int CommitPersistentCraft(lua_State* L)
         OutputDebugStringA((std::string("PERSISTENT CRAFT: Rejected | ") + why + "\n").c_str());
         lua_pushboolean(L, false); return 1;
     };
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
     const int n = LUA_GETTOP(L);
     if (n < 7 || (n-2)%5 || lua_type(L,1)!=LUA_TSTRING)
         return reject("Invalid plan arguments");

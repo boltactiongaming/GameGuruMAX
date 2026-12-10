@@ -99,9 +99,18 @@ public:
 
     std::size_t Count() const;
 
+    // Integrity latch is session-local; only Clear() starts a clean session.
+    void BlockIntegrity() noexcept { m_integrityBlocked = true; }
+    bool IsIntegrityBlocked() const noexcept { return m_integrityBlocked; }
+    // Call at stable boundaries, never during a multi-step inventory swap.
+    bool AuditIntegrity() const;
+    // Publish authored world records as one batch or leave registry unchanged.
+    bool RegisterWorldBatch(const std::vector<PersistentItemInstance>& items);
+
     void Clear();
 
 private:
+    bool m_integrityBlocked = false;
 
     static bool Validate(
         const PersistentItemInstance& item);

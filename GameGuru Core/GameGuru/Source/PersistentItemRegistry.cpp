@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "PersistentItemRegistry.h"
 #include <cmath>
+#include <unordered_set>
 #include <limits> // necessary for inv stacks and GUID
 
 // Authoritative native item registry.
@@ -55,6 +56,7 @@ bool PersistentItemRegistry::Validate(
 bool PersistentItemRegistry::Register(
     const PersistentItemInstance& item)
 {
+    if (m_integrityBlocked) return false;
     if (!Validate(item))
         return false;
 
@@ -65,6 +67,7 @@ bool PersistentItemRegistry::Register(
 bool PersistentItemRegistry::CommitMutation(
     const PersistentItemInstance& candidate)
 {
+    if (m_integrityBlocked) return false;
     auto it = m_items.find(candidate.instanceGUID);
 
     if (it == m_items.end())
@@ -174,6 +177,7 @@ bool PersistentItemRegistry::MergeStacks(
     const GUID& destinationGUID,
     const GUID& sourceGUID)
 {
+    if (m_integrityBlocked) return false;
     // Cannot merge an instance into itself.
     if (IsEqualGUID(destinationGUID, sourceGUID))
         return false;
@@ -251,6 +255,7 @@ bool PersistentItemRegistry::TransferQuantity(
     const GUID& destinationGUID,
     int quantity)
 {
+    if (m_integrityBlocked) return false;
     // Reject self-transfers and invalid quantities.
     if (IsEqualGUID(sourceGUID, destinationGUID) ||
         quantity <= 0)
@@ -332,6 +337,7 @@ bool PersistentItemRegistry::SplitStack(
     int quantity,
     const ItemLocation& destination)
 {
+    if (m_integrityBlocked) return false;
     // A split requires a genuinely new identity.
     if (IsPersistentGUIDEmpty(newInstanceGUID) ||
         Contains(newInstanceGUID))
@@ -446,6 +452,56 @@ std::size_t PersistentItemRegistry::Count() const
 void PersistentItemRegistry::Clear()
 {
     m_items.clear();
+    m_integrityBlocked = false;
+}
+
+// Stable-boundary validation, not an inventory mutation. A temporary duplicate
+// slot may exist during a legacy HUD swap; audit only after it is complete.
+bool PersistentItemRegistry::AuditIntegrity() const
+{
+    if (m_integrityBlocked) return false;
+    try
+    {
+        std::unordered_map<GUID, std::unordered_set<int>, PersistentGUIDHash, PersistentGUIDEqual> slots;
+        for (const auto& pair : m_items)
+        {
+            const auto& item = pair.second;
+            if (!IsEqualGUID(pair.first, item.instanceGUID) || !Validate(item)) return false;
+            if (item.location.type == ItemLocationType::Container &&
+                !slots[item.location.containerGUID].insert(item.location.slot).second) return false;
+        }
+        return true;
+    }
+    catch (...) { return false; }
+}
+
+bool PersistentItemRegistry::RegisterWorldBatch(const std::vector<PersistentItemInstance>& items)
+{
+    if (m_integrityBlocked) return false;
+    std::vector<GUID> inserted;
+    try
+    {
+        inserted.reserve(items.size());
+        std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> seen;
+        for (const auto& item : items)
+            if (item.location.type != ItemLocationType::World || !Validate(item) ||
+                Contains(item.instanceGUID) || !seen.insert(item.instanceGUID).second) return false;
+        for (const auto& item : items)
+        {
+            if (!Register(item))
+            {
+                for (const auto& guid : inserted) m_items.erase(guid);
+                return false;
+            }
+            inserted.push_back(item.instanceGUID); // capacity reserved; GUID is a POD
+        }
+        return true;
+    }
+    catch (...)
+    {
+        for (const auto& guid : inserted) m_items.erase(guid);
+        return false;
+    }
 }
 
 bool RunPersistentItemRegistrySelfTest()
@@ -1233,6 +1289,7 @@ bool PersistentItemRegistry::TransformItems(
     const std::vector<PersistentConsumption>& inputs,
     const PersistentItemInstance& output, bool mergeOutput)
 {
+    if (m_integrityBlocked) return false;
     if (inputs.empty() || !Validate(output) ||
         output.location.type != ItemLocationType::Container)
         return false;
