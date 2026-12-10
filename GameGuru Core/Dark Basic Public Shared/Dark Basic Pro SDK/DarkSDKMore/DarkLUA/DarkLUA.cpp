@@ -23,6 +23,7 @@
 #include <string.h>
 #include <vector>
 #include <cmath>
+#include <memory>
 // Persistent GUID addons
 #include "M-RPG.h"
 #include "PersistentGUID.h"
@@ -1716,20 +1717,6 @@ static int LUA_GETTOP(lua_State* L)
 
 	 const auto& source = t.entityelement[sourceE];
 	 const auto& target = t.entityelement[targetE];
-	// Only recycle intact, parked resource representations.
-	// Entities subjected to actual gameplay destruction
-	// must not be reused without full reinitialization.
-	 if (target.health <= 0 ||
-		 target.destroyme != 0 ||
-		 target.lua.flagschanged == 2 ||
-		 target.consumed != 0 ||
-		 target.obj <= 0)
-	 {
-		 return false;
-	 }
-
-	 if (ObjectExist(target.obj) != 1)
-		 return false;
 
 	 if (source.bankindex <= 0 ||
 		 target.bankindex <= 0 ||
@@ -4169,6 +4156,49 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 	 }
 	 lua_pushinteger (L, iNewE);
 	 return 1;
+ }
+
+ // IG-C3d2: new physical collection item, by definition GUID, at a caller-
+ // supplied world position. Not an inventory transfer or a replacement clone.
+ static int SpawnCollectionEntity(lua_State* L)
+ {
+     lua = L;
+     auto fail = [L]() -> int { lua_pushinteger(L, -1); return 1; };
+     if (LUA_GETTOP(L) != 4 || lua_type(L,1) != LUA_TSTRING) return fail();
+     size_t length = 0; const char* key = lua_tolstring(L,1,&length);
+     if (!key || length != 36 || strlen(key) != length) return fail();
+     float xyz[3];
+     for (int i = 0; i < 3; ++i)
+     {
+         if (lua_type(L,i+2) != LUA_TNUMBER) return fail();
+         const lua_Number value = lua_tonumber(L,i+2);
+         if (!std::isfinite(value) || value < -1000000.0 || value > 1000000.0) return fail();
+         xyz[i] = static_cast<float>(value);
+     }
+     GUID definition = {};
+     for (const auto& item : g_collectionList)
+     {
+         if (stricmp(PersistentGUIDToString(item.definitionGUID).c_str(), key) != 0) continue;
+         if (!IsPersistentGUIDEmpty(definition)) return fail();
+         definition = item.definitionGUID;
+     }
+     if (IsPersistentGUIDEmpty(definition)) return fail();
+     try
+     {
+         auto record = std::make_unique<entitytype>();
+         if (!rpg_get_committed_collection_spawn(definition,*record)) return fail();
+         vSpawnList.reserve(vSpawnList.size()+1);
+         int e = entity_spawn_committed_collection(*record,xyz[0],xyz[1],xyz[2]);
+         if (e <= 0) return fail();
+         vSpawnList.push_back(e);
+         char msg[256];
+         snprintf(msg,sizeof(msg),"IG COLLECTION SPAWN: created definition=%s instance=%s e=%d strength=%d health=%d\n",
+             key,PersistentGUIDToString(t.entityelement[e].persistentGUID).c_str(),e,
+             t.entityelement[e].eleprof.strength,t.entityelement[e].health);
+         OutputDebugStringA(msg);
+         lua_pushinteger(L,e); return 1;
+     }
+     catch (...) { return fail(); }
  }
 
  void CleanUpSpawedObject(void)
@@ -9932,20 +9962,10 @@ static int SplitPersistentResourceToContainer(lua_State* L)
     }
     t.entityelement[newE].consumed = 0;
     t.entityelement[newE].eleprof.quantity = quantity;
-	// Use the collection state appropriate to the destination.
-	// Player and hotkey items must remain eligible for Lua
-	// behavior execution after deferred initialization.
-	const int collectState = (c == 0) ? 1 : (c == 1) ? 2 : 3;
-
-	lua_settop(L, 0);
-	lua_pushinteger(L, newE);
-	lua_pushinteger(L, collectState);
-	lua_pushinteger(L, slot);
-
-	if (collectState == 3)
-		lua_pushstring(L, containerName);
-
-	SetEntityCollectedEx(L, false);
+    // Use the existing collection path to park the physical entity, with an explicit free slot.
+    lua_settop(L,0); lua_pushinteger(L,newE); lua_pushinteger(L,3);
+    lua_pushinteger(L,slot); lua_pushstring(L,containerName);
+    SetEntityCollectedEx(L,false);
     bool bound = false;
     for (const auto& entry : entries)
         if (entry.e == newE && entry.slot == slot && entry.collectionID == collectionID &&
@@ -13603,8 +13623,9 @@ static int CommitPersistentCraft(lua_State* L)
     int templateE=0;
     if (!integer(2,1,templateE) || templateE>=t.entityelement.size()) return reject("Invalid template");
     const int bank=t.entityelement[templateE].bankindex;
-    const int kind=t.entityelement[templateE].eleprof.iscollectable;
-    if (bank<=0 || (kind!=1 && kind!=2)) return reject("Invalid output type");
+    int kind=t.entityelement[templateE].eleprof.iscollectable;
+    if (templateE>g.entityelementlist || bank<=0 || bank>g.entidmaster || bank>=t.entityprofile.size() || bank>=t.entitybank_s.size())
+        return reject("Invalid output type");
     int collection=0;
     if (t.entityprofile[bank].isweapon>0)
         collection=find_rpg_collectionindex(t.entityprofile[bank].isweapon_s.Get());
@@ -13612,6 +13633,23 @@ static int CommitPersistentCraft(lua_State* L)
     if (collection<=0 || collection>g_collectionList.size()) return reject("Missing output definition");
     const GUID definition=g_collectionList[collection-1].definitionGUID;
     if (IsPersistentGUIDEmpty(definition)) return reject("Missing definition GUID");
+    // Physical outputs are new instances, not clones of mutable map objects.
+    // Metadata-only definitions retain their previous output path.
+    auto& definitionRow = g_collectionList[collection-1];
+    const bool physical = definitionRow.collectionFields.size()>1 &&
+        definitionRow.collectionFields[1].Len()>0 &&
+        stricmp(definitionRow.collectionFields[1].Get(),"none")!=0 &&
+        stricmp(definitionRow.collectionFields[1].Get(),"default")!=0;
+    std::unique_ptr<entitytype> committedOutput;
+    if (physical) {
+        committedOutput = std::make_unique<entitytype>();
+        if (!rpg_get_committed_collection_spawn(definition,*committedOutput))
+            return reject("Committed physical output unavailable");
+        if (stricmp(t.entitybank_s[bank].Get(),definitionRow.collectionFields[1].Get())!=0)
+            return reject("Output source asset does not match definition");
+        kind = committedOutput->eleprof.iscollectable;
+    }
+    if (kind!=1 && kind!=2) return reject("Invalid output type");
     std::vector<PersistentConsumption> inputs;
     std::vector<int> entities;
     for (int i=3;i<=n;i+=5) {
@@ -13666,7 +13704,13 @@ static int CommitPersistentCraft(lua_State* L)
         for (;;) { bool occupied=false; for (const auto& entry:entries) if(entry.slot==slot) {occupied=true;break;} if(!occupied) break; ++slot; }
         output.location.slot=slot;
         entries.reserve(entries.size()+1); vSpawnList.reserve(vSpawnList.size()+1);
-        newE=SpawnNewEntityCore(templateE);
+        if (committedOutput) {
+            // Park at the legacy template location until SetEntityCollectedEx
+            // transfers the new instance into the player's inventory.
+            committedOutput->eleprof.quantity = 1;
+            const float x=t.entityelement[templateE].x, y=t.entityelement[templateE].y, z=t.entityelement[templateE].z;
+            newE=entity_spawn_committed_collection(*committedOutput,x,y,z);
+        } else newE=SpawnNewEntityCore(templateE);
         if (newE<=0 || newE>=t.entityelement.size()) return reject("Output allocation failed");
         output.instanceGUID=t.entityelement[newE].persistentGUID;
         if (IsPersistentGUIDEmpty(output.instanceGUID) || g_persistentItemRegistry.Contains(output.instanceGUID)) {
@@ -15279,6 +15323,7 @@ void addFunctions()
 	lua_register(lua, "GetOriginalEntityElementMax", GetOriginalEntityElementMax);
 	lua_register(lua, "CreateEntityIfNotPresent", CreateEntityIfNotPresent);
 	lua_register(lua, "SpawnNewEntity", SpawnNewEntity);
+	lua_register(lua, "SpawnCollectionEntity", SpawnCollectionEntity);
 	lua_register(lua, "DeleteNewEntity", DeleteNewEntity);
 
 	lua_register(lua, "GetAmmoClipMax", GetAmmoClipMax);

@@ -17,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 #include <cstring>
+#include <cmath>
 
 #ifdef OPTICK_ENABLE
 #include "optick.h"
@@ -44,7 +45,7 @@ std::vector<collectionQuestType> g_collectionQuestList;
 // IG-C3d1b began as observation only. A cache entry owns a configuration copy,
 // not an entity slot, bank ID, world transform or instance identity.
 // IG-C3d1d2c: the committed serialized bytes are authoritative for collection saves.
-// Gameplay spawning still uses the legacy path until 3d.2.
+// IG-C3d2: explicitly requested new physical items use the committed record.
 // IG-C3d1c: current-format read-only observation. ELE stores level-local bank
 // numbers, NOT asset paths or definition GUIDs. Match only unique TSV titles;
 // the resulting provenance is deliberately not certified for gameplay use.
@@ -533,6 +534,83 @@ static collectionItemType* ShadowDiskDefinition(const ShadowDiskRecord& record)
         if (&item != match && !item.collectionFields.empty() && IsEqualGUID(item.definitionGUID, match->definitionGUID)) return nullptr;
     return match;
 }
+// IG-C3d2: GUID -> committed definition -> current asset bank -> detached
+// record. Never use iEntityElementE, a placed object, or a saved bank number.
+bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& result)
+{
+    auto reject = [](const char* why) -> bool {
+        OutputDebugStringA((std::string("IG COLLECTION SPAWN: rejected: ") + why + "\n").c_str());
+        return false;
+    };
+    try
+    {
+        const std::string owner = ShadowProjectFile(Storyboard.gamename);
+        if (owner.empty() || g_shadowReading || stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0)
+            return reject("no committed baseline for current project");
+        if (IsPersistentGUIDEmpty(definition)) return reject("empty definition GUID");
+        const std::string key = PersistentGUIDToString(definition);
+        auto found = g_shadowTemplates.find(key);
+        if (found == g_shadowTemplates.end() || found->second.serializedRecord.empty())
+            return reject("no committed physical record");
+        const auto& committed = found->second;
+        // The independent structural reader verifies counts, bounds and complete
+        // consumption before the shared full decoder sees the bytes.
+        ShadowELECursor cursor(committed.serializedRecord);
+        ShadowDiskRecord audit = DecodeShadowELE342Record(cursor);
+        if (cursor.Remaining() || stricmp(audit.name_s.c_str(), committed.title.c_str()) != 0)
+            return reject("invalid committed record");
+        auto* item = ShadowDiskDefinition(audit);
+        if (!item || !IsEqualGUID(item->definitionGUID, definition) ||
+            stricmp(item->collectionFields[1].Get(), committed.assetPath.c_str()) != 0)
+            return reject("ambiguous or changed definition association");
+        auto matches = [&](int bank) {
+            return bank > 0 && bank <= g.entidmaster && bank < t.entitybank_s.size() &&
+                bank < t.entityprofile.size() &&
+                stricmp(t.entitybank_s[bank].Get(), committed.assetPath.c_str()) == 0;
+        };
+        int bank = item->iEntityID;
+        if (!matches(bank))
+        {
+            bank = 0;
+            for (int i = 1; i <= g.entidmaster; ++i) if (matches(i))
+            {
+                if (bank) return reject("ambiguous current asset bank");
+                bank = i;
+            }
+        }
+        if (!matches(bank) || !ObjectExist(g.entitybankoffset + bank)) return reject("asset not loaded");
+        const auto& asset = t.entityprofile[bank];
+        if (asset.ismarker || asset.isebe || asset.groupreference > 0 || asset.ischildofgroup || asset.ischaracter)
+            return reject("unsupported marker, builder, group or character definition");
+        if (!entity_decode_committed_collection_record(committed.serializedRecord, bank, result) ||
+            stricmp(result.eleprof.name_s.Get(), committed.title.c_str()) != 0 ||
+            result.eleprof.strength != audit.strength || result.eleprof.physics != audit.physics ||
+            result.eleprof.iscollectable != audit.iscollectable || result.eleprof.quantity != audit.quantity ||
+            result.eleprof.isProjectGlobal != audit.isProjectGlobal)
+            return reject("full record decode disagrees with committed audit");
+        auto& p = result.eleprof;
+        if ((p.iscollectable != 1 && p.iscollectable != 2) || p.systemwide_lua || result.staticflag ||
+            !std::isfinite(result.scalex) || !std::isfinite(result.scaley) || !std::isfinite(result.scalez) ||
+            result.scalex <= -100 || result.scaley <= -100 || result.scalez <= -100 ||
+            (p.iscollectable == 2 && (p.quantity == 0 || p.quantity < -1)))
+            return reject("unsupported physical collection defaults");
+        // Older physical collection records legitimately store -1 (unset).
+        // A newly minted stack needs a positive starting quantity.
+        if (p.iscollectable == 2 && p.quantity == -1) p.quantity = 1;
+        ShadowStripReferences(p);
+        result.persistentGUID = GUID{};
+        result.creationOfGroupID = -1; result.iHasParentIndex = 0;
+		p.bAutoFlatten = false; result.editorfixed = 0;
+        p.transparency = asset.transparency;
+        if (p.light.fProbeBrightness == 0) p.light.fProbeBrightness = 1.0f;
+        OutputDebugStringA((std::string("IG COLLECTION SPAWN: decoded definition=") + key +
+            " strength=" + std::to_string(p.strength) + " physics=" + std::to_string(p.physics) +
+            " global=" + std::to_string(p.isProjectGlobal) + " bank=" + std::to_string(bank) + "\n").c_str());
+        return true;
+    }
+    catch (...) { return reject("committed definition decode failed"); }
+}
+
 static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes)
 {
     // Entire structural decode must succeed before any candidate is staged.

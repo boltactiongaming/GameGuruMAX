@@ -49,7 +49,13 @@ void refresh_rpg_parents_of_items(void);
 bool refresh_collection_from_entities(bool bLoadingLevel);
 int find_rpg_collectionindex (char* pName);
 
-// IG-C3d1b: observation only; no gameplay consumer.
+// IG-C3d2: detached committed physical definition and new-instance creation.
+struct entitytype;
+bool entity_decode_committed_collection_record(const std::vector<unsigned char>& bytes, int bank, entitytype& result);
+bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& result);
+int entity_spawn_committed_collection(entitytype& record, float x, float y, float z);
+
+// IG-C3d1b: load observation.
 void rpg_shadow_begin_load(const char* file);
 void rpg_shadow_capture_loaded(int e);
 void rpg_shadow_end_load(bool valid);
