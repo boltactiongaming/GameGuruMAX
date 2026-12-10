@@ -4436,6 +4436,14 @@ static int TransferPersistentResourceQuantity(lua_State* L)
      return e;
  }
 
+ extern bool RunPersistentSessionSnapshotQA();
+ static int PersistentSnapshotQA(lua_State* L)
+ {
+     lua=L;
+     const bool ok=LUA_GETTOP(L)==0 && RunPersistentSessionSnapshotQA();
+     lua_pushinteger(L,ok?1:0);return 1;
+ }
+
  static int RestorePersistentEntity(lua_State* L)
  {
      lua=L;
@@ -15579,6 +15587,7 @@ void addFunctions()
 	lua_register(lua, "SpawnNewEntity", SpawnNewEntity);
 	lua_register(lua, "SpawnCollectionEntity", SpawnCollectionEntity);
 	lua_register(lua, "RestorePersistentEntity", RestorePersistentEntity);
+	lua_register(lua, "PersistentSnapshotQA", PersistentSnapshotQA);
 	lua_register(lua, "DeleteNewEntity", DeleteNewEntity);
 
 	lua_register(lua, "GetAmmoClipMax", GetAmmoClipMax);

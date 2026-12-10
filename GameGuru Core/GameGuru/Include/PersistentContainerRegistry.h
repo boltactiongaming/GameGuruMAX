@@ -55,6 +55,9 @@ public:
 
     std::size_t Count() const;
 
+    // Read-only enumeration at stable game-session boundaries.
+    const auto& Records() const noexcept { return m_containers; }
+
     void Clear();
 
 private:

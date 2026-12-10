@@ -99,6 +99,9 @@ public:
 
     std::size_t Count() const;
 
+    // Read-only enumeration at stable game-session boundaries.
+    const auto& Records() const noexcept { return m_items; }
+
     // Integrity latch is session-local; only Clear() starts a clean session.
     void BlockIntegrity() noexcept { m_integrityBlocked = true; }
     bool IsIntegrityBlocked() const noexcept { return m_integrityBlocked; }

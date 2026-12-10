@@ -17,6 +17,7 @@
 //Persistent Game Registry/GUID
 #include "PersistentItemRegistry.h"
 #include "PersistentContainerRegistry.h"
+#include "PersistentSnapshot.h"
 
 #include "M-RPG.h"
 
@@ -3787,6 +3788,142 @@ static void RegisterLevelPersistentItems()
     	OutputDebugStringA(summary);
     }
     catch (...) { RejectPersistentLevel("level registration exception"); }
+}
+
+// Capture only at a stable gameplay boundary, before physical teardown. The
+// live registry remains unchanged: physics transforms update the staged copy.
+bool CapturePersistentSessionSnapshot(PersistentSnapshot::Session& out,
+    PersistentSnapshot::GuidSet& definitions)
+{
+    using namespace PersistentSnapshot;
+    try
+    {
+        if (!g_persistentItemRegistry.AuditIntegrity() || out.items.IsIntegrityBlocked()) return false;
+        Session s;
+        s.player=g_persistentPlayerGUID;s.project=g_persistentProjectGUID;s.level=g_currentLevelGUID;
+        s.items=g_persistentItemRegistry;s.containers=g_persistentContainerRegistry;
+        s.levels=g_persistentLevelPaths;s.origins=g_persistentAuthoredOrigins;
+        GuidSet defs;
+        for(const auto& row:g_collectionList)
+            if(!IsPersistentGUIDEmpty(row.definitionGUID) && !defs.insert(row.definitionGUID).second) return false;
+        if(!Validate(s,defs)) return false;
+        GuidSet sampled;
+        for(int e=1;e<=g.entityelementlist && static_cast<size_t>(e)<t.entityelement.size();++e)
+        {
+            const auto& entity=t.entityelement[e];
+            const auto* item=s.items.Find(entity.persistentGUID);
+            if(!item || item->location.type!=ItemLocationType::World || !IsEqualGUID(item->location.levelGUID,s.level))continue;
+            if(entity.bankindex<=0 || entity.collected || entity.consumed || entity.destroyme || entity.obj<=0 || !ObjectExist(entity.obj))continue;
+            if(!sampled.insert(entity.persistentGUID).second)return false;
+            const int obj=entity.obj;
+            if(!s.items.MoveToWorld(entity.persistentGUID,s.level,ObjectPositionX(obj),ObjectPositionY(obj),ObjectPositionZ(obj),
+                ObjectAngleX(obj),ObjectAngleY(obj),ObjectAngleZ(obj)))return false;
+        }
+        for(const auto& row:s.items.Records())
+            if(row.second.location.type==ItemLocationType::World && IsEqualGUID(row.second.location.levelGUID,s.level) && !sampled.count(row.first))
+            {
+                OutputDebugStringA((std::string("PERSISTENT SNAPSHOT: missing current world representation ")+PersistentGUIDToString(row.first)+"\n").c_str());return false;
+            }
+        if(!Validate(s,defs))return false;
+        out=std::move(s);definitions.swap(defs);return true;
+    }
+    catch(...){return false;}
+}
+
+// File helpers are intentionally not connected to legacy save slots yet. The
+// caller must supply a project-owned path and verify project identity on load.
+bool ReadPersistentSnapshotFile(const char* path,const PersistentSnapshot::GuidSet& defs,
+    PersistentSnapshot::Session& out)
+{
+    using namespace PersistentSnapshot;
+    if(!path || !*path)return false;
+    HANDLE h=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return false;
+    bool ok=false;Bytes bytes;
+    try
+    {
+        LARGE_INTEGER n{};
+        if(GetFileSizeEx(h,&n) && n.QuadPart>=76 && n.QuadPart<=static_cast<LONGLONG>(MaxBytes))
+        {
+            bytes.resize(static_cast<size_t>(n.QuadPart));DWORD read=0;
+            ok=ReadFile(h,bytes.data(),static_cast<DWORD>(bytes.size()),&read,nullptr) && read==bytes.size();
+        }
+    }
+    catch(...){ok=false;}
+    if(!CloseHandle(h))ok=false;
+    return ok && Decode(bytes,defs,out);
+}
+
+bool WritePersistentSnapshotFile(const char* path,const PersistentSnapshot::Session& snapshot,
+    const PersistentSnapshot::GuidSet& defs)
+{
+    using namespace PersistentSnapshot;
+    if(!path || !*path)return false;
+    try
+    {
+        Bytes bytes;
+        if(!Encode(snapshot,defs,bytes))return false;
+        GUID unique{};if(!GeneratePersistentGUID(unique))return false;
+        const std::string stage=std::string(path)+".stage-"+PersistentGUIDToString(unique);
+        if(stage.size()>=MAX_PATH)return false;
+        HANDLE h=CreateFileA(stage.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(h==INVALID_HANDLE_VALUE)return false;
+        DWORD written=0;
+        bool ok=WriteFile(h,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr) && written==bytes.size() && FlushFileBuffers(h);
+        if(!CloseHandle(h))ok=false;
+        // Decode the staged file independently and compare its canonical bytes.
+        Session verify;Bytes encoded;
+        if(ok)ok=ReadPersistentSnapshotFile(stage.c_str(),defs,verify) && Encode(verify,defs,encoded) && encoded==bytes;
+        if(ok)ok=MoveFileExA(stage.c_str(),path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+        if(!ok)DeleteFileA(stage.c_str());
+        return ok;
+    }
+    catch(...){return false;}
+}
+
+// Explicit diagnostic only. Round trip the real current session through a
+// uniquely named OS temporary file; never touch player save slots or import it.
+bool RunPersistentSessionSnapshotQA()
+{
+    using namespace PersistentSnapshot;
+    char folder[MAX_PATH]={},file[MAX_PATH]={};
+    bool ok=false, ownsTemporaryFile=false;
+    try
+    {
+        Session captured,loaded;GuidSet defs;Bytes a,b;
+        if(CapturePersistentSessionSnapshot(captured,defs) && Encode(captured,defs,a))
+        {
+            const DWORD n=GetTempPathA(MAX_PATH,folder);
+            if(n && n<MAX_PATH && GetTempFileNameA(folder,"ggp",0,file))
+            {
+                ownsTemporaryFile=true;
+                ok=WritePersistentSnapshotFile(file,captured,defs) && ReadPersistentSnapshotFile(file,defs,loaded) &&
+                    Encode(loaded,defs,b) && a==b;
+                if(ok)
+                {
+                    size_t world=0,container=0,destroyed=0;
+                    for(const auto& row:loaded.items.Records())
+                    {
+                        const auto& item=row.second;const auto& loc=item.location;
+                        if(loc.type==ItemLocationType::World)++world;
+                        else if(loc.type==ItemLocationType::Container)++container;else ++destroyed;
+                        char msg[512];snprintf(msg,sizeof(msg),"PERSISTENT SNAPSHOT: item=%s definition=%s quantity=%d type=%u owner=%s slot=%d pose=(%.3f,%.3f,%.3f;%.3f,%.3f,%.3f)\n",
+                            PersistentGUIDToString(item.instanceGUID).c_str(),PersistentGUIDToString(item.definitionGUID).c_str(),item.quantity,
+                            static_cast<unsigned>(loc.type),PersistentGUIDToString(loc.type==ItemLocationType::World?loc.levelGUID:loc.containerGUID).c_str(),
+                            loc.slot,loc.x,loc.y,loc.z,loc.rx,loc.ry,loc.rz);
+                        OutputDebugStringA(msg);
+                    }
+                    char msg[320];snprintf(msg,sizeof(msg),"PERSISTENT SNAPSHOT: roundtrip PASS items=%zu world=%zu container=%zu destroyed=%zu containers=%zu levels=%zu origins=%zu bytes=%zu\n",
+                        loaded.items.Count(),world,container,destroyed,loaded.containers.Count(),loaded.levels.size(),loaded.origins.size(),a.size());
+                    OutputDebugStringA(msg);
+                }
+            }
+        }
+    }
+    catch(...){ok=false;}
+    if(ownsTemporaryFile && !DeleteFileA(file))OutputDebugStringA("PERSISTENT SNAPSHOT: QA temporary file cleanup failed\n");
+    if(!ok)OutputDebugStringA("PERSISTENT SNAPSHOT: roundtrip FAILED; live registries unchanged\n");
+    return ok;
 }
 
 void game_preparelevel ( void )
