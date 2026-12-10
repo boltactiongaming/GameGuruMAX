@@ -24,12 +24,25 @@
 #include <vector>
 #include <cmath>
 #include <memory>
+#include <unordered_set>
+#include <algorithm>
 // Persistent GUID addons
 #include "M-RPG.h"
 #include "PersistentGUID.h"
 #include "PersistentContainerRegistry.h"
 #include "PersistentItemRegistry.h"
 extern GUID g_currentLevelGUID; // needed for persistence
+extern bool g_bPersistentTransitionLegacyRestore;
+extern int g_persistentTransitionAuthoredLimit;
+
+// This guard is active ONLY inside the legacy transition stats callback.
+static bool RejectLegacyTransitionItemWrite()
+{
+    if(!g_bPersistentTransitionLegacyRestore)return false;
+    g_persistentItemRegistry.BlockIntegrity();
+    OutputDebugStringA("PHASE5B: BLOCKED | legacy item writer invoked during authoritative transition; install matching restoregame.lua\n");
+    return true;
+}
 
 // DarkLUA needs access to the T global (but could be in two locations)
 #include "..\..\..\..\GameGuru\Include\gameguru.h"
@@ -2107,6 +2120,12 @@ static int LUA_GETTOP(lua_State* L)
  }
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
+    if(g_bPersistentTransitionLegacyRestore)
+    {
+        const int e=LUA_GETTOP(L)>=1 ? static_cast<int>(lua_tonumber(L,1)):0;
+        if(bForceMode || (e>0 && e<t.entityelement.size() && g_persistentItemRegistry.Contains(t.entityelement[e].persistentGUID)))
+        {RejectLegacyTransitionItemWrite();lua_pushinteger(L,-1);return 1;}
+    }
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
 	lua = L;
 	int n = LUA_GETTOP(L);
@@ -4147,6 +4166,7 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 
  int SpawnNewEntity(lua_State* L)
  {
+    if(RejectLegacyTransitionItemWrite()){lua_pushinteger(L,-1);return 1;}
 	 lua = L;
 	 int n = LUA_GETTOP(L);
 	 if (n < 1) return 0;
@@ -4434,6 +4454,387 @@ static int TransferPersistentResourceQuantity(lua_State* L)
      }
      catch(...) { /* logging must not undo a successful representation */ }
      return e;
+ }
+
+ // Phase 5B: registry-authoritative, in-memory level reconciliation.
+ // Only the transition boundary calls these functions; no per-frame scans.
+ struct PersistentTransitionHotkey
+ {
+     GUID definition;
+     int slot;
+ };
+ static std::vector<PersistentTransitionHotkey> g_transitionHotkeys;
+
+ void ClearPersistentTransitionInventory()
+ {
+     g_transitionHotkeys.clear();
+ }
+
+ void ClearPersistentTransitionSpawnTracking()
+ {
+     // Standalone teardown has already deleted the physical entities.
+     // Old runtime indices must never address the new map.
+     vSpawnList.clear();
+ }
+
+ static bool TransitionFailure(const char* why)
+ {
+     g_persistentItemRegistry.BlockIntegrity();
+     OutputDebugStringA((std::string("PHASE5B: BLOCKED | ")+why+"\n").c_str());
+     return false;
+ }
+
+ static bool TransitionContainerLocal(const PersistentContainer& c)
+ {
+     switch(c.scope)
+     {
+     case ContainerScope::Player: return IsEqualGUID(c.ownerGUID,g_persistentPlayerGUID);
+     case ContainerScope::Project: return IsEqualGUID(c.ownerGUID,g_persistentProjectGUID);
+     case ContainerScope::Level: return IsEqualGUID(c.ownerGUID,g_currentLevelGUID);
+     default: return false;
+     }
+ }
+
+ static int TransitionCollectionRow(const GUID& definition)
+ {
+     int row=0;
+     if(IsPersistentGUIDEmpty(definition))return 0;
+     for(int i=0;i<g_collectionList.size();++i)
+         if(IsEqualGUID(g_collectionList[i].definitionGUID,definition))
+         {if(row)return 0;row=i+1;}
+     return row;
+ }
+
+ static int TransitionRuntimeContainer(const GUID& identity)
+ {
+     int c=-1;
+     for(int i=0;i<t.inventoryContainers.size();++i)
+         if(IsEqualGUID(GetRuntimeInventoryContainerGUID(i),identity))
+         {if(c!=-1)return -2;c=i;}
+     return c;
+ }
+
+ // Check both directions of inventory ownership. Metadata-only starting weapon
+ // hotkeys are a legacy exception, carried separately by definition and slot.
+ static bool TransitionAuditInventory(bool requireComplete, bool captureHotkeys)
+ {
+     if(t.inventoryContainers.size()<2 || t.inventoryContainers.size()>MAX_INVENTORY_CONTAINERS)
+         return TransitionFailure("invalid runtime container count");
+     std::unordered_set<GUID,PersistentGUIDHash,PersistentGUIDEqual> owners, seen;
+     std::vector<PersistentTransitionHotkey> metadata;
+     for(int c=0;c<t.inventoryContainers.size();++c)
+     {
+         const GUID guid=GetRuntimeInventoryContainerGUID(c);
+         const auto* owner=g_persistentContainerRegistry.Find(guid);
+         if(!owner || !TransitionContainerLocal(*owner) || !owners.insert(guid).second ||
+             stricmp(owner->name.c_str(),t.inventoryContainers[c].Get())!=0)
+             return TransitionFailure("missing or conflicting runtime container binding");
+         if(c<2 && (owner->scope!=ContainerScope::Player ||
+             stricmp(owner->name.c_str(),c==0?"inventory:player":"inventory:hotkeys")!=0))
+             return TransitionFailure("invalid native inventory binding");
+         std::unordered_set<int> slots;
+         for(const auto& entry:t.inventoryContainer[c])
+         {
+             if(entry.slot<0 || !slots.insert(entry.slot).second || entry.collectionID<=0 || entry.collectionID>g_collectionList.size())
+                 return TransitionFailure("invalid or duplicate runtime inventory slot");
+             const GUID def=g_collectionList[entry.collectionID-1].definitionGUID;
+             if(TransitionCollectionRow(def)!=entry.collectionID)
+                 return TransitionFailure("ambiguous runtime inventory definition");
+             if(entry.e==0 && c==1 && IsPersistentGUIDEmpty(entry.persistentGUID))
+             {
+                 metadata.push_back({def,entry.slot});
+                 continue;
+             }
+             if(entry.e<=0 || entry.e>g.entityelementlist || entry.e>=t.entityelement.size() ||
+                 IsPersistentGUIDEmpty(entry.persistentGUID) || !seen.insert(entry.persistentGUID).second)
+                 return TransitionFailure("unregistered or duplicate physical inventory item");
+             auto& ent=t.entityelement[entry.e];
+             const auto* item=g_persistentItemRegistry.Find(entry.persistentGUID);
+             if(!item || item->location.type!=ItemLocationType::Container ||
+                 !IsEqualGUID(item->location.containerGUID,guid) || item->location.slot!=entry.slot ||
+                 !IsEqualGUID(item->definitionGUID,def) || !IsEqualGUID(ent.persistentGUID,entry.persistentGUID) ||
+                 ent.bankindex<=0 || ent.obj<=0 || !ObjectExist(ent.obj) || ent.consumed || ent.destroyme ||
+                 (c<2 ? ent.collected!=(c==0?1:2) :
+                     (ent.collected!=3 && !(ent.collected==0 && ent.active==0))) ||
+                 (ent.eleprof.iscollectable==2?ent.eleprof.quantity:1)!=item->quantity ||
+                 !CollectionSpawnMatchesPickupDefinition(ent,def))
+                 return TransitionFailure("inventory physical representation disagrees with registry");
+         }
+     }
+     if(requireComplete)
+         for(const auto& row:g_persistentItemRegistry.Records())
+             if(row.second.location.type==ItemLocationType::Container)
+             {
+                 const auto* owner=g_persistentContainerRegistry.Find(row.second.location.containerGUID);
+                 if(!owner || (TransitionContainerLocal(*owner) && !seen.count(row.first)))
+                     return TransitionFailure("missing current inventory representation");
+             }
+     if(captureHotkeys)g_transitionHotkeys.swap(metadata);
+     return true;
+ }
+
+ bool CapturePersistentTransitionInventory()
+ {
+     if(g_persistentItemRegistry.IsIntegrityBlocked())return false;
+     try {return TransitionAuditInventory(true,true);}
+     catch(...) {return TransitionFailure("inventory capture exception");}
+ }
+
+ static bool TransitionBindLocalContainers()
+ {
+     std::vector<const PersistentContainer*> local;
+     for(const auto& row:g_persistentContainerRegistry.Records())
+         if(TransitionContainerLocal(row.second))local.push_back(&row.second);
+     if(local.size()>MAX_INVENTORY_CONTAINERS)return TransitionFailure("too many local containers");
+     std::sort(local.begin(),local.end(),[](const PersistentContainer* a,const PersistentContainer* b){return a->name<b->name;});
+     for(const auto* owner:local)
+     {
+         // Runtime IDs 0/1 are always the engine's native containers. Other
+         // names may have been bound by entity init, or need re-creating here.
+         int c=TransitionRuntimeContainer(owner->containerGUID);
+         if(c==-2)return TransitionFailure("duplicate runtime container binding");
+         if(c<0)
+         {
+             for(int i=0;i<t.inventoryContainers.size();++i)
+                 if(stricmp(owner->name.c_str(),t.inventoryContainers[i].Get())==0)
+                     return TransitionFailure("container name belongs to a different identity");
+             if(t.inventoryContainers.size()>=MAX_INVENTORY_CONTAINERS)
+                 return TransitionFailure("runtime container limit reached");
+             c=static_cast<int>(t.inventoryContainers.size());
+             // cStr accepts a mutable C string, as in MakeInventoryContainer.
+             std::vector<char> runtimeName(owner->name.begin(), owner->name.end());
+             runtimeName.push_back('\0');
+             t.inventoryContainers.push_back(runtimeName.data());
+             t.inventoryContainer[c].clear();
+             if(!BindRuntimeInventoryContainer(c,owner->scope,owner->ownerGUID,owner->name) ||
+                 !IsEqualGUID(GetRuntimeInventoryContainerGUID(c),owner->containerGUID))
+             {
+                 t.inventoryContainers.pop_back();
+                 return TransitionFailure("container restoration binding failed");
+             }
+         }
+         if(stricmp(owner->name.c_str(),t.inventoryContainers[c].Get())!=0 ||
+             !DeclareInventoryContainerScope(owner->name,owner->scope))
+             return TransitionFailure("container declaration mismatch");
+     }
+     return true;
+ }
+
+ static bool TransitionRestoreLegacyHotkeys()
+ {
+     // A destination start marker may populate metadata-only hotkeys. During
+     // a transition the incoming player's metadata takes precedence, just as
+     // the legacy global-state restore did. Never replace a physical item.
+     auto& hotkeys=t.inventoryContainer[1];
+     std::vector<inventoryContainerType> replacement;
+     std::unordered_set<int> slots;
+     for(const auto& entry:hotkeys)
+     {
+         if(entry.e==0 && IsPersistentGUIDEmpty(entry.persistentGUID))continue;
+         replacement.push_back(entry);
+         if(!slots.insert(entry.slot).second)return TransitionFailure("duplicate hotkey slot");
+     }
+     const GUID owner=GetRuntimeInventoryContainerGUID(1);
+     for(const auto& saved:g_transitionHotkeys)
+     {
+         const int collection=TransitionCollectionRow(saved.definition);
+         if(!collection || saved.slot<0 || !slots.insert(saved.slot).second)
+             return TransitionFailure("legacy hotkey metadata conflict");
+         for(const auto& row:g_persistentItemRegistry.Records())
+             if(row.second.location.type==ItemLocationType::Container &&
+                IsEqualGUID(row.second.location.containerGUID,owner) && row.second.location.slot==saved.slot)
+                 return TransitionFailure("legacy hotkey overlaps a persistent item");
+         inventoryContainerType entry{};entry.e=0;entry.collectionID=collection;entry.slot=saved.slot;
+         replacement.push_back(entry);
+     }
+     hotkeys.swap(replacement);
+     return true;
+ }
+
+ static void TransitionRefreshLuaEntity(int e)
+ {
+     // Authored objects have already run Init, and legacy Lua loaded index-keyed
+     // data. Refresh the native fields without invoking their Init a second time.
+     const int old=t.e,oldObj=t.tobj,oldFrame=t.tfrm;
+     t.e=e;t.tobj=t.entityelement[e].obj;t.tfrm=0;
+     t.entityelement[e].lua.firsttime=0;
+     extern void lua_ensureentityglobalarrayisinitialised(void);
+     lua_ensureentityglobalarrayisinitialised();
+     t.e=old;t.tobj=oldObj;t.tfrm=oldFrame;
+ }
+
+ static bool TransitionSuppressEntity(int e)
+ {
+     auto& ent=t.entityelement[e];
+     if(ent.obj>0 && ObjectExist(ent.obj))
+     {
+         if(ent.collected==0)ParkCollectedEntity(e,3);
+         else {const int old=t.e;t.e=e;entity_lua_collisionoff();t.e=old;}
+         HideObject(ent.obj);
+     }
+     if(ent.attachmentobj>0 && ObjectExist(ent.attachmentobj))HideObject(ent.attachmentobj);
+     ent.collected=3;ent.active=0;ent.lua.flagschanged=0;ent.eleprof.phyalways=0;
+     // Do not call Destroy or delete the authored element. Its GUID is still
+     // provenance for the original FPM and must survive on future loads.
+     TransitionRefreshLuaEntity(e);
+     return true;
+ }
+
+ static bool TransitionPlaceExistingWorld(int e,const PersistentItemInstance& record,bool restorePose)
+ {
+     auto& ent=t.entityelement[e];
+     if(ent.obj<=0 || !ObjectExist(ent.obj) || ent.collected || ent.consumed || ent.destroyme)
+         return TransitionFailure("existing world object unavailable");
+     if(!CollectionSpawnMatchesPickupDefinition(ent,record.definitionGUID))
+         return TransitionFailure("existing world definition mismatch");
+     ent.eleprof.quantity=record.quantity;
+     if(restorePose)
+     {
+         const auto& loc=record.location;
+         ent.x=loc.x;ent.y=loc.y;ent.z=loc.z;ent.rx=loc.rx;ent.ry=loc.ry;ent.rz=loc.rz;
+         const bool hadPhysics=ent.usingphysicsnow==1;
+         const int old=t.e;t.e=e;
+         if(hadPhysics)entity_lua_collisionoff();
+         PositionObject(ent.obj,loc.x,loc.y,loc.z);
+         RotateObject(ent.obj,loc.rx,loc.ry,loc.rz);
+         if(hadPhysics)entity_lua_collisionon();
+         t.e=old;
+         ent.beenmoved=1;
+     }
+     TransitionRefreshLuaEntity(e);
+     return true;
+ }
+
+ static bool TransitionBindExistingItem(int e,const PersistentItemInstance& record,int c)
+ {
+     const auto& loc=record.location;
+     for(const auto& entry:t.inventoryContainer[c])
+         if(entry.slot==loc.slot)
+         {
+             if(entry.e==e && IsEqualGUID(entry.persistentGUID,record.instanceGUID))
+             {TransitionRefreshLuaEntity(e);return true;} // already audited
+             return TransitionFailure("occupied saved inventory slot");
+         }
+     auto& ent=t.entityelement[e];
+     if(ent.obj<=0 || !ObjectExist(ent.obj) || ent.collected || ent.consumed || ent.destroyme ||
+         !CollectionSpawnMatchesPickupDefinition(ent,record.definitionGUID))
+         return TransitionFailure("cannot reuse authored inventory representation");
+     const int collection=TransitionCollectionRow(record.definitionGUID);
+     if(!collection)return TransitionFailure("missing inventory definition row");
+     if(c==1 && t.entityprofile[ent.bankindex].isweapon>0)
+         for(const auto& entry:t.inventoryContainer[c])
+             if(entry.collectionID==collection)return TransitionFailure("duplicate hotkey weapon");
+     inventoryContainerType entry{};entry.e=e;entry.collectionID=collection;entry.slot=loc.slot;entry.persistentGUID=record.instanceGUID;
+     if(!BindInventoryItemIdentity(entry))return TransitionFailure("authored inventory identity mismatch");
+     ent.eleprof.quantity=record.quantity;
+     t.inventoryContainer[c].push_back(entry);
+     ParkCollectedEntity(e,c==0?1:c==1?2:3);
+     ent.active=c<2?1:0;
+     TransitionRefreshLuaEntity(e);
+     return true;
+ }
+
+ bool ReconcilePersistentLevelRepresentations(int authoredLimit,bool revisit)
+ {
+     if(g_persistentItemRegistry.IsIntegrityBlocked())return false;
+     try
+     {
+         if(!g_persistentItemRegistry.AuditIntegrity() || !TransitionBindLocalContainers() ||
+             !TransitionAuditInventory(false,false) || !TransitionRestoreLegacyHotkeys())
+             return TransitionFailure("incoming container or registry preflight failed");
+         std::unordered_map<GUID,int,PersistentGUIDHash,PersistentGUIDEqual> physical;
+         for(int e=1;e<=g.entityelementlist && e<t.entityelement.size();++e)
+         {
+             const auto& ent=t.entityelement[e];
+             if(ent.bankindex<=0 || !g_persistentItemRegistry.Contains(ent.persistentGUID))continue;
+             if(!physical.emplace(ent.persistentGUID,e).second)
+                 return TransitionFailure("duplicate physical identity in destination");
+         }
+         std::vector<GUID> ordered;
+         for(const auto& row:g_persistentItemRegistry.Records())ordered.push_back(row.first);
+         std::sort(ordered.begin(),ordered.end(),[](const GUID& a,const GUID& b){return PersistentGUIDToString(a)<PersistentGUIDToString(b);});
+         // Preflight the committed definitions for all missing local items before
+         // suppressing originals. A missing bank/template must not mint a new ID.
+         for(const auto& guid:ordered)
+         {
+             const auto& item=*g_persistentItemRegistry.Find(guid);
+             const auto& loc=item.location;
+             bool wanted=loc.type==ItemLocationType::World && IsEqualGUID(loc.levelGUID,g_currentLevelGUID);
+             if(loc.type==ItemLocationType::Container)
+             {
+                 const auto* owner=g_persistentContainerRegistry.Find(loc.containerGUID);
+                 if(!owner || owner->scope==ContainerScope::Entity)return TransitionFailure("unsupported or missing container owner");
+                 wanted=TransitionContainerLocal(*owner);
+                 if(wanted && TransitionRuntimeContainer(loc.containerGUID)<0)return TransitionFailure("local container binding missing");
+             }
+             if(wanted && !physical.count(guid))
+             {
+                 auto record=std::make_unique<entitytype>();
+                 if(!rpg_get_committed_collection_spawn(item.definitionGUID,*record) ||
+                    !CollectionSpawnMatchesPickupDefinition(*record,item.definitionGUID) ||
+                    (record->eleprof.iscollectable!=1 && record->eleprof.iscollectable!=2) ||
+                    (record->eleprof.iscollectable==1 && item.quantity!=1))
+                     return TransitionFailure("missing or unsupported committed definition during preflight");
+             }
+         }
+         int reusedWorld=0,restoredWorld=0,reusedInventory=0,restoredInventory=0,suppressed=0;
+         const size_t before=g_persistentItemRegistry.Count();
+         for(const auto& guid:ordered)
+         {
+             const PersistentItemInstance item=*g_persistentItemRegistry.Find(guid);
+             const auto& loc=item.location;
+             const auto it=physical.find(guid);
+             const int e=it==physical.end()?0:it->second;
+             const bool world=loc.type==ItemLocationType::World && IsEqualGUID(loc.levelGUID,g_currentLevelGUID);
+             int c=-1;
+             if(loc.type==ItemLocationType::Container)
+             {
+                 const auto* owner=g_persistentContainerRegistry.Find(loc.containerGUID);
+                 if(owner && TransitionContainerLocal(*owner))c=TransitionRuntimeContainer(loc.containerGUID);
+             }
+             if(world)
+             {
+                 if(e){if(!TransitionPlaceExistingWorld(e,item,revisit && e<=authoredLimit))return false;++reusedWorld;}
+                 else {if(persistent_restore_collection_instance(guid)<=0)return TransitionFailure("missing world restoration failed");++restoredWorld;}
+             }
+             else if(c>=0)
+             {
+                 if(e){if(!TransitionBindExistingItem(e,item,c))return false;++reusedInventory;}
+                 else {if(persistent_restore_collection_instance(guid)<=0)return TransitionFailure("missing inventory restoration failed");++restoredInventory;}
+             }
+             else if(e)
+             {
+                 if(!TransitionSuppressEntity(e))return false;
+                 ++suppressed;
+                 OutputDebugStringA((std::string("PHASE5B: suppressed authored representation GUID=")+PersistentGUIDToString(guid)+"\n").c_str());
+             }
+         }
+         if(g_persistentItemRegistry.Count()!=before || !TransitionAuditInventory(true,false) || !g_persistentItemRegistry.AuditIntegrity())
+             return TransitionFailure("post-reconciliation audit failed");
+         char msg[320];snprintf(msg,sizeof(msg),"PHASE5B: reconcile PASS worldReused=%d worldRestored=%d inventoryReused=%d inventoryRestored=%d suppressed=%d registry=%zu\n",
+             reusedWorld,restoredWorld,reusedInventory,restoredInventory,suppressed,before);
+         OutputDebugStringA(msg);
+         return true;
+     }
+     catch(...) {return TransitionFailure("level reconciliation exception");}
+ }
+
+
+ static int PersistentTransitionOwnsItems(lua_State* L)
+ {
+     lua_pushinteger(L,g_bPersistentTransitionLegacyRestore?1:0);return 1;
+ }
+ static int PersistentTransitionRestoresEntity(lua_State* L)
+ {
+     const int e=LUA_GETTOP(L)==1?static_cast<int>(lua_tonumber(L,1)):0;
+     bool allowed=e>0 && e<=g_persistentTransitionAuthoredLimit && e<=g.entityelementlist && e<t.entityelement.size();
+     if(allowed)
+     {
+         const auto& ent=t.entityelement[e];
+         allowed=ent.bankindex>0 && !g_persistentItemRegistry.Contains(ent.persistentGUID) &&
+             !(ent.eleprof.iscollectable>0 && ent.x==-99999 && ent.y==-99999 && ent.z==-99999);
+     }
+     lua_pushinteger(L,allowed?1:0);return 1;
  }
 
  extern bool RunPersistentSessionSnapshotQA();
@@ -10890,6 +11291,7 @@ int MoveInventoryItem (lua_State* L)
 }
 int DeleteAllInventoryContainers (lua_State* L)
 {
+    if(RejectLegacyTransitionItemWrite())return 0;
 	for (int c = 0; c < t.inventoryContainers.size(); c++)
 	{
 		t.inventoryContainer[c].clear();
@@ -10901,6 +11303,7 @@ int DeleteAllInventoryContainers (lua_State* L)
 }
 int AddInventoryItem (lua_State* L)
 {
+    if(RejectLegacyTransitionItemWrite())return 0;
 	lua = L;
 	int n = LUA_GETTOP(L);
 	if (n < 4) return 0;
@@ -15588,6 +15991,8 @@ void addFunctions()
 	lua_register(lua, "SpawnCollectionEntity", SpawnCollectionEntity);
 	lua_register(lua, "RestorePersistentEntity", RestorePersistentEntity);
 	lua_register(lua, "PersistentSnapshotQA", PersistentSnapshotQA);
+	lua_register(lua, "PersistentTransitionOwnsItems", PersistentTransitionOwnsItems);
+	lua_register(lua, "PersistentTransitionRestoresEntity", PersistentTransitionRestoresEntity);
 	lua_register(lua, "DeleteNewEntity", DeleteNewEntity);
 
 	lua_register(lua, "GetAmmoClipMax", GetAmmoClipMax);

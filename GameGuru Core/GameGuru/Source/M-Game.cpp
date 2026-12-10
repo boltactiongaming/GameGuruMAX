@@ -67,6 +67,21 @@ bool g_bResetHasForLevelGeneration = false;
 // I didn't want to cause regressive bugs, so I just added my own global to track
 bool g_bPersistentInitialLevelSetup = false;
 
+// Phase 5B is deliberately limited to actual single-player game level loops.
+// A single-map editor test cannot perform the real transition path.
+bool g_bPersistentTransitionLegacyRestore = false;
+int g_persistentTransitionAuthoredLimit = 0;
+static bool g_persistentReconcilePending = false;
+static bool g_persistentRevisit = false;
+static bool g_persistentTransitionCaptured = false;
+static int g_persistentPreviousStoredBoundary = -1;
+extern bool CapturePersistentTransitionInventory();
+extern bool ReconcilePersistentLevelRepresentations(int authoredLimit,bool revisit);
+extern void ClearPersistentTransitionInventory();
+extern void ClearPersistentTransitionSpawnTracking();
+bool CapturePersistentSessionSnapshot(PersistentSnapshot::Session& out,PersistentSnapshot::GuidSet& definitions);
+
+
 // IG-D: session-local provenance. Do not silently re-key copied maps or
 // authored entities. Phase 5 must audit before publishing a snapshot.
 static std::unordered_map<GUID, std::string, PersistentGUIDHash, PersistentGUIDEqual> g_persistentLevelPaths;
@@ -76,6 +91,17 @@ static void ClearPersistentSessionIntegrity()
 {
     g_persistentLevelPaths.clear();
     g_persistentAuthoredOrigins.clear();
+    g_bPersistentTransitionLegacyRestore=false;
+    g_persistentTransitionAuthoredLimit=0;
+    g_persistentReconcilePending=false;
+    g_persistentRevisit=false;
+    g_persistentTransitionCaptured=false;
+    if(g_persistentPreviousStoredBoundary>=0)
+    {
+        t.storedentityelementlist=g_persistentPreviousStoredBoundary;
+        g_persistentPreviousStoredBoundary=-1;
+    }
+    ClearPersistentTransitionInventory();
 }
 
 static bool RejectPersistentLevel(const char* reason)
@@ -2258,6 +2284,9 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 	}
 
 
+	// Keep the legacy non-item stats/quest/global restoration. During this
+    // callback the matched restoregame.lua must not rebuild physical items.
+    g_bPersistentTransitionLegacyRestore=g_persistentReconcilePending;
 	// if reloading standalone level, need to restore basic stats from LUA save file
 	// must now reload preserved state of level when enter it (g_LevelFilename)
 	if (!g_Storyboard_Starting_New_Level)
@@ -2271,6 +2300,20 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 		LuaCall();
 	}
 	g_Storyboard_Starting_New_Level = false;
+    g_bPersistentTransitionLegacyRestore=false;
+    if(g_persistentReconcilePending)
+    {
+        if(!g_persistentTransitionCaptured || g_persistentItemRegistry.IsIntegrityBlocked() ||
+            !ReconcilePersistentLevelRepresentations(g_persistentTransitionAuthoredLimit,g_persistentRevisit))
+        {
+            RejectPersistentLevel("Phase 5B transition reconciliation failed; exit this session");
+            t.visuals.generalprompt_s="PERSISTENCE BLOCKED - EXIT SESSION AND CHECK LOG";
+            t.visuals.generalpromptstatetimer=Timer()+15000;
+        }
+        g_persistentTransitionCaptured=false;
+        g_persistentReconcilePending=false;
+        LuaSetInt("g_EntityElementMax",g.entityelementlist);
+    }
 
 	// one final command to improve static physics performance
 	physics_finalize ( );
@@ -2682,6 +2725,23 @@ void game_masterroot_gameloop_afterloopcode(int iUseVRTest)
 	extern void GuruLoopStopExtraThread(void);
 	GuruLoopStopExtraThread();
 
+    // Before Lua saves, resets or physics teardown, commit current world poses
+    // from a validated detached snapshot. No file I/O is needed for a travel.
+    g_persistentTransitionCaptured=false;
+    if(t.game.gameisexe==1 && t.game.runasmultiplayer==0 && !g_persistentItemRegistry.IsIntegrityBlocked())
+    {
+        PersistentSnapshot::Session staged;
+        PersistentSnapshot::GuidSet definitions;
+        if(CapturePersistentSessionSnapshot(staged,definitions) && CapturePersistentTransitionInventory())
+        {
+            g_persistentItemRegistry=std::move(staged.items);
+            g_persistentTransitionCaptured=true;
+            char msg[192];snprintf(msg,sizeof(msg),"PHASE5B: departure captured level=%s registry=%zu\n",
+                PersistentGUIDToString(g_currentLevelGUID).c_str(),g_persistentItemRegistry.Count());
+            OutputDebugStringA(msg);
+        }
+        else RejectPersistentLevel("Phase 5B departure capture failed; previous registry retained");
+    }
 	// first save current level stats before reset LUA
 	// must now preserve state of level when leave it
 	char pLUACustomSaveCall[256];
@@ -4070,6 +4130,18 @@ void game_preparelevel ( void )
 	decal_loadonlyactivedecals ( );
 	if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
 
+	// Record the actual loaded level boundary before script Init can spawn objects.
+    g_persistentTransitionAuthoredLimit=g.entityelementlist;
+    if(t.game.gameisexe==1 && t.game.runasmultiplayer==0)
+    {
+        // Standalone maps have different authored limits. The runtime allocator
+        // and deletion guard must not use the previous map's boundary. Preserve
+        // the editor's backup count for return from a session.
+        if(g_persistentPreviousStoredBoundary<0)g_persistentPreviousStoredBoundary=t.storedentityelementlist;
+        t.storedentityelementlist=g_persistentTransitionAuthoredLimit;
+    }
+    g_persistentRevisit=g_persistentLevelPaths.find(g_currentLevelGUID)!=g_persistentLevelPaths.end();
+    g_persistentReconcilePending=!g_bPersistentInitialLevelSetup && t.game.gameisexe==1 && t.game.runasmultiplayer==0;
 	// Register authored physical collectibles.
 	RegisterLevelPersistentItems();
 
@@ -4430,6 +4502,7 @@ void game_freelevel ( void )
 
 		// only for standalone as test game needs entities for editor :)
 		entity_delete();
+        ClearPersistentTransitionSpawnTracking();
 		ClearAnyLightMapInternalTextures();
 
 		//PE: Delete all entitybank textures used.
