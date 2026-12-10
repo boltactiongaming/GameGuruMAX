@@ -4158,47 +4158,129 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 	 return 1;
  }
 
- // IG-C3d2: new physical collection item, by definition GUID, at a caller-
- // supplied world position. Not an inventory transfer or a replacement clone.
+ // IG-C3d3: direct creation is a world ownership transaction. Crafting and
+ // stack splitting own their separate registry transactions; do not register
+ // inside the low-level allocator used by all of those paths.
+ int DeleteNewEntity(lua_State* L);
+
+ // Until inventory lookup is definition-GUID based, ensure the existing
+ // pickup resolver will choose the same definition we are about to register.
+ static bool CollectionSpawnMatchesPickupDefinition(entitytype& entity, const GUID& definition)
+ {
+     const int bank = entity.bankindex;
+     if (bank <= 0 || bank > g.entidmaster || bank >= t.entityprofile.size()) return false;
+     int collection = 0;
+     if (t.entityprofile[bank].isweapon > 0)
+         collection = find_rpg_collectionindex(t.entityprofile[bank].isweapon_s.Get());
+     if (collection <= 0) collection = find_rpg_collectionindex(entity.eleprof.name_s.Get());
+     return collection > 0 && collection <= g_collectionList.size() &&
+         IsEqualGUID(g_collectionList[collection-1].definitionGUID, definition);
+ }
+
  static int SpawnCollectionEntity(lua_State* L)
  {
      lua = L;
-     auto fail = [L]() -> int { lua_pushinteger(L, -1); return 1; };
-     if (LUA_GETTOP(L) != 4 || lua_type(L,1) != LUA_TSTRING) return fail();
+     auto fail = [L](const char* why) -> int {
+         char message[256];
+         snprintf(message,sizeof(message),"IG COLLECTION SPAWN: rejected: %s\n",why);
+         OutputDebugStringA(message);
+         lua_pushinteger(L, -1); return 1;
+     };
+     if (LUA_GETTOP(L) != 4 || lua_type(L,1) != LUA_TSTRING) return fail("invalid arguments");
      size_t length = 0; const char* key = lua_tolstring(L,1,&length);
-     if (!key || length != 36 || strlen(key) != length) return fail();
+     if (!key || length != 36 || strlen(key) != length) return fail("invalid definition GUID");
      float xyz[3];
      for (int i = 0; i < 3; ++i)
      {
-         if (lua_type(L,i+2) != LUA_TNUMBER) return fail();
+         if (lua_type(L,i+2) != LUA_TNUMBER) return fail("invalid position type");
          const lua_Number value = lua_tonumber(L,i+2);
-         if (!std::isfinite(value) || value < -1000000.0 || value > 1000000.0) return fail();
+         if (!std::isfinite(value) || value < -1000000.0 || value > 1000000.0) return fail("invalid position");
          xyz[i] = static_cast<float>(value);
      }
+     const GUID level = g_currentLevelGUID;
+     if (IsPersistentGUIDEmpty(level)) return fail("no current persistent level");
      GUID definition = {};
-     for (const auto& item : g_collectionList)
-     {
-         if (stricmp(PersistentGUIDToString(item.definitionGUID).c_str(), key) != 0) continue;
-         if (!IsPersistentGUIDEmpty(definition)) return fail();
-         definition = item.definitionGUID;
-     }
-     if (IsPersistentGUIDEmpty(definition)) return fail();
+     int e = -1;
+     // The authoritative allocator appends past the stored map boundary.
+     // Use ordinary runtime deletion on a failed registration, never touch a
+     // pre-existing entity or an existing registry record with the same GUID.
+     auto rollback = [&]() {
+         if (e <= t.storedentityelementlist || e <= 0 || e >= t.entityelement.size()) return;
+         const int savedSelection = t.tentitytoselect, savedUpdate = t.tupdatee, savedPhysics = t.tphyobj;
+         lua_settop(L,0); lua_pushinteger(L,e); DeleteNewEntity(L); lua_settop(L,0);
+         t.tentitytoselect = savedSelection; t.tupdatee = savedUpdate; t.tphyobj = savedPhysics;
+         OutputDebugStringA("IG COLLECTION SPAWN: unregistered allocation rolled back\n");
+     };
+     PersistentItemInstance item;
      try
      {
+         for (const auto& row : g_collectionList)
+         {
+             if (stricmp(PersistentGUIDToString(row.definitionGUID).c_str(), key) != 0) continue;
+             if (!IsPersistentGUIDEmpty(definition)) return fail("ambiguous definition GUID");
+             definition = row.definitionGUID;
+         }
+         if (IsPersistentGUIDEmpty(definition)) return fail("unknown definition GUID");
          auto record = std::make_unique<entitytype>();
-         if (!rpg_get_committed_collection_spawn(definition,*record)) return fail();
+         if (!rpg_get_committed_collection_spawn(definition,*record)) return fail("committed definition unavailable");
+         if (!CollectionSpawnMatchesPickupDefinition(*record,definition)) return fail("pickup definition mismatch");
+         // One non-stackable item represents one instance. Resource stacks
+         // retain their positive committed starting quantity (legacy -1 was
+         // normalized by the authoritative decoder). No live-source quantity.
+         const int kind = record->eleprof.iscollectable;
+         if (kind == 1) record->eleprof.quantity = 1;
+         const int quantity = record->eleprof.quantity;
+         if ((kind != 1 && kind != 2) || quantity <= 0) return fail("invalid committed quantity");
          vSpawnList.reserve(vSpawnList.size()+1);
-         int e = entity_spawn_committed_collection(*record,xyz[0],xyz[1],xyz[2]);
-         if (e <= 0) return fail();
+         e = entity_spawn_committed_collection(*record,xyz[0],xyz[1],xyz[2]);
+         if (e <= 0) return fail("allocation failed");
+         if (e <= t.storedentityelementlist || e >= t.entityelement.size()) return fail("allocator returned invalid slot");
          vSpawnList.push_back(e);
-         char msg[256];
+         auto& entity = t.entityelement[e];
+         if (entity.bankindex != record->bankindex || entity.collected || entity.consumed || entity.destroyme ||
+             entity.eleprof.iscollectable != kind || entity.eleprof.quantity != quantity ||
+             IsPersistentGUIDEmpty(entity.persistentGUID) ||
+             !IsEqualGUID(level,g_currentLevelGUID) || !CollectionSpawnMatchesPickupDefinition(entity,definition) ||
+             entity.obj <= 0 || !ObjectExist(entity.obj))
+         {
+             rollback(); return fail("invalid allocated item state");
+         }
+         item.instanceGUID = entity.persistentGUID;
+         item.definitionGUID = definition;
+         item.quantity = quantity;
+         item.location.type = ItemLocationType::World;
+         item.location.levelGUID = level;
+         // Sample the actual initialized engine transform (physics may have
+         // adjusted Y), not the serialized position of the authored template.
+         item.location.x = ObjectPositionX(entity.obj);
+         item.location.y = ObjectPositionY(entity.obj);
+         item.location.z = ObjectPositionZ(entity.obj);
+         item.location.rx = ObjectAngleX(entity.obj);
+         item.location.ry = ObjectAngleY(entity.obj);
+         item.location.rz = ObjectAngleZ(entity.obj);
+         if (!g_persistentItemRegistry.Register(item))
+         {
+             rollback(); return fail("world registration failed");
+         }
+     }
+     catch (...) { rollback(); return fail("world creation failed"); }
+     // Registration is now committed. Diagnostic allocation failure must not
+     // turn a successful creation into a reported failure or delete the item.
+     try
+     {
+         char msg[640];
          snprintf(msg,sizeof(msg),"IG COLLECTION SPAWN: created definition=%s instance=%s e=%d strength=%d health=%d\n",
-             key,PersistentGUIDToString(t.entityelement[e].persistentGUID).c_str(),e,
+             PersistentGUIDToString(definition).c_str(),PersistentGUIDToString(item.instanceGUID).c_str(),e,
              t.entityelement[e].eleprof.strength,t.entityelement[e].health);
          OutputDebugStringA(msg);
-         lua_pushinteger(L,e); return 1;
+         snprintf(msg,sizeof(msg),"PERSISTENT CREATE: World | Entity=%d | GUID=%s | Definition=%s | Level=%s | Quantity=%d | Position=(%.3f,%.3f,%.3f) | Registry total=%zu\n",
+             e,PersistentGUIDToString(item.instanceGUID).c_str(),PersistentGUIDToString(definition).c_str(),
+             PersistentGUIDToString(level).c_str(),item.quantity,
+             item.location.x,item.location.y,item.location.z,g_persistentItemRegistry.Count());
+         OutputDebugStringA(msg);
      }
-     catch (...) { return fail(); }
+     catch (...) { /* diagnostics only, transaction already committed */ }
+     lua_pushinteger(L,e); return 1;
  }
 
  void CleanUpSpawedObject(void)
