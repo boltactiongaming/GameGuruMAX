@@ -31,14 +31,16 @@
 #include "PersistentGUID.h"
 #include "PersistentContainerRegistry.h"
 #include "PersistentItemRegistry.h"
+#include "PersistentSaveSlot.h"
 extern GUID g_currentLevelGUID; // needed for persistence
 extern bool g_bPersistentTransitionLegacyRestore;
 extern int g_persistentTransitionAuthoredLimit;
+extern int PersistentGameSlotStatus();
 
 // This guard is active ONLY inside the legacy transition stats callback.
 static bool RejectLegacyTransitionItemWrite()
 {
-    if(!g_bPersistentTransitionLegacyRestore)return false;
+    if(!g_bPersistentTransitionLegacyRestore && PersistentGameSlotStatus()!=2)return false;
     g_persistentItemRegistry.BlockIntegrity();
     OutputDebugStringA("PHASE5B: BLOCKED | legacy item writer invoked during authoritative transition; install matching restoregame.lua\n");
     return true;
@@ -2120,7 +2122,7 @@ static int LUA_GETTOP(lua_State* L)
  }
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
-    if(g_bPersistentTransitionLegacyRestore)
+    if(g_bPersistentTransitionLegacyRestore || PersistentGameSlotStatus()==2)
     {
         const int e=LUA_GETTOP(L)>=1 ? static_cast<int>(lua_tonumber(L,1)):0;
         if(bForceMode || (e>0 && e<t.entityelement.size() && g_persistentItemRegistry.Contains(t.entityelement[e].persistentGUID)))
@@ -4464,6 +4466,41 @@ static int TransferPersistentResourceQuantity(lua_State* L)
      int slot;
  };
  static std::vector<PersistentTransitionHotkey> g_transitionHotkeys;
+ void GetPersistentSlotHotkeys(std::vector<PersistentSaveSlot::Hotkey>& out)
+ {
+     out.clear();for(const auto& h:g_transitionHotkeys)out.push_back({h.definition,h.slot});
+ }
+ void SetPersistentSlotHotkeys(const std::vector<PersistentSaveSlot::Hotkey>& in)
+ {
+     std::vector<PersistentTransitionHotkey> next;for(const auto& h:in)next.push_back({h.definition,h.slot});g_transitionHotkeys.swap(next);
+ }
+ extern bool SavePersistentGameSlot(int,const std::string&);
+ extern bool PersistentGameSlotEnabled();
+ static int PersistentSlotEnabled(lua_State* L){lua_pushinteger(L,PersistentGameSlotEnabled()?1:0);return 1;}
+ extern bool BeginPersistentGameSlotLoad(int);
+ extern int PersistentGameSlotStatus();
+ extern const std::string* PersistentGameSlotBody();
+ extern bool FinishPersistentGameSlotLoad(bool);
+ extern void MarkPersistentGameSlotLevelCache(int,bool);
+ static int PersistentSlotSave(lua_State* L)
+ {
+     size_t size=0;const char* s=LUA_GETTOP(L)==2?lua_tolstring(L,2,&size):nullptr;
+     const double raw=LUA_GETTOP(L)==2?lua_tonumber(L,1):0;
+     const int slot=raw>=1 && raw<=9999 && std::floor(raw)==raw?static_cast<int>(raw):0;
+     bool ok=false;try{if(s&&size<=PersistentSaveSlot::MaxLegacy)ok=SavePersistentGameSlot(slot,std::string(s,size));}catch(...){}
+     lua_pushinteger(L,ok?1:0);return 1;
+ }
+ static int PersistentSlotBeginLoad(lua_State* L)
+ {
+     const double raw=LUA_GETTOP(L)==1?lua_tonumber(L,1):0;
+     const int slot=raw>=1 && raw<=9999 && std::floor(raw)==raw?static_cast<int>(raw):0;
+     lua_pushinteger(L,BeginPersistentGameSlotLoad(slot)?1:0);return 1;
+ }
+ static int PersistentSlotStatus(lua_State* L){lua_pushinteger(L,PersistentGameSlotStatus());return 1;}
+ static int PersistentSlotBody(lua_State* L){const auto* body=PersistentGameSlotBody();if(body)lua_pushstring(L,body->c_str());else lua_pushnil(L);return 1;}
+ static int PersistentSlotFinishLoad(lua_State* L){const bool ok=FinishPersistentGameSlotLoad(LUA_GETTOP(L)==1&&lua_tonumber(L,1)==1);lua_pushinteger(L,ok?1:0);return 1;}
+ static int PersistentSlotMarkLevelCache(lua_State* L){if(LUA_GETTOP(L)==2)MarkPersistentGameSlotLevelCache(static_cast<int>(lua_tonumber(L,1)),lua_tonumber(L,2)==1);return 0;}
+
 
  void ClearPersistentTransitionInventory()
  {
@@ -15991,6 +16028,13 @@ void addFunctions()
 	lua_register(lua, "SpawnCollectionEntity", SpawnCollectionEntity);
 	lua_register(lua, "RestorePersistentEntity", RestorePersistentEntity);
 	lua_register(lua, "PersistentSnapshotQA", PersistentSnapshotQA);
+    lua_register(lua, "PersistentSlotSave", PersistentSlotSave);
+    lua_register(lua, "PersistentSlotEnabled", PersistentSlotEnabled);
+    lua_register(lua, "PersistentSlotBeginLoad", PersistentSlotBeginLoad);
+    lua_register(lua, "PersistentSlotStatus", PersistentSlotStatus);
+    lua_register(lua, "PersistentSlotBody", PersistentSlotBody);
+    lua_register(lua, "PersistentSlotFinishLoad", PersistentSlotFinishLoad);
+    lua_register(lua, "PersistentSlotMarkLevelCache", PersistentSlotMarkLevelCache);
 	lua_register(lua, "PersistentTransitionOwnsItems", PersistentTransitionOwnsItems);
 	lua_register(lua, "PersistentTransitionRestoresEntity", PersistentTransitionRestoresEntity);
 	lua_register(lua, "DeleteNewEntity", DeleteNewEntity);
