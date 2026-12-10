@@ -171,6 +171,125 @@ void AddWPETextures(char* filename);
 //Persistent GUID
 GUID g_currentLevelGUID = {};
 
+// IG-C.4: only an intact header from the current extracted level is authoritative.
+// A newly created editor map owns a GUID before it has a saved header.
+static bool g_levelIdentityHeaderBlocked = false;
+
+enum class LevelIdentityHeader { Invalid, Legacy, Committed };
+
+static LevelIdentityHeader DecodeLevelIdentityHeader(FILE* file, GUID& guid, int& major, int& minor)
+{
+    guid = GUID{};
+    major = 1; minor = 0;
+    if (!file) return LevelIdentityHeader::Invalid;
+    uint32_t version[2] = {};
+    if (fread(version, sizeof(uint32_t), 2, file) != 2) return LevelIdentityHeader::Invalid;
+    // The old headers contain version words only. Do not interpret an unknown
+    // future format or a damaged v1.1 as a legacy map eligible for migration.
+    if ((version[0] == 0 && version[1] <= 0x7fffffffU) || (version[0] == 1 && version[1] == 0))
+    {
+        major = static_cast<int>(version[0]); minor = static_cast<int>(version[1]);
+        return LevelIdentityHeader::Legacy;
+    }
+    if (version[0] != 1 || version[1] != 1) return LevelIdentityHeader::Invalid;
+    GUID candidate = {};
+    static_assert(sizeof(GUID) == 16, "Unexpected GUID size");
+    if (fread(&candidate, sizeof(candidate), 1, file) != 1 || IsPersistentGUIDEmpty(candidate))
+        return LevelIdentityHeader::Invalid;
+    guid = candidate;
+    major = 1; minor = 1;
+    return LevelIdentityHeader::Committed;
+}
+
+// Resolve the scratch DIRECTORY first, not the header file. A missing header
+// must not trigger a file-level read fallback to another project or install root.
+static bool ResolveLevelIdentityHeader(char (&path)[MAX_PATH])
+{
+    cstr logical = g.mysystem.levelBankTestMapAbs_s;
+    if (logical.Len() == 0) logical = g.mysystem.levelBankTestMap_s;
+    if (logical.Len() == 0 || logical.Len() >= MAX_PATH) return false;
+    strcpy_s(path, MAX_PATH, logical.Get());
+    size_t n = strlen(path);
+    while (n > 3 && (path[n-1] == '\\' || path[n-1] == '/')) path[--n] = 0;
+    GG_GetRealPath(path, 0, true);
+    const DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    n = strlen(path);
+    const char* suffix = n && (path[n-1] == '\\' || path[n-1] == '/') ? "header.dat" : "\\header.dat";
+    if (n + strlen(suffix) >= MAX_PATH) return false;
+    strcat_s(path, MAX_PATH, suffix);
+    return true;
+}
+
+static LevelIdentityHeader ReadLevelIdentityHeader(GUID& guid, int& major, int& minor)
+{
+    char path[MAX_PATH] = {};
+    FILE* file = ResolveLevelIdentityHeader(path) ? fopen(path, "rb") : nullptr;
+    const auto result = DecodeLevelIdentityHeader(file, guid, major, minor);
+    if (file) fclose(file);
+    return result;
+}
+
+static void LogLevelIdentity(const char* action)
+{
+    std::string message = std::string("IG LEVEL GUID: ") + action + " guid=" +
+        PersistentGUIDToString(g_currentLevelGUID) + " map=" + g.projectfilename_s.Get() + "\n";
+    OutputDebugStringA(message.c_str());
+}
+
+static void ResolveLoadedLevelIdentity(bool allowEditorMigration)
+{
+    g_currentLevelGUID = GUID{};
+    int major = 1, minor = 0;
+    GUID candidate = {};
+    const auto state = g_levelIdentityHeaderBlocked ? LevelIdentityHeader::Invalid :
+        ReadLevelIdentityHeader(candidate, major, minor);
+    if (allowEditorMigration) { t.versionmajor = major; t.versionminor = minor; }
+    if (state == LevelIdentityHeader::Committed)
+    {
+        g_currentLevelGUID = candidate;
+        LogLevelIdentity("loaded committed");
+    }
+    else if (state == LevelIdentityHeader::Legacy && allowEditorMigration)
+    {
+        if (GeneratePersistentGUID(g_currentLevelGUID) && !IsPersistentGUIDEmpty(g_currentLevelGUID))
+            LogLevelIdentity("legacy migrated in editor; save level before persistent gameplay");
+        else { g_currentLevelGUID = GUID{}; LogLevelIdentity("generation failed"); }
+    }
+    else
+        LogLevelIdentity(state == LevelIdentityHeader::Legacy ? "legacy header; save level in editor first" :
+            "rejected missing, unreadable or invalid current header");
+}
+
+static bool PublishLevelIdentityHeader(const char* path, const GUID& guid)
+{
+    if (!path || !*path || IsPersistentGUIDEmpty(guid)) return false;
+    const std::string stage = std::string(path) + ".ig-level-stage";
+    if (stage.size() >= MAX_PATH) return false;
+    // CREATE_NEW: never overwrite an existing staging file from an earlier failure.
+    HANDLE file = CreateFileA(stage.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    uint32_t version[2] = {1, 1};
+    DWORD written = 0;
+    bool ok = WriteFile(file, version, sizeof(version), &written, nullptr) && written == sizeof(version);
+    if (ok) ok = WriteFile(file, &guid, sizeof(guid), &written, nullptr) && written == sizeof(guid);
+    if (ok) ok = FlushFileBuffers(file) != FALSE;
+    if (!CloseHandle(file)) ok = false;
+    if (ok) ok = MoveFileExA(stage.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!ok) DeleteFileA(stage.c_str());
+    return ok;
+}
+
+static bool CurrentLevelHeaderMatches()
+{
+    if (g_levelIdentityHeaderBlocked || IsPersistentGUIDEmpty(g_currentLevelGUID)) return false;
+    GUID saved = {}; int major = 0, minor = 0;
+    return ReadLevelIdentityHeader(saved, major, minor) == LevelIdentityHeader::Committed &&
+        IsEqualGUID(saved, g_currentLevelGUID);
+}
+
+
 // MapFile Globals
 int g_mapfile_iStage = 0;
 int g_mapfile_iNumberOfLevels = 0;
@@ -190,6 +309,12 @@ bool restore_old_map = false;
 
 void mapfile_saveproject_fpm ( void )
 {
+    // Validate before the legacy packer backs up or deletes its destination.
+    if (!CurrentLevelHeaderMatches())
+    {
+        LogLevelIdentity("FPM publication rejected; header not committed for current level");
+        return;
+    }
 	cstr pOldDir = GetDir();
 
 	//  use default or special worklevel stored
@@ -925,6 +1050,8 @@ void mapfile_emptylightmapandttsfilesfolder_wicked( void )
 
 void mapfile_loadproject_fpm ( void )
 {
+    g_currentLevelGUID = GUID{};
+    g_levelIdentityHeaderBlocked = true;
 	//PE: Deselect any objects, if we load a level with less entityties then t.widget.pickedEntityIndex it can crash.
 	t.widget.pickedEntityIndex = 0;
 	t.gridentity = 0;
@@ -948,7 +1075,16 @@ void mapfile_loadproject_fpm ( void )
 		t.tdirst_s=GetDir() ; SetDir ( g.mysystem.levelBankTestMap_s.Get() ); // "levelbank\\testmap\\" );
 
 		// Delete key testmap file (if any)
-		if ( FileExist("header.dat") == 1 ) DeleteAFile ( "header.dat" );
+		char extractedHeader[MAX_PATH] = {};
+        bool oldHeaderCleared = ResolveLevelIdentityHeader(extractedHeader);
+        if (oldHeaderCleared)
+        {
+            const DWORD attributes = GetFileAttributesA(extractedHeader);
+            if (attributes != INVALID_FILE_ATTRIBUTES)
+                oldHeaderCleared = !(attributes & FILE_ATTRIBUTE_DIRECTORY) && DeleteFileA(extractedHeader) != FALSE;
+            else
+                oldHeaderCleared = GetLastError() == ERROR_FILE_NOT_FOUND;
+        }
 		if ( FileExist("playerconfig.dat") == 1 ) DeleteAFile ( "playerconfig.dat" );
 		if ( FileExist("watermask.dds") == 1 ) DeleteAFile ( "watermask.dds" );
 		if ( FileExist("watermask.png") == 1 ) DeleteAFile ( "watermask.png" );
@@ -1014,12 +1150,24 @@ void mapfile_loadproject_fpm ( void )
 		uint32_t numFiles = GetFileBlockNumFiles( 1 );
 		const char* const* pAllFiles = GetFileBlockAllFileNames( 1 );
 		const unsigned long* pAllSizes = GetFileBlockAllFileSizes( 1 );
+        unsigned int headerCount = 0;
+        bool headerListed = false;
+        for (uint32_t fileIndex = 0; pAllFiles && pAllSizes && fileIndex < numFiles; ++fileIndex)
+            if (pAllFiles[fileIndex] && stricmp(pAllFiles[fileIndex], "header.dat") == 0)
+            {
+                ++headerCount;
+                headerListed = pAllSizes[fileIndex] >= 8;
+            }
 		ExtractZipThread::SetWork( g.projectfilename_s.Get(), t.tpath_s.Get(), pAllFiles, pAllSizes, numFiles );
 		ExtractZipThread::StartThreads();
 		ExtractZipThread::WaitForAll();
 		CloseFileBlock( 1 ); // must remain open until all work completed for pAllFiles to remain valid
 
 		SetDir ( g.mysystem.levelBankTestMapAbs_s.Get() );
+        GUID extractedGUID = {}; int extractedMajor = 0, extractedMinor = 0;
+        g_levelIdentityHeaderBlocked = !oldHeaderCleared || headerCount != 1 || !headerListed ||
+            ReadLevelIdentityHeader(extractedGUID, extractedMajor, extractedMinor) == LevelIdentityHeader::Invalid;
+        if (g_levelIdentityHeaderBlocked) LogLevelIdentity("extracted header unavailable; previous identity discarded");
 
 		//  If file still not present, extraction failed
 		if (  FileExist("header.dat") == 0 ) 
@@ -1433,52 +1581,20 @@ void mapfile_loadproject_fpm ( void )
 
 void mapfile_loadlevelguid(void)
 {
-	// Never inherit the previous level's identity.
-	g_currentLevelGUID = GUID{};
-
-	cstr headerPath =
-		g.mysystem.levelBankTestMap_s + "header.dat";
-
-	if (FileExist(headerPath.Get()) == 1)
-	{
-		OpenToRead(1, headerPath.Get());
-
-		int major = ReadLong(1);
-		int minor = ReadLong(1);
-
-		if (major == 1 && minor >= 1)
-		{
-			uint32_t parts[4] = {};
-
-			for (int i = 0; i < 4; i++)
-				parts[i] = static_cast<uint32_t>(ReadLong(1));
-
-			static_assert(sizeof(GUID) == sizeof(parts),
-				"Unexpected GUID size");
-
-			memcpy(&g_currentLevelGUID, parts, sizeof(GUID));
-		}
-
-		CloseFile(1);
-	}
-
-	// Legacy maps do not yet contain a GUID.
-	if (!EnsurePersistentGUID(g_currentLevelGUID))
-	{
-		OutputDebugStringA(
-			"LEVEL GUID: Generation failed\n");
-		return;
-	}
+    // Runtime never fabricates a durable identity for an unsaved or damaged level.
+    ResolveLoadedLevelIdentity(false);
 }
 
 void mapfile_newmap ( void )
 {
-	// Assign identity to a newly created level.
-	if (!GeneratePersistentGUID(g_currentLevelGUID))
-	{
-		OutputDebugStringA(
-			"LEVEL GUID: New map generation failed\n");
-	}
+    // Never read the previous map's scratch header for a newly created level.
+    g_levelIdentityHeaderBlocked = true;
+    if (!GeneratePersistentGUID(g_currentLevelGUID) || IsPersistentGUIDEmpty(g_currentLevelGUID))
+    {
+        g_currentLevelGUID = GUID{};
+        LogLevelIdentity("new map generation failed");
+    }
+    else LogLevelIdentity("new map");
 
 	//  Defaults
 	t.layermax=20 ; t.maxx=500 ; t.maxy=500;
@@ -1490,19 +1606,8 @@ void mapfile_newmap ( void )
 
 void mapfile_loadmap ( void )
 {
-	//Persistent GUID
-	mapfile_loadlevelguid();
-
-	// Load header data (need main mapdata for visdata)
-	t.filename_s=t.levelmapptah_s+"header.dat";
-	if (  FileExist(t.filename_s.Get()) == 1 ) 
-	{
-		// Header - version number
-		OpenToRead (  1,t.filename_s.Get() );
-		t.versionmajor = ReadLong ( 1 );
-		t.versionminor = ReadLong ( 1 );
-		CloseFile (  1 );
-	}
+    // Only the editor may migrate a recognized legacy header.
+    ResolveLoadedLevelIdentity(t.game.gameisexe == 0);
 
 	// 080917 - if old header, delete map.obj as it contains corrupt waypoint data
 	if ( t.versionmajor < 1 )
@@ -1517,48 +1622,18 @@ void mapfile_loadmap ( void )
 
 void mapfile_savemap ( void )
 {
-	// Ensure this level has an identity before saving.
-	if (!EnsurePersistentGUID(g_currentLevelGUID))
-	{
-		OutputDebugStringA(
-			"LEVEL GUID: Cannot generate identity for save\n");
-		return;
-	}
-
-	// Store old folder
-	t.old_s=GetDir();
-
-	// Enter folder
-	SetDir ( g.mysystem.levelBankTestMap_s.Get() ); //"levelbank\\testmap\\" );
-
-	// Clear old files out (TEMP)
-	if (  FileExist("header.dat") == 1  )  DeleteAFile (  "header.dat" );
-
-	// Create header file
-	OpenToWrite (  1,"header.dat" );
-
-	// Version 0.0 = Reloaded
-	// Version 1.0 = GameGuru DX11 (new obstacle data save fixes)
-	// Version 1.1 = Persistent level identity
-	t.versionmajor = 1; WriteLong(1, t.versionmajor);
-	t.versionminor = 1; WriteLong(1, t.versionminor);
-
-	// Serialize persistent level GUID.
-	uint32_t parts[4] = {};
-
-	static_assert(sizeof(GUID) == sizeof(parts),
-		"Unexpected GUID size");
-
-	memcpy(parts, &g_currentLevelGUID, sizeof(GUID));
-
-	for (int i = 0; i < 4; i++)
-		WriteLong(1, static_cast<int>(parts[i]));
-
-	// end of header
-	CloseFile (  1 );
-
-	// Restore
-	SetDir (  t.old_s.Get() );
+    // A failed header publication must not authorize packaging stale scratch data.
+    g_levelIdentityHeaderBlocked = true;
+    char path[MAX_PATH] = {};
+    if (IsPersistentGUIDEmpty(g_currentLevelGUID) || !ResolveLevelIdentityHeader(path) ||
+        !PublishLevelIdentityHeader(path, g_currentLevelGUID))
+    {
+        LogLevelIdentity("header save rejected; current FPM retained");
+        return;
+    }
+    t.versionmajor = 1; t.versionminor = 1;
+    g_levelIdentityHeaderBlocked = false;
+    LogLevelIdentity("header committed");
 }
 
 void mapfile_loadplayerconfig ( void )
