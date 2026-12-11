@@ -4861,6 +4861,12 @@ static int TransferPersistentResourceQuantity(lua_State* L)
  {
      lua_pushinteger(L,g_bPersistentTransitionLegacyRestore?1:0);return 1;
  }
+ extern bool PersistentWorldDeathOwnsEntity(int e);
+ static int PersistentWorldDeathOwnsEntityLua(lua_State* L)
+ {
+     const int e=LUA_GETTOP(L)==1?static_cast<int>(lua_tonumber(L,1)):0;
+     lua_pushinteger(L,PersistentWorldDeathOwnsEntity(e)?1:0);return 1;
+ }
  static int PersistentTransitionRestoresEntity(lua_State* L)
  {
      const int e=LUA_GETTOP(L)==1?static_cast<int>(lua_tonumber(L,1)):0;
@@ -4868,7 +4874,7 @@ static int TransferPersistentResourceQuantity(lua_State* L)
      if(allowed)
      {
          const auto& ent=t.entityelement[e];
-         allowed=ent.bankindex>0 && !g_persistentItemRegistry.Contains(ent.persistentGUID) &&
+         allowed=ent.bankindex>0 && !PersistentWorldDeathOwnsEntity(e) && !g_persistentItemRegistry.Contains(ent.persistentGUID) &&
              !(ent.eleprof.iscollectable>0 && ent.x==-99999 && ent.y==-99999 && ent.z==-99999);
      }
      lua_pushinteger(L,allowed?1:0);return 1;
@@ -16037,6 +16043,7 @@ void addFunctions()
     lua_register(lua, "PersistentSlotMarkLevelCache", PersistentSlotMarkLevelCache);
 	lua_register(lua, "PersistentTransitionOwnsItems", PersistentTransitionOwnsItems);
 	lua_register(lua, "PersistentTransitionRestoresEntity", PersistentTransitionRestoresEntity);
+	lua_register(lua, "PersistentWorldDeathOwnsEntity", PersistentWorldDeathOwnsEntityLua);
 	lua_register(lua, "DeleteNewEntity", DeleteNewEntity);
 
 	lua_register(lua, "GetAmmoClipMax", GetAmmoClipMax);

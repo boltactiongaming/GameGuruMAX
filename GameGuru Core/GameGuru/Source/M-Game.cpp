@@ -99,12 +99,150 @@ bool CapturePersistentSessionSnapshot(PersistentSnapshot::Session& out,Persisten
 static std::unordered_map<GUID, std::string, PersistentGUIDHash, PersistentGUIDEqual> g_persistentLevelPaths;
 static std::unordered_map<GUID, GUID, PersistentGUIDHash, PersistentGUIDEqual> g_persistentAuthoredOrigins;
 
+// N3B: ordinary authored world deaths. No item records and no per-frame polling.
+// Both policies record death at departure; the authored policy decides on arrival.
+extern GUID g_currentLevelGUID;
+using WorldDeathSet = std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual>;
+static std::unordered_map<GUID, WorldDeathSet, PersistentGUIDHash, PersistentGUIDEqual> g_worldDeaths;
+struct WorldDeathCandidate { int e; GUID guid; bool respawn; bool diedOnPreviousVisit; };
+static std::vector<WorldDeathCandidate> g_worldDeathCandidates;
+
+static void ClearPersistentWorldDeaths()
+{
+    g_worldDeaths.clear();
+    g_worldDeathCandidates.clear();
+}
+
+static bool WorldDeathEligible(int e)
+{
+    if(e<=0 || e>g.entityelementlist || e>=t.entityelement.size())return false;
+    const auto& ent=t.entityelement[e];
+    const int bank=ent.bankindex;
+    if(bank<=0 || bank>=t.entityprofile.size() || ent.staticflag!=0 ||
+        ent.eleprof.iscollectable!=0 || t.entityprofile[bank].ismarker!=0 ||
+        t.entityprofile[bank].isebe!=0 || ent.eleprof.spawnatstart!=1 ||
+        IsPersistentGUIDEmpty(ent.persistentGUID) || g_persistentItemRegistry.Contains(ent.persistentGUID) ||
+        (ent.x==-99999 && ent.y==-99999 && ent.z==-99999))return false;
+    if(t.playercontrol.thirdperson.enabled==1 && t.playercontrol.thirdperson.charactere==e)return false;
+    return true;
+}
+
+static bool PreparePersistentWorldDeaths()
+{
+    g_worldDeathCandidates.clear();
+    if(t.game.gameisexe!=1 || t.game.runasmultiplayer!=0 || g_persistentItemRegistry.IsIntegrityBlocked())return true;
+    try
+    {
+        WorldDeathSet seen;
+        const auto previous=g_worldDeaths.find(g_currentLevelGUID);
+        for(int e=1;e<=g_persistentTransitionAuthoredLimit && e<=g.entityelementlist && e<t.entityelement.size();++e)
+        {
+            if(!WorldDeathEligible(e))continue;
+            const auto& ent=t.entityelement[e];
+            if(ent.obj<=0 || !ObjectExist(ent.obj) || ent.health<=0)continue;
+            if(!seen.insert(ent.persistentGUID).second)return false;
+            const bool died=previous!=g_worldDeaths.end() && previous->second.count(ent.persistentGUID)!=0;
+            g_worldDeathCandidates.push_back({e,ent.persistentGUID,ent.eleprof.respawnOnLevelLoad==1,died});
+        }
+        return true;
+    }catch(...){return false;}
+}
+
+static bool WorldDeathCandidateMatches(const WorldDeathCandidate& c)
+{
+    return c.e>0 && c.e<=g.entityelementlist && c.e<t.entityelement.size() &&
+        t.entityelement[c.e].bankindex>0 && IsEqualGUID(t.entityelement[c.e].persistentGUID,c.guid) &&
+        !g_persistentItemRegistry.Contains(c.guid) &&
+        !(t.playercontrol.thirdperson.enabled==1 && t.playercontrol.thirdperson.charactere==c.e);
+}
+
+static bool CapturePersistentWorldDeaths()
+{
+    try
+    {
+        WorldDeathSet next;
+        for(const auto& c:g_worldDeathCandidates)
+        {
+            // A reused/deleted runtime slot is not evidence of death.
+            if(!WorldDeathCandidateMatches(c))continue;
+            const auto& ent=t.entityelement[c.e];
+            if(ent.health<=0 || ent.destroyme==1)next.insert(c.guid);
+        }
+        const auto count=next.size();
+        if(next.empty())g_worldDeaths.erase(g_currentLevelGUID);
+        else g_worldDeaths[g_currentLevelGUID].swap(next);
+        char msg[192];snprintf(msg,sizeof(msg),"N3B: captured level=%s deaths=%zu\n",PersistentGUIDToString(g_currentLevelGUID).c_str(),count);
+        OutputDebugStringA(msg);
+        return true;
+    }catch(...){return false;}
+}
+
+// Used only by the ordinary transition Lua restore, not manual save slots.
+// Candidate vector is in ascending entity-index order; no scan per saved field.
+bool PersistentWorldDeathOwnsEntity(int e)
+{
+    if(!g_bPersistentTransitionLegacyRestore || g_persistentSlotPhase!=0 || e<=0)return false;
+    const auto it=std::lower_bound(g_worldDeathCandidates.begin(),g_worldDeathCandidates.end(),e,
+        [](const WorldDeathCandidate& c,int index){return c.e<index;});
+    return it!=g_worldDeathCandidates.end() && it->e==e && it->diedOnPreviousVisit && WorldDeathCandidateMatches(*it);
+}
+
+static void ApplyPersistentWorldDeaths()
+{
+    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase!=0)return;
+    const int oldE=t.e,oldObj=t.obj,oldTObj=t.tobj,oldEntid=t.entid,oldChar=t.tcharanimindex;
+    const auto oldCharState=t.charanimstate;
+    for(const auto& c:g_worldDeathCandidates)
+    {
+        if(!c.diedOnPreviousVisit || !WorldDeathCandidateMatches(c))continue;
+        auto& ent=t.entityelement[c.e];
+        if(!c.respawn)
+        {
+            // Restore absence, not a second death event. No damage, XP, loot,
+            // explosion, ragdoll or inventory transaction is replayed.
+            t.e=c.e;
+            entity_lua_hide();
+            entity_lua_collisionoff();
+            entity_lua_findcharanimstate();
+            if(t.tcharanimindex!=-1)
+            {
+                darkai_killai();
+                t.charanimstates[t.tcharanimindex]=t.charanimstate;
+            }
+            ent.active=0;ent.health=0;ent.destroyme=0;ent.explodefusetime=0;
+            ent.eleprof.phyalways=0;ent.eleprof.aimain=0;ent.eleprof.lootpercentage=0;
+            ent.eleprof.cantakeweapon=0;ent.lua.flagschanged=0;
+        }
+        OutputDebugStringA((std::string("N3B: ")+(c.respawn?"respawned":"kept destroyed")+
+            " | Entity="+std::to_string(c.e)+" | GUID="+PersistentGUIDToString(c.guid)+"\n").c_str());
+    }
+    t.e=oldE;t.obj=oldObj;t.tobj=oldTObj;t.entid=oldEntid;t.tcharanimindex=oldChar;t.charanimstate=oldCharState;
+}
+
+static void PublishPersistentWorldDeathsToLua()
+{
+    // Permanent deaths skipped their Init; publish their native state once
+    // after GameLoopInit has initialized g_Entity. Fresh respawns keep Init's state.
+    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase!=0)return;
+    const int oldE=t.e,oldObj=t.tobj,oldFrame=t.tfrm;
+    extern void lua_ensureentityglobalarrayisinitialised(void);
+    for(const auto& c:g_worldDeathCandidates)
+    {
+        if(c.respawn || !c.diedOnPreviousVisit || !WorldDeathCandidateMatches(c))continue;
+        t.e=c.e;t.tobj=t.entityelement[c.e].obj;t.tfrm=0;
+        t.entityelement[c.e].lua.firsttime=0;
+        lua_ensureentityglobalarrayisinitialised();
+    }
+    t.e=oldE;t.tobj=oldObj;t.tfrm=oldFrame;
+}
+
 static void ClearPersistentSessionIntegrity()
 {
     g_pendingPersistentSlot.reset();g_persistentSlotPhase=0;g_persistentSlotTargetNode=-1;
     g_persistentSlotTimeline=false;g_persistentSlotWrittenNodes.clear();
     g_persistentLevelPaths.clear();
     g_persistentAuthoredOrigins.clear();
+    ClearPersistentWorldDeaths();
     g_bPersistentTransitionLegacyRestore=false;
     g_persistentTransitionAuthoredLimit=0;
     g_persistentReconcilePending=false;
@@ -2303,6 +2441,7 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 	// Keep the legacy non-item stats/quest/global restoration. During this
     // callback the matched restoregame.lua must not rebuild physical items.
     g_bPersistentTransitionLegacyRestore=g_persistentReconcilePending;
+    if(g_persistentReconcilePending && g_persistentSlotPhase==0)LuaSetInt("g_EntityElementMax",g.entityelementlist);
 	// if reloading standalone level, need to restore basic stats from LUA save file
 	// must now reload preserved state of level when enter it (g_LevelFilename)
 	if (!g_Storyboard_Starting_New_Level && g_persistentSlotPhase!=1 && g_persistentSlotPhase!=3)
@@ -2751,7 +2890,7 @@ void game_masterroot_gameloop_afterloopcode(int iUseVRTest)
     {
         PersistentSnapshot::Session staged;
         PersistentSnapshot::GuidSet definitions;
-        if(CapturePersistentSessionSnapshot(staged,definitions) && CapturePersistentTransitionInventory())
+        if(CapturePersistentSessionSnapshot(staged,definitions) && CapturePersistentTransitionInventory() && CapturePersistentWorldDeaths())
         {
             g_persistentItemRegistry=std::move(staged.items);
             g_persistentTransitionCaptured=true;
@@ -4135,6 +4274,8 @@ static bool ImportPendingPersistentSlot()
         g_persistentPlayerGUID=s.player;g_persistentProjectGUID=s.project;
         g_persistentItemRegistry=std::move(s.items);g_persistentContainerRegistry=std::move(s.containers);
         g_persistentLevelPaths.swap(s.levels);g_persistentAuthoredOrigins.swap(s.origins);
+        // N3D will serialize world deaths. Never leak the abandoned timeline.
+        ClearPersistentWorldDeaths();
         g_Storyboard_Current_Level=g_persistentSlotTargetNode;
         strcpy(g_Storyboard_Current_fpm,Storyboard.Nodes[g_Storyboard_Current_Level].level_name);
         g_persistentSlotTimeline=true;g_persistentSlotWrittenNodes.clear();g_persistentTransitionCaptured=true;
@@ -4365,6 +4506,7 @@ void game_preparelevel ( void )
     g_persistentReconcilePending=(g_persistentSlotPhase==1 || !g_bPersistentInitialLevelSetup) && g_persistentSlotPhase!=3 && t.game.gameisexe==1 && t.game.runasmultiplayer==0;
 	// Register authored physical collectibles.
 	RegisterLevelPersistentItems();
+    if(!PreparePersistentWorldDeaths())RejectPersistentLevel("N3B world lifecycle preflight failed");
 
 	// load required scripts
 	void GunInitAnimationSettings(void);
@@ -4584,8 +4726,10 @@ void game_preparelevel_finally ( void )
 	//  Final states of entities and call ALL entity script INIT functions
 	timestampactivity(0,"Entity Initiations");
 	entity_initafterphysics ( );
+    ApplyPersistentWorldDeaths();
 	if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
 	lua_launchallinitscripts ( );
+    PublishPersistentWorldDeathsToLua();
 	if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
 
 	//  Once player start known, fill veg area instantly
