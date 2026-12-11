@@ -4156,6 +4156,8 @@ void entity_fillgrideleproffromprofile ( void )
 	t.grideleprof.lives=t.entityprofile[t.entid].lives;
 	t.grideleprof.isimmobile = t.entityprofile[t.entid].isimmobile;
 	t.grideleprof.iscollectable = t.entityprofile[t.entid].iscollectable;
+	// Fresh placements default OFF; copies and undo retain their instance profile.
+	t.grideleprof.respawnOnLevelLoad = 0;
 	t.grideleprof.lodmodifier=t.entityprofile[t.entid].lodmodifier;
 	t.grideleprof.isocluder=t.entityprofile[t.entid].isocluder;
 	t.grideleprof.isocludee=t.entityprofile[t.entid].isocludee;
@@ -4992,6 +4994,8 @@ static void ReadEntityELERecord(EntityELERecordReader& reader, entitytype& recor
     decltype(t.a)& a, decltype(t.a_f)& a_f, cstr& a_s, decltype(t.dw)& dw,
     int forcedBank = 0)
 {
+	// Always reset this placement-only property, including reused slots and legacy ELE.
+	record.eleprof.respawnOnLevelLoad = 0;
 	//  actual file data
 	if (  version >= 101 ) 
 	{
@@ -5637,8 +5641,12 @@ static void ReadEntityELERecord(EntityELERecordReader& reader, entitytype& recor
 			}
 		}
 
-		// Remaining reserved fields.
-		a_s = reader.String(); sFiller = a_s;
+		// Second reserved v340 string: authored respawn policy.
+		// Collection templates never own a placement policy; group imports do.
+		a_s = reader.String();
+		if (addMode != 1 && strcmp(a_s.Get(), "RESPAWN_ON_LEVEL_LOAD:1") == 0)
+			record.eleprof.respawnOnLevelLoad = 1;
+		// Remaining reserved field.
 		a_s = reader.String(); sFiller = a_s;
 	}
 	if (version >= 341)
@@ -7426,7 +7434,11 @@ static bool entity_saveelementsdata_internal(bool bForCollectionELE,
 					}
 
 					writer.WriteString((char*)guidString.c_str());
-					writer.WriteString("");
+					// Placement policy uses the second reserved v340 string; keep ELE v342.
+					char respawnEnabled[] = "RESPAWN_ON_LEVEL_LOAD:1";
+					char respawnDisabled[] = "";
+					writer.WriteString(!bForCollectionELE && t.entityelement[ent].bankindex > 0 &&
+						t.entityelement[ent].eleprof.respawnOnLevelLoad == 1 ? respawnEnabled : respawnDisabled);
 					writer.WriteString("");
 				}
 				if (t.versionnumbersave >= 341)

@@ -8154,10 +8154,6 @@ void mapeditorexecutable_loop(void)
 									}
 									ImGui::Indent(-10);
 
-                                    // Explicit collection authoring is separate from metadata edits.
-                                    if (iCollectableSettingsMode == 1 && !bRubberbandActive)
-                                        rpg_draw_custom_collection_defaults(iCollectionItemIndex, iEntityIndex);
-
 									// option to delete a collectable from the global list
 									if (iCollectableSettingsMode == 1)
 									{
@@ -8624,6 +8620,12 @@ void mapeditorexecutable_loop(void)
 				// detect ANY change inside entityelement (inc eleprof) so can trigger instance cloing of collectables
 				if (iEntityIndex > 0 && bSnappedEntityElementCopy == true)
 				{
+					// A placement policy edit must not trigger shared collectible profile cloning.
+					if (snapshotentityelement.respawnOnLevelLoad != t.entityelement[iEntityIndex].eleprof.respawnOnLevelLoad)
+					{
+						snapshotentityelement.respawnOnLevelLoad = t.entityelement[iEntityIndex].eleprof.respawnOnLevelLoad;
+						g.projectmodified = 1;
+					}
 					bool bEntityElementChanged = false;
 					char* pMemDataOld = (char*)&snapshotentityelement;
 					char* pMemDataNew = (char*)&t.entityelement[iEntityIndex].eleprof;
@@ -8660,8 +8662,10 @@ void mapeditorexecutable_loop(void)
 										{
 											if (stricmp (t.entityelement[ee].eleprof.name_s.Get(), pMasterEntityName) == NULL)
 											{
-												// clone currently edited entity
+												// clone shared collectible fields, preserving the other placement policy
+												const int respawnPolicy = t.entityelement[ee].eleprof.respawnOnLevelLoad;
 												t.entityelement[ee].eleprof = t.entityelement[iEntityIndex].eleprof;
+												t.entityelement[ee].eleprof.respawnOnLevelLoad = respawnPolicy;
 												sObject* pObject = GetObjectData(t.entityelement[ee].obj);
 												if (pObject)
 												{

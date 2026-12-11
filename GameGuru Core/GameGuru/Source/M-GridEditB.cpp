@@ -27670,6 +27670,23 @@ void DisplayFPEGeneral(bool readonly, int entid, entityeleproftype *edit_gridele
 			ImGui::Indent(-10);
 		}
 
+		// Authored placement policy: independent of collection type or shared defaults.
+		if (g.entityrubberbandlist.size() <= 1 && elementID > 0 && elementID < t.entityelement.size() &&
+			entid > 0 && entid < t.entityprofile.size() &&
+			edit_grideleprof == &t.entityelement[elementID].eleprof &&
+			t.entityprofile[entid].ismarker == 0 && t.entityprofile[entid].isebe == 0)
+		{
+			ImGui::Indent(10);
+			bool bRespawnOnLevelLoad = edit_grideleprof->respawnOnLevelLoad == 1;
+			if (ImGui::Checkbox("Respawn on Level Load?", &bRespawnOnLevelLoad) && !readonly)
+			{
+				edit_grideleprof->respawnOnLevelLoad = bRespawnOnLevelLoad ? 1 : 0;
+				g.projectmodified = 1;
+			}
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Replenish this entity on a later level visit if collected, depleted, killed or destroyed. (Runtime support pending.)");
+			ImGui::Indent(-10);
+		}
+
 
 		if(elementID > 0 && entid > 0 && entid < t.entityprofile.size() && elementID < t.entityelement.size() && t.entityprofile[entid].isweapon_s.Len() <= 0 && strlen(pref.cLastUsedStoryboardProject) > 0)
 		{
