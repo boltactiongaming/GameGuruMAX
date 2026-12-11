@@ -1728,41 +1728,10 @@ void physics_player_init ( void )
 			}
 			item.slot = 0;
 			for (int n = 1; n <= 10; n++) { if (t.weaponslot[n].pref == t.weaponindex) { item.slot = n - 1; break; } }
-			// Assign a new identity only during initial session setup.
-			// Subsequent level initialization retains legacy behavior
-			// until persistent inventory restoration is implemented.
-			if (g_bPersistentInitialLevelSetup)
-			{
-				if (!GeneratePersistentGUID(item.persistentGUID))
-				{
-					OutputDebugStringA(
-						"PERSISTENT INVENTORY: "
-						"Starting weapon GUID generation failed\n");
-				}
-				else
-				{
-					std::string debug =
-						"PERSISTENT INVENTORY: Grant" +
-						std::string(" | Container=1") +
-						" | Entity=0" +
-						" | Collection=" +
-						std::to_string(item.collectionID) +
-						" | Slot=" +
-						std::to_string(item.slot) +
-						" | GUID=" +
-						PersistentGUIDToString(item.persistentGUID) +
-						"\n";
-
-					OutputDebugStringA(debug.c_str());
-				}
-			}
-			else
-			{
-				OutputDebugStringA(
-					"PERSISTENT INVENTORY: "
-					"Legacy starting weapon initialization - "
-					"identity deferred\n");
-			}
+			// A player-start weapon has no world entity and cannot be dropped.
+			// Preserve it as legacy hotkey metadata, not a physical registry item.
+			item.persistentGUID = GUID{};
+			OutputDebugStringA("PERSISTENT INVENTORY: Starting weapon metadata (no physical entity)\n");
 			t.inventoryContainer[1].push_back(item);
 		}
 	}

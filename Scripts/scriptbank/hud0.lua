@@ -285,7 +285,7 @@ function hud0.refreshHUD()
 				elseif panelname == "inventory:armor" or panelname == "inventory:magic" or panelname == "inventory:clothing" or panelname == "inventory:light" then
 					-- ONLY wrap the container registration in a protected call
 					local container_exists, _ = pcall(function()
-						MakeInventoryContainer(panelname)
+						MakeInventoryContainer(panelname, "player")
 					end)
 
 					if container_exists then

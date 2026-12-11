@@ -3729,6 +3729,7 @@ static void RegisterLevelPersistentItems()
     	int registered = 0;
     	int existing = 0;
     	int proxies = 0;
+    	int staticSkipped = 0;
     	int unresolved = 0;
     	int rejected = 0;
 
@@ -3745,6 +3746,26 @@ static void RegisterLevelPersistentItems()
     		if (entid <= 0 ||
     			entid >= t.entityprofile.size())
     			continue;
+
+    		// Static scenery cannot be a physical inventory item. Preserve its
+    		// entity GUID and saved metadata; do not register stale collectible flags.
+    		if (entity.staticflag != 0)
+    		{
+    		    if (g_persistentItemRegistry.Contains(entity.persistentGUID))
+    		    {
+    		        RejectPersistentLevel("static entity collides with registered item identity");
+    		        return;
+    		    }
+    		    if (entity.eleprof.iscollectable > 0)
+    		    {
+    		        ++staticSkipped;
+    		        OutputDebugStringA((std::string("PERSISTENT ITEMS: skipped static collectible metadata | Entity=") +
+    		            std::to_string(e) + " | Name=" + entity.eleprof.name_s.Get() +
+    		            " | Static=" + std::to_string(entity.staticflag) +
+    		            " | Collectable=" + std::to_string(entity.eleprof.iscollectable) + "\n").c_str());
+    		    }
+    		    continue;
+    		}
 
     		// Ignore non-collectible entities.
     		if (entity.eleprof.iscollectable <= 0)
@@ -3793,7 +3814,11 @@ static void RegisterLevelPersistentItems()
     				"PERSISTENT ITEMS: Unresolved definition: ";
 
     			message += entity.eleprof.name_s.Get();
-    			message += "\n";
+    			message += " | Entity=" + std::to_string(e) +
+    				" | Bank=" + std::to_string(entid) +
+    				" | Static=" + std::to_string(entity.staticflag) +
+    				" | Collectable=" + std::to_string(entity.eleprof.iscollectable) +
+    				" | GUID=" + PersistentGUIDToString(entity.persistentGUID) + "\n";
 
     			OutputDebugStringA(message.c_str());
     			continue;
@@ -3859,12 +3884,13 @@ static void RegisterLevelPersistentItems()
     	snprintf(summary, sizeof(summary),
     		"PERSISTENT ITEMS: New: %d | Existing: %d"
     		" | Proxies: %d | Unresolved: %d"
-    		" | Rejected: %d | Registry total: %zu\n",
+    		" | Rejected: %d | Static skipped: %d | Registry total: %zu\n",
     		registered,
     		existing,
     		proxies,
     		unresolved,
     		rejected,
+    		staticSkipped,
     		g_persistentItemRegistry.Count());
 
     	OutputDebugStringA(summary);
