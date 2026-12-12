@@ -172,7 +172,8 @@ function poison_spell_main(e)
 					if poison_spell[e].prompt_display == 1 then PromptLocal(e,poison_spell[e].prompt_text) end
 					if poison_spell[e].prompt_display == 2 then Prompt(poison_spell[e].prompt_text) end
 					if g_KeyPressE == 1 then
-						SetEntityCollected(e,1)
+						local _, accepted = SetEntityCollected(e,1)
+						if accepted ~= true then return end
 						PlayNon3DSound(e,0)
 						status[e] = "have_spell"
 					end

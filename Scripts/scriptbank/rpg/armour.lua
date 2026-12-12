@@ -120,9 +120,10 @@ function armour_main(e)
 				if armour[e].prompt_display == 2 then Prompt(armour[e].prompt_if_collectable) end
 				-- if collectable or resource
 				if g_KeyPressE == 1 then
+					local _, accepted = SetEntityCollected(tEnt[e],1)
+					if accepted ~= true then return end
 					Hide(e)
 					CollisionOff(e)
-					SetEntityCollected(tEnt[e],1)
 					PlayNon3DSound(e,1)
 				end
 			end

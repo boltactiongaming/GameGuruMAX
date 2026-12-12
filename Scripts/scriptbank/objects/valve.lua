@@ -88,10 +88,11 @@ function valve_main(e)
 					doonce[e] = 1
 				end
 				if GetEntityCollectable(e) == 1 or GetEntityCollectable(e) == 2 then -- if collectable or resource
+					local _, accepted = SetEntityCollected(e,1)
+					if accepted ~= true then return end
 					g_valve = e
 					Hide(e)
 					CollisionOff(e)
-					SetEntityCollected(e,1)
 					Prompt(valve[e].collected_text)
 					doonce[e] = 1
 				end
@@ -119,9 +120,10 @@ function valve_main(e)
 				end
 				if GetEntityCollectable(tEnt[e]) == 1 or GetEntityCollectable(tEnt[e]) == 2 then  -- if collectable or resource
 					if g_KeyPressE == 1 then
+						local _, accepted = SetEntityCollected(tEnt[e],1)
+						if accepted ~= true then return end
 						Hide(e)
 						CollisionOff(e)
-						SetEntityCollected(tEnt[e],1)
 						Prompt(valve[e].collected_text)
 						PlaySound(e,0)
 						PerformLogicConnections(e)

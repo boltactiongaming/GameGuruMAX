@@ -119,9 +119,10 @@ function stamina_main(e)
 				if stamina[e].prompt_display == 2 then Prompt(stamina[e].prompt_if_collectable) end
 				-- if collectable or resource
 				if g_KeyPressE == 1 then
+					local _, accepted = SetEntityCollected(tEnt[e],1)
+					if accepted ~= true then return end
 					Hide(e)
 					CollisionOff(e)
-					SetEntityCollected(tEnt[e],1)
 					PlaySound(e,1)
 				end
 			end

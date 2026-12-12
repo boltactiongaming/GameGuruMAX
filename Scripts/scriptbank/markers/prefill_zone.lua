@@ -92,7 +92,7 @@ function prefill_zone_main(e)
 		end
 		if prefill_zone[e].entity3_name ~= "" and entity3_no[e] == 0 then
 			for p = 1, g_EntityElementMax do
-				if r ~= nil and g_Entity[p] ~= nil then
+				if p ~= nil and g_Entity[p] ~= nil then
 					if string.lower(GetEntityName(p)) == prefill_zone[e].entity3_name then
 						entity3_no[e] = p
 						SetEntityAlwaysActive(p,1)
@@ -102,7 +102,7 @@ function prefill_zone_main(e)
 		end
 		if prefill_zone[e].entity4_name ~= "" and entity4_no[e] == 0 then
 			for p = 1, g_EntityElementMax do
-				if r ~= nil and g_Entity[p] ~= nil then
+				if p ~= nil and g_Entity[p] ~= nil then
 					if string.lower(GetEntityName(p)) == prefill_zone[e].entity4_name then
 						entity4_no[e] = p
 						SetEntityAlwaysActive(p,1)
@@ -112,7 +112,7 @@ function prefill_zone_main(e)
 		end
 		if prefill_zone[e].entity5_name ~= "" and entity5_no[e] == 0 then
 			for p = 1, g_EntityElementMax do
-				if r ~= nil and g_Entity[p] ~= nil then
+				if p ~= nil and g_Entity[p] ~= nil then
 					if string.lower(GetEntityName(p)) == prefill_zone[e].entity5_name then
 						entity5_no[e] = p
 						SetEntityAlwaysActive(p,1)
@@ -125,17 +125,34 @@ function prefill_zone_main(e)
 
 	if g_Entity[e]['activated'] == 1 then
 		if g_Entity[e]['plrinzone'] == 1 and g_PlayerHealth > 0 and g_PlayerPosY < g_Entity[e]['y']+prefill_zone[e].zoneheight then
+			-- Each accepted entry is cleared so a later rejection cannot replay its pickup.
+			local complete = true
+			local entries = {entity1_no, entity2_no, entity3_no, entity4_no, entity5_no}
+			for _, entry in ipairs(entries) do
+				local item = entry[e]
+				if item > 0 then
+					local kind = GetEntityCollectable(item)
+					if kind == 1 or kind == 2 then
+						local _, accepted = SetEntityCollected(item,1)
+						if accepted == true then
+							for _, pending in ipairs(entries) do
+								if pending[e] == item then pending[e] = 0 end
+							end
+						else
+							complete = false
+						end
+					else
+						entry[e] = 0
+					end
+				end
+			end
+			if not complete then return end
 			PromptDuration(prefill_zone[e].prompt_text,2000)
 			PlayNon3DSound(e,0)
 			if prefill_zone[e].activatelogic == 1 then 
 				ActivateIfUsed(e)
 				PerformLogicConnections(e)
 			end	
-			if entity1_no[e] ~= 0 and GetEntityCollectable(entity1_no[e]) == 1 or GetEntityCollectable(entity1_no[e]) == 2 then SetEntityCollected(entity1_no[e],1) end			
-			if entity2_no[e] ~= 0 and GetEntityCollectable(entity2_no[e]) == 1 or GetEntityCollectable(entity2_no[e]) == 2 then SetEntityCollected(entity2_no[e],1) end
-			if entity3_no[e] ~= 0 and GetEntityCollectable(entity3_no[e]) == 1 or GetEntityCollectable(entity3_no[e]) == 2 then SetEntityCollected(entity3_no[e],1) end
-			if entity4_no[e] ~= 0 and GetEntityCollectable(entity4_no[e]) == 1 or GetEntityCollectable(entity4_no[e]) == 2 then SetEntityCollected(entity4_no[e],1) end
-			if entity5_no[e] ~= 0 and GetEntityCollectable(entity5_no[e]) == 1 or GetEntityCollectable(entity5_no[e]) == 2 then SetEntityCollected(entity5_no[e],1) end
 			SetActivated(e,0)
 			Destroy(e)			
 		end

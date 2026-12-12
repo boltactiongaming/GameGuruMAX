@@ -156,7 +156,8 @@ function area_damage_spell_main(e)
 					if area_damage_spell[e].prompt_display == 1 then PromptLocal(e,area_damage_spell[e].prompt_text) end
 					if area_damage_spell[e].prompt_display == 2 then Prompt(area_damage_spell[e].prompt_text) end					
 					if g_KeyPressE == 1 then
-						SetEntityCollected(e,1)
+						local _, accepted = SetEntityCollected(e,1)
+						if accepted ~= true then return end
 						PlayNon3DSound(e,0)
 						status[e] = "have_spell"
 					end

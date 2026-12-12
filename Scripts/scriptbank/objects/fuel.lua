@@ -111,11 +111,12 @@ function fuel_main(e)
 				Destroy(e)
 			end
 			if GetEntityCollectable(e) == 1 or GetEntityCollectable(e) == 2 then
+				local _, accepted = SetEntityCollected(e,1)
+				if accepted ~= true then return end
 				if fuel[e].prompt_display == 1 then PromptLocal(e,fuel[e].collected_text) end
 				if fuel[e].prompt_display == 2 then Prompt(fuel[e].collected_text) end
 				PlaySound(e,0)
 				PerformLogicConnections(e)
-				SetEntityCollected(e,1)
 				g_fuel = e
 				g_fuelamount = g_fuelamount+fuel[e].amount
 				g_fuelcollected = 1
@@ -151,11 +152,12 @@ function fuel_main(e)
 					Destroy(e)
 				end
 				if GetEntityCollectable(tEnt[e]) == 1 or GetEntityCollectable(tEnt[e]) == 2 then
+					local _, accepted = SetEntityCollected(tEnt[e],1)
+					if accepted ~= true then return end
 					PlaySound(e,0)
 					PerformLogicConnections(e)
 					if fuel[e].prompt_display == 1 then PromptLocal(e,fuel[e].collected_text) end
 					if fuel[e].prompt_display == 2 then Prompt(fuel[e].collected_text) end
-					SetEntityCollected(tEnt[e],1)
 					collected[e] = 1
 					g_fuel = e
 					g_fuelamount = g_fuelamount + fuel[e].amount

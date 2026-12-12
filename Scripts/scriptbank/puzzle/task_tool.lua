@@ -93,7 +93,7 @@ function task_tool_main(e)
 
 	if tasktool[e].pickup_style == 1 then
 		if PlayerDist < tasktool[e].pickup_range and collected[e] == 0 then
-			if GetEntityCollectable(tEnt[e]) == 0 then
+			if GetEntityCollectable(e) == 0 then
 				if tasktool[e].prompt_display == 1 then PromptLocal(e,tasktool[e].tool_name.. " collected") end
 				if tasktool[e].prompt_display == 2 then Prompt(tasktool[e].tool_name.. " collected") end
 				PlaySound(e,0)
@@ -103,12 +103,13 @@ function task_tool_main(e)
 				collected[e] = 1
 				Destroy(e)
 			end
-			if GetEntityCollectable(tEnt[e]) == 1 or GetEntityCollectable(tEnt[e]) == 2 then
+			if GetEntityCollectable(e) == 1 or GetEntityCollectable(e) == 2 then
+				local _, accepted = SetEntityCollected(e,1)
+				if accepted ~= true then return end
 				PlaySound(e,0)
 				PerformLogicConnections(e)
 				g_tasktool = tasktool[e].tool_type
 				g_tasktoolname = tasktool[e].tool_name
-				SetEntityCollected(tEnt[e],1)
 				collected[e] = 1
 			end
 		end
@@ -136,13 +137,14 @@ function task_tool_main(e)
 			end
 			if GetEntityCollectable(tEnt[e]) == 1 or GetEntityCollectable(tEnt[e]) == 2 then
 				if g_KeyPressE == 1 then
+					local _, accepted = SetEntityCollected(tEnt[e],1)
+					if accepted ~= true then return end
 					if tasktool[e].prompt_display == 1 then PromptLocal(e,tasktool[e].tool_name.. " collected") end
 					if tasktool[e].prompt_display == 2 then Prompt(tasktool[e].tool_name.. " collected") end
 					PlaySound(e,0)
 					PerformLogicConnections(e)
 					g_tasktool = tasktool[e].tool_type
 					g_tasktoolname = tasktool[e].tool_name
-					SetEntityCollected(tEnt[e],1)
 					collected[e] = 1
 				end
 			end

@@ -113,13 +113,14 @@ function gasmask_main(e)
 						Hide(e)
 					end
 					if GetEntityCollectable(tEnt[e]) == 1 then
+						local _, accepted = SetEntityCollected(tEnt[e],1)
+						if accepted ~= true then return end
 						PromptDuration(gasmask[e].useage_text,3000)
 						have_gasmask = 1
 						PlaySound(e,0)
 						CollisionOff(e)
 						PerformLogicConnections(e)
 						ActivateIfUsed(e)
-						SetEntityCollected(tEnt[e],1)
 					end
 				end
 			end

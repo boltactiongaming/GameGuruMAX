@@ -99,12 +99,13 @@ function chest_portable_main(e)
 		if have_chest[e] == 0 then
 			if GetEntityCollectable(e) == 1 then
 				if PlayerDist < chest_portable[e].pickup_range and g_PlayerHealth > 0 and have_chest[e] == 0 then
+					local _, accepted = SetEntityCollected(e,1)
+					if accepted ~= true then return end
 					have_chest[e] = 1
 					if played[e] == 0 then
 						PlaySound(e,0)
 						played[e] = 1
 					end
-					SetEntityCollected(e,1)
 					SetPosition(e,g_PlayerPosX,g_PlayerPosY+1000,g_PlayerPosZ)
 				end
 			end
@@ -127,12 +128,13 @@ function chest_portable_main(e)
 					if chest_portable[e].prompt_display == 1 then PromptLocal(e,chest_portable[e].pickup_text) end
 					if chest_portable[e].prompt_display == 2 then Prompt(chest_portable[e].pickup_text) end	
 					if g_KeyPressE == 1 then
+						local _, accepted = SetEntityCollected(tEnt[e],1)
+						if accepted ~= true then return end
 						if played[e] == 0 then
 							PlaySound(e,0)
 							played[e] = 1
 						end
 						have_chest[e] = 1						
-						SetEntityCollected(tEnt[e],1)
 						Hide(e)
 						CollisionOff(e)
 						if chest_portable[e].prompt_display == 1 then PromptDuration(chest_portable[e].useage_text,2000) end

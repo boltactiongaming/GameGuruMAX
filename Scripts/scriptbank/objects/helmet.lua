@@ -264,8 +264,11 @@ function helmet_main(e)
 					if helmet[e].prompt_display == 1 then TextCenterOnX(50,54,1,helmet[e].pickup_text) end
 					if helmet[e].prompt_display == 2 then Prompt(helmet[e].pickup_text) end				
 					if g_KeyPressE == 1 then
+						if GetEntityCollectable(e) == 1 then
+							local _, accepted = SetEntityCollected(e,1)
+							if accepted ~= true then return end
+						end
 						have_helmet[e] = 1
-						if GetEntityCollectable(e) == 1 then SetEntityCollected(e,1) end
 						PlaySound(e,0)
 						LoopNon3DSound(e,1)
 						Hide(e)

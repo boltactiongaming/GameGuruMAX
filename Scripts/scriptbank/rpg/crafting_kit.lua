@@ -103,14 +103,15 @@ function crafting_kit_main(e)
 			SetSpriteOffset(hl_icon[e],hl_imgwidth[e]/2.0, hl_imgheight[e]/2.0)
 			SetSpritePosition(hl_icon[e],500,500)
 		end	
-		if crafting_kit[e].pickup_style == 3 then
-			have_crafting_kit[e] = 1
-			SetEntityCollected(e,1)
-			SetEntityAlwaysActive(e,1)
-			CollisionOff(e)
-			Hide(e)
-		end		
 		status[e] = "endinit"
+	end
+	if crafting_kit[e].pickup_style == 3 and have_crafting_kit[e] == 0 then
+		local _, accepted = SetEntityCollected(e,1)
+		if accepted ~= true then return end
+		have_crafting_kit[e] = 1
+		SetEntityAlwaysActive(e,1)
+		CollisionOff(e)
+		Hide(e)
 	end
 
 	PlayerDist = GetPlayerDistance(e)
@@ -120,12 +121,13 @@ function crafting_kit_main(e)
 		if have_crafting_kit[e] == 0 then
 			if GetEntityCollectable(e) == 1 then			
 				if PlayerDist < crafting_kit[e].pickup_range and g_PlayerHealth > 0 and have_crafting_kit[e] == 0 then				
+					local _, accepted = SetEntityCollected(e,1)
+					if accepted ~= true then return end
 					have_crafting_kit[e] = 1
 					if played[e] == 0 then
 						PlaySound(e,0)
 						played[e] = 1
 					end
-					SetEntityCollected(e,1)
 					CollisionOff(e)					
 					Hide(e)
 					SetPosition(e,g_PlayerPosX,g_PlayerPosY+500,g_PlayerPosZ)
@@ -146,12 +148,13 @@ function crafting_kit_main(e)
 					if crafting_kit[e].prompt_display == 1 then PromptLocal(e,crafting_kit[e].pickup_text) end
 					if crafting_kit[e].prompt_display == 2 then Prompt(crafting_kit[e].pickup_text) end
 					if g_KeyPressE == 1 then
+						local _, accepted = SetEntityCollected(e,1)
+						if accepted ~= true then return end
 						if played[e] == 0 then
 							PlaySound(e,0)
 							played[e] = 1
 						end
 						have_crafting_kit[e] = 1						
-						SetEntityCollected(e,1)
 						CollisionOff(e)
 						Hide(e)
 						SetPosition(e,g_PlayerPosX,g_PlayerPosY+500,g_PlayerPosZ)

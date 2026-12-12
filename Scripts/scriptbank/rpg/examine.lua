@@ -210,13 +210,13 @@ function examine_main(e)
 			if g_KeyPressE == 1 and g_Time > keypause[e] then
 				if GetEntityCollectable(e) == 1 or GetEntityCollectable(e) == 2 then
 					if GetEntityCollected(e) == 0 then
-						CollisionOn(e)
-						GravityOn(e)
-						SetEntityCollected(e,1)
-						PromptDuration(examine[e].collect_message,1000)
-						PlaySound(e,1)						
-						Hide(e)
-						g_KeyPressQ = 1
+						local _, accepted = SetEntityCollected(e,1)
+						if accepted == true then
+							PromptDuration(examine[e].collect_message,1000)
+							PlaySound(e,1)
+							Hide(e)
+							g_KeyPressQ = 1
+						end
 					end
 				end
 			end
@@ -225,10 +225,13 @@ function examine_main(e)
 			exminetime[e] = 0
 			SetCameraOverride(0)
 			DeactivateMouse()
-			ResetPosition(e, startposx[e], startposy[e], startposz[e])
-			ResetRotation(e, startangx[e], startangy[e], startangz[e])
-			CollisionOn(e)
-			GravityOn(e)			
+			-- A collected entity is already parked; do not return it to the world.
+			if GetEntityCollected(e) == 0 then
+				ResetPosition(e, startposx[e], startposy[e], startposz[e])
+				ResetRotation(e, startangx[e], startangy[e], startangz[e])
+				CollisionOn(e)
+				GravityOn(e)
+			end
 			ChangePlayerWeapon(last_gun[e])
 			SetPlayerWeapons(1)
 			ChangePlayerWeaponID(CurrentlyHeldWeaponID)

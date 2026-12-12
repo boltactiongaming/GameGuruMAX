@@ -166,7 +166,8 @@ function heal_spell_main(e)
 					if heal_spell[e].prompt_display == 1 then PromptLocal(e,heal_spell[e].prompt_text) end
 					if heal_spell[e].prompt_display == 2 then Prompt(heal_spell[e].prompt_text) end				
 					if g_KeyPressE == 1 then
-						SetEntityCollected(e,1)
+						local _, accepted = SetEntityCollected(e,1)
+						if accepted ~= true then return end
 						PlayNon3DSound(e,0)
 						status[e] = "have_spell"
 					end

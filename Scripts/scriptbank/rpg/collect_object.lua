@@ -83,10 +83,11 @@ function collect_object_main(e)
 	if collect_object[e].pickup_style == 1 and PlayerDist < collect_object[e].pickup_range then
 		if GetEntityCollectable(e) == 1 or GetEntityCollectable(e) == 2 then
 			if GetEntityCollected(e) == 0 then
+				local _, accepted = SetEntityCollected(e,1)
+				if accepted ~= true then return end
 				PromptDuration(collect_object[e].collected_text,1000)
 				PlaySound(e,0)
 				PerformLogicConnections(e)
-				SetEntityCollected(e,1)
 				g_ResnodeCollected = e
 			end
 		end
@@ -110,10 +111,11 @@ function collect_object_main(e)
 						if collect_object[e].prompt_display == 2 then Prompt(collect_object[e].pickup_text) end
 					end	
 					if g_KeyPressE == 1 then
+						local _, accepted = SetEntityCollected(tEnt[e],1)
+						if accepted ~= true then return end
 						PlaySound(e,0)
 						PromptDuration(collect_object[e].collected_text,1000)
 						PerformLogicConnections(e)
-						SetEntityCollected(tEnt[e],1)
 						g_ResnodeCollected = e
 					end
 				end

@@ -93,12 +93,13 @@ function fuse_main(e)
 				PromptDuration(fuse[e].collected_text,2000)
 			end
 			if GetEntityCollectable(e) == 1 or GetEntityCollectable(e) == 2 then -- if collectable or resource
+				local _, accepted = SetEntityCollected(e,1)
+				if accepted ~= true then return end
 				if fuse[e].prompt_display == 1 then PromptLocal(e,fuse[e].collected_text) end
 				if fuse[e].prompt_display == 2 then Prompt(fuse[e].collected_text) end			
 				g_fuses = e
 				Hide(e)
 				CollisionOff(e)
-				SetEntityCollected(e,1)
 				PlaySound(e,0)
 				collected[e] = 1
 				PerformLogicConnections(e)
@@ -132,9 +133,10 @@ function fuse_main(e)
 					if fuse[e].prompt_display == 1 then PromptLocal(e,fuse[e].prompt_text) end
 					if fuse[e].prompt_display == 2 then Prompt(fuse[e].prompt_text) end
 					if g_KeyPressE == 1 then				
+						local _, accepted = SetEntityCollected(tEnt[e],1)
+						if accepted ~= true then return end
 						if fuse[e].prompt_display == 1 then PromptLocal(e,fuse[e].collected_text) end
 						if fuse[e].prompt_display == 2 then PromptDuration(fuse[e].collected_text,2000) end
-						SetEntityCollected(tEnt[e],1)
 						PlaySound(e,0)
 						PerformLogicConnections(e)
 						Hide(e)

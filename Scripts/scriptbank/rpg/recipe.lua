@@ -78,10 +78,11 @@ function recipe_main(e)
 	if recipe[e].pickup_style == 1 and PlayerDist < recipe[e].pickup_range then
 		if GetEntityCollectable(e) == 1 then
 			if GetEntityCollected(e) == 0 then	
+				local _, accepted = SetEntityCollected(e,1,-1)
+				if accepted ~= true then return end
 				PromptDuration(recipe[e].collected_text,2000)				
 				PerformLogicConnections(e)
 				PlayNon3DSound(e,0)
-				SetEntityCollected(e,1,-1)			
 			end
 		end
 	end
@@ -97,10 +98,11 @@ function recipe_main(e)
 					if recipe[e].prompt_display == 1 then PromptLocal(e,recipe[e].pickup_text) end
 					if recipe[e].prompt_display == 2 then Prompt(recipe[e].pickup_text) end
 					if g_KeyPressE == 1 then
+						local _, accepted = SetEntityCollected(e,1,-1)
+						if accepted ~= true then return end
 						PromptDuration(recipe[e].collected_text,2000)
 						PerformLogicConnections(e)
 						PlayNon3DSound(e,0)
-						SetEntityCollected(e,1,-1)
 					end
 				end
 			end

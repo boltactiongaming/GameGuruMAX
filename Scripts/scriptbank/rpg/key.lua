@@ -122,13 +122,14 @@ function key_main(e)
 		end
 	end
 	if performthecollection == 1 then
+		local _, accepted = SetEntityCollected(e,1)
+		if GetEntityCollectable(e) > 0 and accepted ~= true then return end
 		if GetHeadTracker() == 1 then
 			PromptLocalForVR(e,key[e].collected_text,3)
 		else
 			Prompt(key[e].collected_text)
 		end
 		PlaySound(e,0)
-		SetEntityCollected(e,1)
 		if key[e].logic_trigger == 2 then PerformLogicConnections(e) end
 		if GetEntityCollectable(e) == 0 then
 			Destroy(e)

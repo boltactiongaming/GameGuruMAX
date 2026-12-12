@@ -126,9 +126,10 @@ function health_main(e)
 				if health[e].prompt_display == 1 then PromptLocal(e,health[e].prompt_if_collectable) end
 				if health[e].prompt_display == 2 then Prompt(health[e].prompt_if_collectable) end				
 				if g_KeyPressE == 1 then
+					local _, accepted = SetEntityCollected(tEnt[e],1)
+					if accepted ~= true then return end
 					Hide(e)
 					CollisionOff(e)
-					SetEntityCollected(tEnt[e],1)
 					PlayNon3DSound(e,1)
 				end
 			end
