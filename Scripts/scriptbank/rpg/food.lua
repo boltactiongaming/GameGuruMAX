@@ -124,10 +124,13 @@ function food_main(e)
 				if food[e].prompt_display == 2 then Prompt(food[e].prompt_if_collectable) end
 				-- if collectable or resource
 				if g_KeyPressE == 1 then
-					Hide(e)
-					CollisionOff(e)
-					SetEntityCollected(tEnt[e],1)
-					PlaySound(e,1)
+					-- A rejected persistent merge returns a second result of false.
+					local _, accepted = SetEntityCollected(tEnt[e],1)
+					if accepted ~= false then
+						Hide(e)
+						CollisionOff(e)
+						PlaySound(e,1)
+					end
 				end
 			end
 		end

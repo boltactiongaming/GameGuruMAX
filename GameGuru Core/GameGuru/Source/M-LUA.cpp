@@ -11,6 +11,9 @@
 #include "optick.h"
 #endif
 
+// Persistent Container/GUID
+#include "PersistentContainerRegistry.h"
+
 // Externs
 extern GGVR_PlayerData GGVR_Player;
 
@@ -80,6 +83,45 @@ void lua_init ( void )
 	t.inventoryContainers.push_back("inventory:hotkeys");
 	for ( int n=0; n<MAX_INVENTORY_CONTAINERS;n++)
 		t.inventoryContainer[n].clear();
+
+	// Rebuild runtime bindings without discarding
+// persistent container identities.
+	ClearRuntimeInventoryContainerBindings();
+
+	if (!BindRuntimeInventoryContainer(
+		0,
+		ContainerScope::Player,
+		g_persistentPlayerGUID,
+		"inventory:player"))
+	{
+		OutputDebugStringA(
+			"PERSISTENT CONTAINERS: Player binding failed\n");
+	}
+
+	if (!BindRuntimeInventoryContainer(
+		1,
+		ContainerScope::Player,
+		g_persistentPlayerGUID,
+		"inventory:hotkeys"))
+	{
+		OutputDebugStringA(
+			"PERSISTENT CONTAINERS: Hotkey binding failed\n");
+	}
+
+	std::string containerDebug =
+		"PERSISTENT CONTAINERS: Player=" +
+		PersistentGUIDToString(
+			GetRuntimeInventoryContainerGUID(0)) +
+		" Hotkeys=" +
+		PersistentGUIDToString(
+			GetRuntimeInventoryContainerGUID(1)) +
+		" Total=" +
+		std::to_string(
+			g_persistentContainerRegistry.Count()) +
+		"\n";
+
+	OutputDebugStringA(containerDebug.c_str());
+
 
 	// reset prompt at VERY start so restoregame script can output debug prompts in standalone
 	t.luaglobal.scriptprompttype = 0;

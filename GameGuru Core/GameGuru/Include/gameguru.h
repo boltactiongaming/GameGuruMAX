@@ -2215,6 +2215,10 @@ struct inventoryContainerType
 	int e;
 	int collectionID;
 	int slot;
+
+	// Persistent identity of the logical item instance.
+	// Independent of runtime entity and container indices.
+	GUID persistentGUID = {};
 };
 
 // Temp Struct

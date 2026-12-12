@@ -22,7 +22,29 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#include <cmath>
+#include <memory>
+#include <unordered_set>
+#include <algorithm>
+// Persistent GUID addons
 #include "M-RPG.h"
+#include "PersistentGUID.h"
+#include "PersistentContainerRegistry.h"
+#include "PersistentItemRegistry.h"
+#include "PersistentSaveSlot.h"
+extern GUID g_currentLevelGUID; // needed for persistence
+extern bool g_bPersistentTransitionLegacyRestore;
+extern int g_persistentTransitionAuthoredLimit;
+extern int PersistentGameSlotStatus();
+
+// This guard is active ONLY inside the legacy transition stats callback.
+static bool RejectLegacyTransitionItemWrite()
+{
+    if(!g_bPersistentTransitionLegacyRestore && PersistentGameSlotStatus()!=2)return false;
+    g_persistentItemRegistry.BlockIntegrity();
+    OutputDebugStringA("PHASE5B: BLOCKED | legacy item writer invoked during authoritative transition; install matching restoregame.lua\n");
+    return true;
+}
 
 // DarkLUA needs access to the T global (but could be in two locations)
 #include "..\..\..\..\GameGuru\Include\gameguru.h"
@@ -1204,8 +1226,907 @@ static int LUA_GETTOP(lua_State* L)
 	 t.entityelement[iIndex].eleprof.iscollectable = lua_tonumber(L, 2);
 	 return 0;
  }
+ // Bind an inventory entry to its existing physical entity identity.
+// Never generate a new identity during an inventory operation.
+ static bool BindInventoryItemIdentity(inventoryContainerType& item)
+ {
+	 if (item.e <= 0 ||
+		 item.e >= t.entityelement.size())
+	 {
+		 return false;
+	 }
+
+	 const auto& entity = t.entityelement[item.e];
+
+	 if (entity.bankindex <= 0 ||
+		 IsPersistentGUIDEmpty(entity.persistentGUID))
+	 {
+		 return false;
+	 }
+
+	 // Never replace an established identity.
+	 if (!IsPersistentGUIDEmpty(item.persistentGUID))
+	 {
+		 return IsEqualGUID(
+			 item.persistentGUID,
+			 entity.persistentGUID);
+	 }
+
+	 item.persistentGUID = entity.persistentGUID;
+
+	 return true;
+ }
+ static void DebugPersistentInventoryItem(
+	 const char* operation,
+	 int containerIndex,
+	 const inventoryContainerType& item)
+ {
+	 std::string message =
+		 std::string("PERSISTENT INVENTORY: ") +
+		 operation +
+		 " | Container=" +
+		 std::to_string(containerIndex) +
+		 " | Entity=" +
+		 std::to_string(item.e) +
+		 " | Collection=" +
+		 std::to_string(item.collectionID) +
+		 " | Slot=" +
+		 std::to_string(item.slot) +
+		 " | GUID=" +
+		 (IsPersistentGUIDEmpty(item.persistentGUID)
+			 ? std::string("<unbound>")
+			 : PersistentGUIDToString(item.persistentGUID)) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+ }	
+ // Explicit registration of a newly created inventory item.
+// Do not use for save-game restoration or ownership transfers.
+ static int RegisterPersistentCreatedItem(lua_State* L)
+ {
+	 lua = L;
+
+	 if (LUA_GETTOP(L) != 1)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const int e = lua_tonumber(L, 1);
+
+	 if (e <= 0 || e >= t.entityelement.size())
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& entity = t.entityelement[e];
+
+	 if (entity.bankindex <= 0 ||
+		 entity.eleprof.iscollectable <= 0 ||
+		 entity.collected == 0 ||
+		 entity.consumed != 0 ||
+		 IsPersistentGUIDEmpty(entity.persistentGUID))
+	 {
+		 const std::string message =
+			 "PERSISTENT CREATE: Rejected | Invalid entity"
+			 " | Entity=" + std::to_string(e) +
+			 " | BankIndex=" +
+			 std::to_string(entity.bankindex) +
+			 " | Collectable=" +
+			 std::to_string(entity.eleprof.iscollectable) +
+			 " | Collected=" +
+			 std::to_string(entity.collected) +
+			 " | Consumed=" +
+			 std::to_string(entity.consumed) +
+			 " | Active=" +
+			 std::to_string(entity.active) +
+			 " | GUID=" +
+			 PersistentGUIDToString(entity.persistentGUID) +
+			 "\n";
+
+		 OutputDebugStringA(message.c_str());
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Never overwrite or resurrect an existing instance.
+	 if (g_persistentItemRegistry.Contains(
+		 entity.persistentGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Existing identity\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 int ownerCount = 0;
+	 int collectionID = -1;
+	 int slot = -1;
+	 GUID containerGUID = {};
+
+	 // Locate the item's actual inventory ownership.
+	 for (int c = 0;
+		 c < t.inventoryContainers.size();
+		 c++)
+	 {
+		 for (const auto& entry : t.inventoryContainer[c])
+		 {
+			 if (entry.e == e ||
+				 IsEqualGUID(
+					 entry.persistentGUID,
+					 entity.persistentGUID))
+			 {
+				 // Both physical and persistent identities
+				 // must agree.
+				 if (entry.e != e ||
+					 !IsEqualGUID(
+						 entry.persistentGUID,
+						 entity.persistentGUID))
+				 {
+					 OutputDebugStringA(
+						 "PERSISTENT CREATE: Rejected | "
+						 "Identity mismatch\n");
+
+					 lua_pushboolean(L, false);
+					 return 1;
+				 }
+
+				 ownerCount++;
+
+				 collectionID = entry.collectionID;
+				 slot = entry.slot;
+
+				 containerGUID =
+					 GetRuntimeInventoryContainerGUID(c);
+			 }
+		 }
+	 }
+
+	 // A newly created inventory item must have exactly
+	 // one valid owner.
+	 if (ownerCount != 1 ||
+		 slot < 0 ||
+		 IsPersistentGUIDEmpty(containerGUID) ||
+		 !g_persistentContainerRegistry.Contains(containerGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Invalid ownership\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Use the collection ID already resolved by the
+	 // engine's inventory collection logic.
+	 if (collectionID <= 0 ||
+		 collectionID > g_collectionList.size())
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Invalid definition\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& definition =
+		 g_collectionList[collectionID - 1];
+
+	 if (IsPersistentGUIDEmpty(definition.definitionGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Missing definition GUID\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 PersistentItemInstance item;
+
+	 item.instanceGUID = entity.persistentGUID;
+	 item.definitionGUID = definition.definitionGUID;
+
+	 item.quantity = entity.eleprof.quantity;
+
+	 if (item.quantity <= 0)
+	 {
+		 // Non-resource items may have no explicit quantity.
+		 if (entity.eleprof.iscollectable == 2)
+		 {
+			 OutputDebugStringA(
+				 "PERSISTENT CREATE: Rejected | Empty resource\n");
+
+			 lua_pushboolean(L, false);
+			 return 1;
+		 }
+
+		 item.quantity = 1;
+	 }
+
+	 item.location.type = ItemLocationType::Container;
+	 item.location.containerGUID = containerGUID;
+	 item.location.slot = slot;
+
+	 if (!g_persistentItemRegistry.Register(item))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT CREATE: Rejected | Registration failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const std::string message =
+		 "PERSISTENT CREATE: Inventory" +
+		 std::string(" | Entity=") + std::to_string(e) +
+		 " | GUID=" +
+		 PersistentGUIDToString(item.instanceGUID) +
+		 " | Definition=" +
+		 PersistentGUIDToString(item.definitionGUID) +
+		 " | Container=" +
+		 PersistentGUIDToString(containerGUID) +
+		 " | Slot=" + std::to_string(slot) +
+		 " | Quantity=" + std::to_string(item.quantity) +
+		 " | Registry total=" +
+		 std::to_string(g_persistentItemRegistry.Count()) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 lua_pushboolean(L, true);
+	 return 1;
+ }
+ 
+ // Synchronize successful legacy inventory operations
+// with the persistent item registry.
+//
+// Shadow mode: failures are diagnostic only.
+// Never create a new item identity here.
+ static bool SyncPersistentInventoryLocation(
+	 const char* operation,
+	 int containerIndex,
+	 const inventoryContainerType& item)
+ {
+	 const std::string prefix =
+		 std::string("PERSISTENT OWNERSHIP: ") +
+		 operation;
+
+	 // Legacy entries may not have an identity yet.
+	 if (IsPersistentGUIDEmpty(item.persistentGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: unbound item\n").c_str());
+
+		 return false;
+	 }
+
+	 const std::string itemGUID =
+		 PersistentGUIDToString(item.persistentGUID);
+
+	 // Only synchronize existing registered instances.
+	 const auto* current =
+		 g_persistentItemRegistry.Find(item.persistentGUID);
+
+	 if (!current)
+	 {
+		 OutputDebugStringA(
+			 (prefix +
+				 " | Deferred: unregistered item" +
+				 " | GUID=" + itemGUID + "\n").c_str());
+
+		 return false;
+	 }
+
+	 // Resolve the destination container.
+	 const GUID containerGUID =
+		 GetRuntimeInventoryContainerGUID(containerIndex);
+
+	 if (IsPersistentGUIDEmpty(containerGUID) ||
+		 !g_persistentContainerRegistry.Contains(containerGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix +
+				 " | Rejected: invalid container" +
+				 " | GUID=" + itemGUID + "\n").c_str());
+
+		 return false;
+	 }
+
+	 // Capture the previous location for diagnostics.
+	 const ItemLocation previous = current->location;
+
+	 // Commit the ownership change.
+	 if (!g_persistentItemRegistry.MoveToContainer(
+		 item.persistentGUID,
+		 containerGUID,
+		 item.slot))
+	 {
+		 OutputDebugStringA(
+			 (prefix +
+				 " | Rejected: registry mutation failed" +
+				 " | GUID=" + itemGUID + "\n").c_str());
+
+		 return false;
+	 }
+
+	 // Describe the previous location.
+	 std::string previousLocation;
+
+	 switch (previous.type)
+	 {
+	 case ItemLocationType::World:
+		 previousLocation =
+			 "World:" +
+			 PersistentGUIDToString(previous.levelGUID);
+		 break;
+
+	 case ItemLocationType::Container:
+		 previousLocation =
+			 "Container:" +
+			 PersistentGUIDToString(previous.containerGUID) +
+			 "/Slot:" + std::to_string(previous.slot);
+		 break;
+
+	 case ItemLocationType::Destroyed:
+		 previousLocation = "Destroyed";
+		 break;
+	 }
+
+	 // Record the successful ownership transaction.
+	 const std::string message =
+		 prefix +
+		 " | GUID=" + itemGUID +
+		 " | From=" + previousLocation +
+		 " | To=Container:" +
+		 PersistentGUIDToString(containerGUID) +
+		 "/Slot:" + std::to_string(item.slot) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 return true;
+ }
+ // Synchronize an explicitly completed world drop.
+// Shadow mode: never create a new item identity
+// or interfere with legacy gameplay.
+ static int CommitPersistentItemDrop(lua_State* L)
+ {
+	 lua = L;
+
+	 if (LUA_GETTOP(L) != 4)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const int e = lua_tonumber(L, 1);
+
+	 if (e <= 0 || e >= t.entityelement.size())
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& entity = t.entityelement[e];
+
+	 if (entity.bankindex <= 0 ||
+		 entity.collected != 0 ||
+		 entity.eleprof.iscollectable <= 0)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const GUID itemGUID = entity.persistentGUID;
+
+	 const auto* current =
+		 g_persistentItemRegistry.Find(itemGUID);
+
+	 if (IsPersistentGUIDEmpty(itemGUID) || !current)
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT OWNERSHIP: Drop"
+			 " | Deferred: unregistered item\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // A genuine drop must originate from a container.
+	 if (current->location.type !=
+		 ItemLocationType::Container)
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT OWNERSHIP: Drop"
+			 " | Rejected: item not container-owned\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Confirm that legacy inventory no longer owns
+	 // this physical entity or persistent identity.
+	 for (int c = 0;
+		 c < t.inventoryContainers.size(); c++)
+	 {
+		 for (const auto& item : t.inventoryContainer[c])
+		 {
+			 if (item.e == e ||
+				 IsEqualGUID(item.persistentGUID, itemGUID))
+			 {
+				 OutputDebugStringA(
+					 "PERSISTENT OWNERSHIP: Drop"
+					 " | Rejected: item still in inventory\n");
+
+				 lua_pushboolean(L, false);
+				 return 1;
+			 }
+		 }
+	 }
+
+	 const ItemLocation previous = current->location;
+
+	 const float x = lua_tonumber(L, 2);
+	 const float y = lua_tonumber(L, 3);
+	 const float z = lua_tonumber(L, 4);
+
+	 const float rx = entity.rx;
+	 const float ry = entity.ry;
+	 const float rz = entity.rz;
+
+	 if (!g_persistentItemRegistry.MoveToWorld(
+		 itemGUID,
+		 g_currentLevelGUID,
+		 x, y, z,
+		 rx, ry, rz))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT OWNERSHIP: Drop"
+			 " | Rejected: registry mutation failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const std::string message =
+		 std::string("PERSISTENT OWNERSHIP: Drop") +
+		 " | GUID=" +
+		 PersistentGUIDToString(itemGUID) +
+		 " | From=Container:" +
+		 PersistentGUIDToString(previous.containerGUID) +
+		 "/Slot:" + std::to_string(previous.slot) +
+		 " | To=World:" +
+		 PersistentGUIDToString(g_currentLevelGUID) +
+		 " | Position=(" +
+		 std::to_string(x) + "," +
+		 std::to_string(y) + "," +
+		 std::to_string(z) + ")" +
+		 " | Rotation=(" +
+		 std::to_string(rx) + "," +
+		 std::to_string(ry) + "," +
+		 std::to_string(rz) + ")\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 lua_pushboolean(L, true);
+	 return 1;
+ }
+
+ // Determine whether a retired resource entity can be
+// safely reused to represent a newly split stack.
+ static bool CanReusePersistentResource(
+	 int sourceE,
+	 int targetE)
+ {
+	 if (sourceE <= 0 ||
+		 targetE <= 0 ||
+		 sourceE == targetE ||
+		 sourceE >= t.entityelement.size() ||
+		 targetE >= t.entityelement.size())
+	 {
+		 return false;
+	 }
+
+	 const auto& source = t.entityelement[sourceE];
+	 const auto& target = t.entityelement[targetE];
+
+	 if (source.bankindex <= 0 ||
+		 target.bankindex <= 0 ||
+		 source.eleprof.iscollectable != 2 ||
+		 target.eleprof.iscollectable != 2 ||
+		 source.eleprof.quantity <= 1 ||
+		 target.eleprof.quantity != 0 ||
+		 source.collected == 0 ||
+		 target.collected == 0)
+	 {
+		 return false;
+	 }
+
+	 const auto* sourceItem =
+		 g_persistentItemRegistry.Find(
+			 source.persistentGUID);
+
+	 const auto* targetItem =
+		 g_persistentItemRegistry.Find(
+			 target.persistentGUID);
+
+	 if (!sourceItem || !targetItem)
+		 return false;
+
+	 if (sourceItem->location.type !=
+		 ItemLocationType::Container ||
+		 targetItem->location.type !=
+		 ItemLocationType::Destroyed ||
+		 sourceItem->quantity !=
+		 source.eleprof.quantity ||
+		 targetItem->quantity != 0 ||
+		 !IsEqualGUID(
+			 sourceItem->definitionGUID,
+			 targetItem->definitionGUID))
+	 {
+		 return false;
+	 }
+
+	 // Confirm the source is genuinely owned and
+	 // the recycled entity is not in any inventory.
+	 int sourceOwners = 0;
+
+	 for (int c = 0;
+		 c < t.inventoryContainers.size(); c++)
+	 {
+		 for (const auto& item : t.inventoryContainer[c])
+		 {
+			 if (item.e == targetE ||
+				 IsEqualGUID(
+					 item.persistentGUID,
+					 target.persistentGUID))
+			 {
+				 return false;
+			 }
+
+			 if (item.e == sourceE ||
+				 IsEqualGUID(
+					 item.persistentGUID,
+					 source.persistentGUID))
+			 {
+				 if (item.e != sourceE ||
+					 !IsEqualGUID(
+						 item.persistentGUID,
+						 source.persistentGUID) ||
+					 !IsEqualGUID(
+						 GetRuntimeInventoryContainerGUID(c),
+						 sourceItem->location.containerGUID) ||
+					 item.slot != sourceItem->location.slot)
+				 {
+					 return false;
+				 }
+
+				 sourceOwners++;
+			 }
+		 }
+	 }
+
+	 return sourceOwners == 1;
+ }
+
+
+ // Commit a resource split before the legacy entity
+ // is uncollected and its quantities are updated.
+ static int CommitPersistentResourceSplit(lua_State* L)
+ {
+	 lua = L;
+
+	 if (LUA_GETTOP(L) != 5)
+	 {
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const int sourceE = lua_tonumber(L, 1);
+	 const int targetE = lua_tonumber(L, 2);
+
+	 if (!CanReusePersistentResource(sourceE, targetE))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT SPLIT: Rejected"
+			 " | Invalid source or recycled entity\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 const auto& source = t.entityelement[sourceE];
+	 auto& target = t.entityelement[targetE];
+
+	 const GUID sourceGUID = source.persistentGUID;
+	 const GUID retiredGUID = target.persistentGUID;
+
+	 const int previousQuantity =
+		 source.eleprof.quantity;
+
+	 GUID newGUID = {};
+
+	 if (!GeneratePersistentGUID(newGUID))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT SPLIT: Rejected"
+			 " | GUID generation failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 ItemLocation destination;
+	 destination.type = ItemLocationType::World;
+	 destination.levelGUID = g_currentLevelGUID;
+
+	 destination.x = lua_tonumber(L, 3);
+	 destination.y = lua_tonumber(L, 4);
+	 destination.z = lua_tonumber(L, 5);
+
+	 destination.rx = target.rx;
+	 destination.ry = target.ry;
+	 destination.rz = target.rz;
+
+	 // Split one unit into a fresh logical instance.
+	 if (!g_persistentItemRegistry.SplitStack(
+		 sourceGUID,
+		 newGUID,
+		 1,
+		 destination))
+	 {
+		 OutputDebugStringA(
+			 "PERSISTENT SPLIT: Rejected"
+			 " | Registry transaction failed\n");
+
+		 lua_pushboolean(L, false);
+		 return 1;
+	 }
+
+	 // Rebind the physical representation.
+	 // The retired GUID remains a tombstone.
+	 target.persistentGUID = newGUID;
+
+	 const std::string message =
+		 std::string("PERSISTENT SPLIT: Drop") +
+		 " | SourceEntity=" +
+		 std::to_string(sourceE) +
+		 " | SourceGUID=" +
+		 PersistentGUIDToString(sourceGUID) +
+		 " | RecycledEntity=" +
+		 std::to_string(targetE) +
+		 " | RetiredGUID=" +
+		 PersistentGUIDToString(retiredGUID) +
+		 " | NewGUID=" +
+		 PersistentGUIDToString(newGUID) +
+		 " | Quantity=" +
+		 std::to_string(previousQuantity) +
+		 "->" +
+		 std::to_string(previousQuantity - 1) +
+		 "+1" +
+		 " | Level=" +
+		 PersistentGUIDToString(g_currentLevelGUID) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 lua_pushboolean(L, true);
+	 return 1;
+ }
+
+ static bool SyncPersistentResourceMerge(
+	 const char* operation,
+	 int destinationContainerIndex,
+	 const inventoryContainerType& destinationItem,
+	 int sourceEntity,
+	 const GUID& sourceGUID,
+	 int quantityToAdd)
+ {
+	 const std::string prefix =
+		 std::string("PERSISTENT MERGE: ") + operation;
+
+	 const int destinationEntity = destinationItem.e;
+
+	 // Validate both physical representations.
+	 if (destinationEntity <= 0 ||
+		 destinationEntity >= t.entityelement.size() ||
+		 sourceEntity <= 0 ||
+		 sourceEntity >= t.entityelement.size() ||
+		 destinationEntity == sourceEntity)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: invalid entities\n").c_str());
+
+		 return false;
+	 }
+
+	 const auto& destination =
+		 t.entityelement[destinationEntity];
+
+	 const auto& source =
+		 t.entityelement[sourceEntity];
+
+	 if (destination.bankindex <= 0 ||
+		 source.bankindex <= 0 ||
+		 destination.eleprof.iscollectable != 2 ||
+		 source.eleprof.iscollectable != 2)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: invalid resource types\n").c_str());
+
+		 return false;
+	 }
+
+	 const GUID destinationGUID =
+		 destinationItem.persistentGUID;
+
+	 // Verify inventory identity matches physical identity.
+	 if (IsPersistentGUIDEmpty(destinationGUID) ||
+		 IsPersistentGUIDEmpty(sourceGUID) ||
+		 !IsEqualGUID(destinationGUID,
+			 destination.persistentGUID) ||
+		 !IsEqualGUID(sourceGUID,
+			 source.persistentGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: invalid identity binding\n").c_str());
+
+		 return false;
+	 }
+
+	 const auto* destinationRecord =
+		 g_persistentItemRegistry.Find(destinationGUID);
+
+	 const auto* sourceRecord =
+		 g_persistentItemRegistry.Find(sourceGUID);
+
+	 if (!destinationRecord || !sourceRecord)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: unregistered instance\n").c_str());
+
+		 return false;
+	 }
+
+	 // Never resurrect a retired resource identity.
+	 if (destinationRecord->location.type ==
+		 ItemLocationType::Destroyed ||
+		 sourceRecord->location.type ==
+		 ItemLocationType::Destroyed)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Deferred: retired instance\n").c_str());
+
+		 return false;
+	 }
+
+	 // Only identical definitions can merge.
+	 if (!IsEqualGUID(
+		 destinationRecord->definitionGUID,
+		 sourceRecord->definitionGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: definition mismatch\n").c_str());
+
+		 return false;
+	 }
+
+	 // Verify destination ownership.
+	 const GUID containerGUID =
+		 GetRuntimeInventoryContainerGUID(
+			 destinationContainerIndex);
+
+	 if (IsPersistentGUIDEmpty(containerGUID) ||
+		 !g_persistentContainerRegistry.Contains(containerGUID) ||
+		 destinationRecord->location.type !=
+		 ItemLocationType::Container ||
+		 !IsEqualGUID(
+			 destinationRecord->location.containerGUID,
+			 containerGUID) ||
+		 destinationRecord->location.slot !=
+		 destinationItem.slot)
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: destination ownership mismatch\n").c_str());
+
+		 return false;
+	 }
+
+	 // Capture quantities before the legacy mutation.
+	 const int destinationQuantity =
+		 destination.eleprof.quantity;
+
+	 const int sourceQuantity =
+		 source.eleprof.quantity;
+
+	 // Both systems must agree before merging.
+	 if (destinationRecord->quantity != destinationQuantity ||
+		 sourceRecord->quantity != sourceQuantity ||
+		 sourceQuantity != quantityToAdd)
+	 {
+		 const std::string message =
+			 prefix +
+			 " | Rejected: quantity mismatch" +
+			 " | DestinationEngine=" +
+			 std::to_string(destinationQuantity) +
+			 " | DestinationRegistry=" +
+			 std::to_string(destinationRecord->quantity) +
+			 " | SourceEngine=" +
+			 std::to_string(sourceQuantity) +
+			 " | SourceRegistry=" +
+			 std::to_string(sourceRecord->quantity) +
+			 " | Requested=" +
+			 std::to_string(quantityToAdd) +
+			 "\n";
+
+		 OutputDebugStringA(message.c_str());
+
+		 return false;
+	 }
+
+	 // Perform the atomic registry transaction.
+	 if (!g_persistentItemRegistry.MergeStacks(
+		 destinationGUID, sourceGUID))
+	 {
+		 OutputDebugStringA(
+			 (prefix + " | Rejected: registry transaction failed\n").c_str());
+
+		 return false;
+	 }
+
+	 const std::string message =
+		 prefix +
+		 " | DestinationEntity=" +
+		 std::to_string(destinationEntity) +
+		 " | DestinationGUID=" +
+		 PersistentGUIDToString(destinationGUID) +
+		 " | SourceEntity=" +
+		 std::to_string(sourceEntity) +
+		 " | SourceGUID=" +
+		 PersistentGUIDToString(sourceGUID) +
+		 " | Container=" +
+		 PersistentGUIDToString(containerGUID) +
+		 " | Slot=" +
+		 std::to_string(destinationItem.slot) +
+		 " | Quantity=" +
+		 std::to_string(destinationQuantity) +
+		 "+" +
+		 std::to_string(sourceQuantity) +
+		 "->" +
+		 std::to_string(destinationQuantity + sourceQuantity) +
+		 " | Source=Destroyed\n";
+
+	 OutputDebugStringA(message.c_str());
+
+	 return true;
+ }
+
+ // Shared physical parking operation. Does not alter registry ownership or
+ // inventory slots; the caller must establish the logical binding first.
+ static void ParkCollectedEntity(int iEntityIndex, int iCollectState)
+ {
+	int store = t.e; t.e = iEntityIndex;
+	entity_lua_collisionoff();
+	t.e = store;
+	t.entityelement[iEntityIndex].collected = (int)fabs(iCollectState);
+	extern void darklua_refreshhaskeystatefor(LPSTR);
+	darklua_refreshhaskeystatefor(t.entityelement[iEntityIndex].eleprof.name_s.Get());
+	t.entityelement[iEntityIndex].x -= 999999;
+	t.entityelement[iEntityIndex].y -= 999999;
+	t.entityelement[iEntityIndex].z -= 999999;
+	t.entityelement[iEntityIndex].eleprof.phyalways = 1;
+	PositionObject(t.entityelement[iEntityIndex].obj, t.entityelement[iEntityIndex].x, t.entityelement[iEntityIndex].y, t.entityelement[iEntityIndex].z);
+ }
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
+    if(g_bPersistentTransitionLegacyRestore || PersistentGameSlotStatus()==2)
+    {
+        const int e=LUA_GETTOP(L)>=1 ? static_cast<int>(lua_tonumber(L,1)):0;
+        if(bForceMode || (e>0 && e<t.entityelement.size() && g_persistentItemRegistry.Contains(t.entityelement[e].persistentGUID)))
+        {RejectLegacyTransitionItemWrite();lua_pushinteger(L,-1);return 1;}
+    }
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
 	lua = L;
 	int n = LUA_GETTOP(L);
@@ -1317,6 +2238,7 @@ static int LUA_GETTOP(lua_State* L)
 							}
 						}
 
+						int originalResourceQuantity = 0;
 						// if resource and no slot specified (collected in game), merge with any existing
 						if (iEntityIndex > 0)
 						{
@@ -1336,6 +2258,7 @@ static int LUA_GETTOP(lua_State* L)
 							if (t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
 							{
 								int iQtyToCheck = t.entityelement[iEntityIndex].eleprof.quantity;
+								originalResourceQuantity = iQtyToCheck;
 								if (bForceMode == true ) iQtyToCheck  = iQty;
 								if (iQtyToCheck < 1) iQtyToCheck = 1;
 								t.entityelement[iEntityIndex].eleprof.quantity = iQtyToCheck;
@@ -1380,6 +2303,24 @@ static int LUA_GETTOP(lua_State* L)
 													// merge both objects into the present one in the container
 													int iQtyToAdd = t.entityelement[iEntityIndex].eleprof.quantity;
 													if (iQtyToAdd < 1) iQtyToAdd = 1;
+
+													// Synchronize the resource merge before legacy
+													// quantities are modified. Exclude forced restoration.
+													if (!bForceMode && !SyncPersistentResourceMerge(
+														"Pickup",
+														containerindex,
+														t.inventoryContainer[containerindex][n],
+														iEntityIndex,
+														t.entityelement[iEntityIndex].persistentGUID,
+														iQtyToAdd))
+													{
+														// Preserve the legacy slot result; explicitly report rejected merge.
+														t.entityelement[iEntityIndex].eleprof.quantity = originalResourceQuantity;
+														lua_pushinteger(L, -1);
+														lua_pushboolean(L, false);
+														return 2;
+													}
+
 													t.entityelement[existingee].eleprof.quantity += iQtyToAdd;
 
 													// hide other object until need again
@@ -1405,7 +2346,30 @@ static int LUA_GETTOP(lua_State* L)
 						// finally add to list
 						if (iReturnSlot != -1)
 						{
+							if (item.e > 0)
+							{
+								if (!BindInventoryItemIdentity(item))
+								{
+									OutputDebugStringA(
+										"PERSISTENT INVENTORY: "
+										"Collection identity binding failed\n");
+								}
+							}
+
 							t.inventoryContainer[containerindex].push_back(item);
+							DebugPersistentInventoryItem(
+								"Collect", containerindex, item);
+
+							// Synchronize entity-backed collection.
+							// Forced restoration is handled separately.
+							if (!bForceMode &&
+								item.e > 0 &&
+								item.e < t.entityelement.size())
+							{
+								SyncPersistentInventoryLocation(
+									"Pickup", containerindex, item);
+							}
+
 							bRemoveEntityFromGame = true;
 						}
 
@@ -1463,17 +2427,7 @@ static int LUA_GETTOP(lua_State* L)
 		{
 			if (t.entityelement[iEntityIndex].collected == 0)
 			{
-				int store = t.e; t.e = iEntityIndex;
-				entity_lua_collisionoff();
-				t.e = store;
-				t.entityelement[iEntityIndex].collected = (int)fabs(iCollectState);
-				extern void darklua_refreshhaskeystatefor(LPSTR);
-				darklua_refreshhaskeystatefor(t.entityelement[iEntityIndex].eleprof.name_s.Get());
-				t.entityelement[iEntityIndex].x -= 999999;
-				t.entityelement[iEntityIndex].y -= 999999;
-				t.entityelement[iEntityIndex].z -= 999999;
-				t.entityelement[iEntityIndex].eleprof.phyalways = 1;
-				PositionObject(t.entityelement[iEntityIndex].obj, t.entityelement[iEntityIndex].x, t.entityelement[iEntityIndex].y, t.entityelement[iEntityIndex].z);
+				ParkCollectedEntity(iEntityIndex, iCollectState);
 			}
 		}
 	}
@@ -1488,27 +2442,54 @@ static int LUA_GETTOP(lua_State* L)
  {
 	 return SetEntityCollectedEx(L, true);
  }
+ static void SyncPersistentItemQuantity(
+	 int e,
+	 int previousQuantity,
+	 int newQuantity);
  int SetEntityUsed(lua_State* L)
  {
 	 lua = L;
 	 int n = LUA_GETTOP(L);
 	 if (n < 2) return 0;
+
 	 int iEntityIndex = lua_tonumber(L, 1);
-	 if (iEntityIndex > 0)
+
+	 if (iEntityIndex > 0 &&
+		 iEntityIndex < t.entityelement.size())
 	 {
 		 int iUsedState = lua_tonumber(L, 2);
-		 if (iUsedState < 0 && t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
+
+		 if (iUsedState < 0 &&
+			 t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
 		 {
-			 // resources can be depleted when entity used is, er, used.
-			 int qty = t.entityelement[iEntityIndex].eleprof.quantity - 1;
+			 const int previousQuantity =
+				 t.entityelement[iEntityIndex].eleprof.quantity;
+
+			 // Prevent repeated consumption of a depleted resource.
+			 const int qty =
+				 previousQuantity > 0 ? previousQuantity - 1 : 0;
+
 			 if (qty > 0)
 			 {
 				 iUsedState = 0;
 			 }
+
 			 t.entityelement[iEntityIndex].eleprof.quantity = qty;
+
+			 // Synchronize partial consumption.
+			 // Final depletion is handled by the destruction hook.
+			 if (qty > 0 && qty != previousQuantity)
+			 {
+				 SyncPersistentItemQuantity(
+					 iEntityIndex,
+					 previousQuantity,
+					 qty);
+			 }
 		 }
+
 		 t.entityelement[iEntityIndex].consumed = iUsedState;
 	 }
+
 	 return 0;
  }
 
@@ -1694,19 +2675,206 @@ static int LUA_GETTOP(lua_State* L)
 	 lua_pushinteger(L, iReturnValue);
 	 return 1;
  }
+
+ static void SyncPersistentItemQuantity(
+	 int e,
+	 int previousQuantity,
+	 int newQuantity)
+ {
+	 if (e <= 0 || e >= t.entityelement.size())
+		 return;
+
+	 const auto& entity = t.entityelement[e];
+
+	 // Only synchronize resource items.
+	 if (entity.bankindex <= 0 ||
+		 entity.eleprof.iscollectable != 2)
+	 {
+		 return;
+	 }
+
+	 const GUID itemGUID = entity.persistentGUID;
+
+	 if (IsPersistentGUIDEmpty(itemGUID))
+		 return;
+
+	 const auto* current =
+		 g_persistentItemRegistry.Find(itemGUID);
+
+	 if (!current)
+	 {
+		 OutputDebugStringA(
+			 ("PERSISTENT QUANTITY: Deferred: unregistered item"
+				 " | GUID=" +
+				 PersistentGUIDToString(itemGUID) +
+				 "\n").c_str());
+
+		 return;
+	 }
+
+	 // Zero quantities require transaction context.
+	 // Do not automatically destroy the logical item.
+	 if (newQuantity <= 0)
+	 {
+		 OutputDebugStringA(
+			 ("PERSISTENT QUANTITY: Deferred: non-positive quantity"
+				 " | GUID=" +
+				 PersistentGUIDToString(itemGUID) +
+				 " | Requested=" +
+				 std::to_string(newQuantity) +
+				 "\n").c_str());
+
+		 return;
+	 }
+
+	 const int registryQuantity = current->quantity;
+
+	 // Nothing to synchronize.
+	 if (registryQuantity == newQuantity)
+		 return;
+
+	 if (!g_persistentItemRegistry.SetQuantity(
+		 itemGUID, newQuantity))
+	 {
+		 OutputDebugStringA(
+			 ("PERSISTENT QUANTITY: Rejected: registry mutation failed"
+				 " | GUID=" +
+				 PersistentGUIDToString(itemGUID) +
+				 "\n").c_str());
+
+		 return;
+	 }
+
+	 const std::string message =
+		 std::string("PERSISTENT QUANTITY: Update") +
+		 " | Entity=" + std::to_string(e) +
+		 " | GUID=" + PersistentGUIDToString(itemGUID) +
+		 " | Engine=" + std::to_string(previousQuantity) +
+		 "->" + std::to_string(newQuantity) +
+		 " | Registry=" + std::to_string(registryQuantity) +
+		 "->" + std::to_string(newQuantity) +
+		 "\n";
+
+	 OutputDebugStringA(message.c_str());
+ }
+
+
+// Validate a resource stack against its actual runtime inventory owner.
+static bool ValidatePersistentResourceOwner(int e,
+    const PersistentItemInstance& record)
+{
+    if (record.location.type != ItemLocationType::Container)
+        return false;
+    int owners = 0;
+    for (int c = 0; c < t.inventoryContainers.size(); ++c)
+    {
+        for (const auto& entry : t.inventoryContainer[c])
+        {
+            if (entry.e != e && !IsEqualGUID(entry.persistentGUID, record.instanceGUID))
+                continue;
+            if (entry.e != e ||
+                !IsEqualGUID(entry.persistentGUID, record.instanceGUID) ||
+                !IsEqualGUID(GetRuntimeInventoryContainerGUID(c), record.location.containerGUID) ||
+                entry.slot != record.location.slot ||
+                entry.collectionID <= 0 || entry.collectionID > g_collectionList.size() ||
+                !IsEqualGUID(g_collectionList[entry.collectionID - 1].definitionGUID, record.definitionGUID))
+                return false;
+            ++owners;
+        }
+    }
+    return owners == 1 && g_persistentContainerRegistry.Contains(record.location.containerGUID);
+}
+
+static int TransferPersistentResourceQuantity(lua_State* L)
+{
+    lua = L;
+    auto reject = [L](const char* reason) -> int
+    {
+        const std::string message = std::string("PERSISTENT TRANSFER: Rejected | ") + reason + "\n";
+        OutputDebugStringA(message.c_str());
+        lua_pushboolean(L, false);
+        return 1;
+    };
+    if (LUA_GETTOP(L) != 3)
+        return reject("Expected three arguments");
+    int args[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        if (lua_type(L, i + 1) != LUA_TNUMBER)
+            return reject("Invalid argument type");
+        const lua_Number value = lua_tonumber(L, i + 1);
+        if (!(value >= 1 && value <= 2147483647.0))
+            return reject("Argument out of range");
+        args[i] = static_cast<int>(value);
+        if (value != args[i])
+            return reject("Expected integer arguments");
+    }
+    const int sourceE = args[0], destinationE = args[1], quantity = args[2];
+    if (sourceE == destinationE || sourceE >= t.entityelement.size() || destinationE >= t.entityelement.size())
+        return reject("Invalid entity indices");
+    auto& source = t.entityelement[sourceE];
+    auto& destination = t.entityelement[destinationE];
+    if (source.bankindex <= 0 || destination.bankindex <= 0 ||
+        source.eleprof.iscollectable != 2 || destination.eleprof.iscollectable != 2)
+        return reject("Invalid resource entities");
+    const GUID sourceGUID = source.persistentGUID;
+    const GUID destinationGUID = destination.persistentGUID;
+    const auto* sourceItem = g_persistentItemRegistry.Find(sourceGUID);
+    const auto* destinationItem = g_persistentItemRegistry.Find(destinationGUID);
+    if (!sourceItem || !destinationItem)
+        return reject("Unregistered instance");
+    if (!ValidatePersistentResourceOwner(sourceE, *sourceItem) ||
+        !ValidatePersistentResourceOwner(destinationE, *destinationItem))
+        return reject("Invalid inventory ownership");
+    const int oldSource = source.eleprof.quantity;
+    const int oldDestination = destination.eleprof.quantity;
+    if (sourceItem->quantity != oldSource || destinationItem->quantity != oldDestination)
+        return reject("Engine/registry quantity mismatch");
+    if (!g_persistentItemRegistry.TransferQuantity(sourceGUID, destinationGUID, quantity))
+        return reject("Registry transaction failed");
+    source.eleprof.quantity = oldSource - quantity;
+    destination.eleprof.quantity = oldDestination + quantity;
+    const std::string message = "PERSISTENT TRANSFER: Quantity | SourceEntity=" + std::to_string(sourceE) +
+        " | SourceGUID=" + PersistentGUIDToString(sourceGUID) +
+        " | DestinationEntity=" + std::to_string(destinationE) +
+        " | DestinationGUID=" + PersistentGUIDToString(destinationGUID) +
+        " | Source=" + std::to_string(oldSource) + "->" + std::to_string(source.eleprof.quantity) +
+        " | Destination=" + std::to_string(oldDestination) + "->" + std::to_string(destination.eleprof.quantity) + "\n";
+    OutputDebugStringA(message.c_str());
+    lua_pushboolean(L, true);
+    return 1;
+}
+
  int SetEntityQuantity(lua_State* L)
  {
 	 lua = L;
+
 	 int n = LUA_GETTOP(L);
 	 if (n < 2) return 0;
+
 	 int iEntityIndex = lua_tonumber(L, 1);
-	 if (iEntityIndex > 0)
+
+	 if (iEntityIndex > 0 &&
+		 iEntityIndex < t.entityelement.size())
 	 {
 		 int iQty = lua_tonumber(L, 2);
+
+		 const int previousQuantity =
+			 t.entityelement[iEntityIndex].eleprof.quantity;
+
+		 // Preserve existing engine behavior.
 		 t.entityelement[iEntityIndex].eleprof.quantity = iQty;
+
+		 // Synchronize the persistent registry.
+		 SyncPersistentItemQuantity(
+			 iEntityIndex,
+			 previousQuantity,
+			 iQty);
 	 }
+
 	 return 0;
  }
+
  int GetEntityQuantity(lua_State* L)
  {
 	 lua = L;
@@ -2912,7 +4080,7 @@ static int LUA_GETTOP(lua_State* L)
 	 return 0;
  }
 
- int SpawnNewEntityCore(int iEntityIndex)
+ static int SpawnNewEntityCoreAt(int iEntityIndex, const ItemLocation* destination)
  {
 	#ifdef OPTICK_ENABLE
 	OPTICK_EVENT();
@@ -2928,6 +4096,12 @@ static int LUA_GETTOP(lua_State* L)
 	t.gridentityposx_f = t.entityelement[iEntityIndex].x;
 	t.gridentityposy_f = t.entityelement[iEntityIndex].y;
 	t.gridentityposz_f = t.entityelement[iEntityIndex].z;
+	if (destination)
+	{
+		t.gridentityposx_f = destination->x;
+		t.gridentityposy_f = destination->y;
+		t.gridentityposz_f = destination->z;
+	}
 	t.gridentityrotatex_f = t.entityelement[iEntityIndex].rx;
 	t.gridentityrotatey_f = t.entityelement[iEntityIndex].ry;
 	t.gridentityrotatez_f = t.entityelement[iEntityIndex].rz;
@@ -2951,6 +4125,13 @@ static int LUA_GETTOP(lua_State* L)
 	bNextObjectMustBeClone = false;
 
 	t.e = t.tupdatee;
+	if (t.e <= 0 || t.e == iEntityIndex || t.e >= t.entityelement.size() ||
+		t.entityelement[t.e].bankindex <= 0)
+	{
+		t.e = storee; t.entid = storeentid; t.gridentity = 0;
+		t.bSpawnCalledFromLua = false;
+		return -1;
+	}
 	t.entityelement[t.e].eleprof = t.entityelement[iEntityIndex].eleprof;
 	t.entityelement[t.e].scalex = t.entityelement[iEntityIndex].scalex;
 	t.entityelement[t.e].scaley = t.entityelement[iEntityIndex].scaley;
@@ -2983,10 +4164,16 @@ static int LUA_GETTOP(lua_State* L)
 	return iNewE;
  }
  
+ int SpawnNewEntityCore(int iEntityIndex)
+ {
+     return SpawnNewEntityCoreAt(iEntityIndex, nullptr);
+ }
+
  std::vector<int> vSpawnList;
 
  int SpawnNewEntity(lua_State* L)
  {
+    if(RejectLegacyTransitionItemWrite()){lua_pushinteger(L,-1);return 1;}
 	 lua = L;
 	 int n = LUA_GETTOP(L);
 	 if (n < 1) return 0;
@@ -2995,7 +4182,7 @@ static int LUA_GETTOP(lua_State* L)
 	 if (iEntityIndex > 0)
 	 {
 		 iNewE = SpawnNewEntityCore(iEntityIndex);
-		 vSpawnList.push_back(iNewE);
+		 if (iNewE > 0) vSpawnList.push_back(iNewE);
 		 char pMsg[256];
 		 sprintf(pMsg, "SpawnNewEntityCore : %d from %d", iNewE, iEntityIndex);
 		 timestampactivity(0, pMsg);
@@ -3003,6 +4190,721 @@ static int LUA_GETTOP(lua_State* L)
 	 lua_pushinteger (L, iNewE);
 	 return 1;
  }
+
+ // IG-C3d3: direct creation is a world ownership transaction. Crafting and
+ // stack splitting own their separate registry transactions; do not register
+ // inside the low-level allocator used by all of those paths.
+ int DeleteNewEntity(lua_State* L);
+ static void DeleteRuntimeEntityRepresentation(int iEntityIndex);
+
+ // Until inventory lookup is definition-GUID based, ensure the existing
+ // pickup resolver will choose the same definition we are about to register.
+ static bool CollectionSpawnMatchesPickupDefinition(entitytype& entity, const GUID& definition)
+ {
+     const int bank = entity.bankindex;
+     if (bank <= 0 || bank > g.entidmaster || bank >= t.entityprofile.size()) return false;
+     int collection = 0;
+     if (t.entityprofile[bank].isweapon > 0)
+         collection = find_rpg_collectionindex(t.entityprofile[bank].isweapon_s.Get());
+     if (collection <= 0) collection = find_rpg_collectionindex(entity.eleprof.name_s.Get());
+     return collection > 0 && collection <= g_collectionList.size() &&
+         IsEqualGUID(g_collectionList[collection-1].definitionGUID, definition);
+ }
+
+ static int SpawnCollectionEntity(lua_State* L)
+ {
+     lua = L;
+     auto fail = [L](const char* why) -> int {
+         char message[256];
+         snprintf(message,sizeof(message),"IG COLLECTION SPAWN: rejected: %s\n",why);
+         OutputDebugStringA(message);
+         lua_pushinteger(L, -1); return 1;
+     };
+     if (LUA_GETTOP(L) != 4 || lua_type(L,1) != LUA_TSTRING) return fail("invalid arguments");
+     size_t length = 0; const char* key = lua_tolstring(L,1,&length);
+     if (!key || length != 36 || strlen(key) != length) return fail("invalid definition GUID");
+     float xyz[3];
+     for (int i = 0; i < 3; ++i)
+     {
+         if (lua_type(L,i+2) != LUA_TNUMBER) return fail("invalid position type");
+         const lua_Number value = lua_tonumber(L,i+2);
+         if (!std::isfinite(value) || value < -1000000.0 || value > 1000000.0) return fail("invalid position");
+         xyz[i] = static_cast<float>(value);
+     }
+     if (g_persistentItemRegistry.IsIntegrityBlocked()) return fail("session integrity blocked");
+     const GUID level = g_currentLevelGUID;
+     if (IsPersistentGUIDEmpty(level)) return fail("no current persistent level");
+     GUID definition = {};
+     int e = -1;
+     // The authoritative allocator appends past the stored map boundary.
+     // Use ordinary runtime deletion on a failed registration, never touch a
+     // pre-existing entity or an existing registry record with the same GUID.
+     auto rollback = [&]() {
+         if (e <= t.storedentityelementlist || e <= 0 || e >= t.entityelement.size()) return;
+         const int savedSelection = t.tentitytoselect, savedUpdate = t.tupdatee, savedPhysics = t.tphyobj;
+         lua_settop(L,0); lua_pushinteger(L,e); DeleteNewEntity(L); lua_settop(L,0);
+         t.tentitytoselect = savedSelection; t.tupdatee = savedUpdate; t.tphyobj = savedPhysics;
+         OutputDebugStringA("IG COLLECTION SPAWN: unregistered allocation rolled back\n");
+     };
+     PersistentItemInstance item;
+     try
+     {
+         for (const auto& row : g_collectionList)
+         {
+             if (stricmp(PersistentGUIDToString(row.definitionGUID).c_str(), key) != 0) continue;
+             if (!IsPersistentGUIDEmpty(definition)) return fail("ambiguous definition GUID");
+             definition = row.definitionGUID;
+         }
+         if (IsPersistentGUIDEmpty(definition)) return fail("unknown definition GUID");
+         auto record = std::make_unique<entitytype>();
+         if (!rpg_get_committed_collection_spawn(definition,*record)) return fail("committed definition unavailable");
+         if (!CollectionSpawnMatchesPickupDefinition(*record,definition)) return fail("pickup definition mismatch");
+         // One non-stackable item represents one instance. Resource stacks
+         // retain their positive committed starting quantity (legacy -1 was
+         // normalized by the authoritative decoder). No live-source quantity.
+         const int kind = record->eleprof.iscollectable;
+         if (kind == 1) record->eleprof.quantity = 1;
+         const int quantity = record->eleprof.quantity;
+         if ((kind != 1 && kind != 2) || quantity <= 0) return fail("invalid committed quantity");
+         vSpawnList.reserve(vSpawnList.size()+1);
+         e = entity_spawn_committed_collection(*record,xyz[0],xyz[1],xyz[2]);
+         if (e <= 0) return fail("allocation failed");
+         if (e <= t.storedentityelementlist || e >= t.entityelement.size()) return fail("allocator returned invalid slot");
+         vSpawnList.push_back(e);
+         auto& entity = t.entityelement[e];
+         if (entity.bankindex != record->bankindex || entity.collected || entity.consumed || entity.destroyme ||
+             entity.eleprof.iscollectable != kind || entity.eleprof.quantity != quantity ||
+             IsPersistentGUIDEmpty(entity.persistentGUID) ||
+             !IsEqualGUID(level,g_currentLevelGUID) || !CollectionSpawnMatchesPickupDefinition(entity,definition) ||
+             entity.obj <= 0 || !ObjectExist(entity.obj))
+         {
+             rollback(); return fail("invalid allocated item state");
+         }
+         item.instanceGUID = entity.persistentGUID;
+         item.definitionGUID = definition;
+         item.quantity = quantity;
+         item.location.type = ItemLocationType::World;
+         item.location.levelGUID = level;
+         // Sample the actual initialized engine transform (physics may have
+         // adjusted Y), not the serialized position of the authored template.
+         item.location.x = ObjectPositionX(entity.obj);
+         item.location.y = ObjectPositionY(entity.obj);
+         item.location.z = ObjectPositionZ(entity.obj);
+         item.location.rx = ObjectAngleX(entity.obj);
+         item.location.ry = ObjectAngleY(entity.obj);
+         item.location.rz = ObjectAngleZ(entity.obj);
+         if (!g_persistentItemRegistry.Register(item))
+         {
+             rollback(); return fail("world registration failed");
+         }
+     }
+     catch (...) { rollback(); return fail("world creation failed"); }
+     // Registration is now committed. Diagnostic allocation failure must not
+     // turn a successful creation into a reported failure or delete the item.
+     try
+     {
+         char msg[640];
+         snprintf(msg,sizeof(msg),"IG COLLECTION SPAWN: created definition=%s instance=%s e=%d strength=%d health=%d\n",
+             PersistentGUIDToString(definition).c_str(),PersistentGUIDToString(item.instanceGUID).c_str(),e,
+             t.entityelement[e].eleprof.strength,t.entityelement[e].health);
+         OutputDebugStringA(msg);
+         snprintf(msg,sizeof(msg),"PERSISTENT CREATE: World | Entity=%d | GUID=%s | Definition=%s | Level=%s | Quantity=%d | Position=(%.3f,%.3f,%.3f) | Registry total=%zu\n",
+             e,PersistentGUIDToString(item.instanceGUID).c_str(),PersistentGUIDToString(definition).c_str(),
+             PersistentGUIDToString(level).c_str(),item.quantity,
+             item.location.x,item.location.y,item.location.z,g_persistentItemRegistry.Count());
+         OutputDebugStringA(msg);
+     }
+     catch (...) { /* diagnostics only, transaction already committed */ }
+     lua_pushinteger(L,e); return 1;
+ }
+
+ // IG-C3d4: materialize an already-owned instance. The registry is read-only
+ // here. The level reconciliation pass will decide when a missing item needs
+ // a representation; this function never moves or creates logical ownership.
+ static bool PersistentRestoreIdentityIsAbsent(const GUID& identity)
+ {
+     for (int i = 1; i < t.entityelement.size(); ++i)
+         if (t.entityelement[i].bankindex > 0 && IsEqualGUID(t.entityelement[i].persistentGUID,identity))
+             return false;
+     for (int c = 0; c < t.inventoryContainers.size(); ++c)
+         for (const auto& entry : t.inventoryContainer[c])
+             if (IsEqualGUID(entry.persistentGUID,identity)) return false;
+     return true;
+ }
+
+ static bool PersistentRestoreRecordMatches(const PersistentItemInstance& a, const PersistentItemInstance& b)
+ {
+     const auto& x=a.location; const auto& y=b.location;
+     return IsEqualGUID(a.instanceGUID,b.instanceGUID) && IsEqualGUID(a.definitionGUID,b.definitionGUID) &&
+         a.quantity==b.quantity && x.type==y.type && IsEqualGUID(x.levelGUID,y.levelGUID) &&
+         IsEqualGUID(x.containerGUID,y.containerGUID) && x.slot==y.slot &&
+         x.x==y.x && x.y==y.y && x.z==y.z && x.rx==y.rx && x.ry==y.ry && x.rz==y.rz;
+ }
+
+ // Resolve the collection slot exactly. No fallback to a similarly named
+ // container and no automatic resource merge or hotkey deflection.
+ static int PersistentRestoreContainerIndex(const ItemLocation& location)
+ {
+     if (IsPersistentGUIDEmpty(location.containerGUID) || location.slot < 0 ||
+         !IsPersistentGUIDEmpty(location.levelGUID) ||
+         !g_persistentContainerRegistry.Contains(location.containerGUID)) return -1;
+     int c=-1;
+     for (int i=0;i<t.inventoryContainers.size();++i)
+     {
+         if (!IsEqualGUID(GetRuntimeInventoryContainerGUID(i),location.containerGUID)) continue;
+         if (c!=-1) return -1;
+         c=i;
+     }
+     if(c<0) return -1;
+     for(const auto& entry:t.inventoryContainer[c]) if(entry.slot==location.slot) return -1;
+     return c;
+ }
+
+ int persistent_restore_collection_instance(const GUID& instance)
+ {
+     auto reject=[](const char* reason)->int {
+         char msg[256]; snprintf(msg,sizeof(msg),"PERSISTENT RESTORE: Rejected | %s\n",reason);
+         OutputDebugStringA(msg); return -1;
+     };
+     if(g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
+     const GUID level=g_currentLevelGUID;
+     if(IsPersistentGUIDEmpty(level) || IsPersistentGUIDEmpty(instance)) return reject("Missing identity or active level");
+     const auto* found=g_persistentItemRegistry.Find(instance);
+     if(!found || !IsEqualGUID(found->instanceGUID,instance) || found->quantity<=0 ||
+         IsPersistentGUIDEmpty(found->definitionGUID)) return reject("Missing or destroyed item");
+     const PersistentItemInstance saved=*found;
+     const auto& loc=saved.location;
+     const bool world=loc.type==ItemLocationType::World;
+     if(!world && loc.type!=ItemLocationType::Container) return reject("Destroyed or unsupported owner");
+     if(t.inventoryContainers.size()>MAX_INVENTORY_CONTAINERS) return reject("Invalid runtime container count");
+     if(!PersistentRestoreIdentityIsAbsent(instance)) return reject("Existing physical or inventory identity");
+     int c=-1;
+     if(world)
+     {
+         if(!IsEqualGUID(loc.levelGUID,level) || !IsPersistentGUIDEmpty(loc.containerGUID) || loc.slot!=-1 ||
+             !std::isfinite(loc.x)||!std::isfinite(loc.y)||!std::isfinite(loc.z)||
+             !std::isfinite(loc.rx)||!std::isfinite(loc.ry)||!std::isfinite(loc.rz))
+             return reject("Wrong level or invalid world pose");
+     }
+     else if((c=PersistentRestoreContainerIndex(loc))<0) return reject("Container unavailable or slot occupied");
+     int e=-1;
+     const int oldE=t.e, oldEnt=t.entid, oldSelection=t.tentitytoselect,
+         oldUpdate=t.tupdatee, oldPhysics=t.tphyobj;
+     auto rollback=[&]() {
+         if(e<=t.storedentityelementlist || e<=0 || e>=t.entityelement.size()) return;
+         // Remove only the binding created by this call, never another item.
+         if(c>=0 && c<t.inventoryContainers.size())
+         {
+             auto& entries=t.inventoryContainer[c];
+             for(auto it=entries.begin();it!=entries.end();++it)
+                 if(it->e==e && IsEqualGUID(it->persistentGUID,instance)) {entries.erase(it);break;}
+         }
+         // Same physical deletion machinery as ordinary runtime cleanup.
+         DeleteRuntimeEntityRepresentation(e);
+         t.e=oldE;t.entid=oldEnt;t.tentitytoselect=oldSelection;t.tupdatee=oldUpdate;t.tphyobj=oldPhysics;
+         OutputDebugStringA("PERSISTENT RESTORE: Physical rollback; registry retained\n");
+     };
+     try
+     {
+         auto record=std::make_unique<entitytype>();
+         if(!rpg_get_committed_collection_spawn(saved.definitionGUID,*record) ||
+             !CollectionSpawnMatchesPickupDefinition(*record,saved.definitionGUID))
+             return reject("Committed definition unavailable or mismatched");
+         const int kind=record->eleprof.iscollectable;
+         if((kind!=1 && kind!=2) || (kind==1 && saved.quantity!=1)) return reject("Invalid stored quantity for definition");
+         record->eleprof.quantity=saved.quantity;
+         int collection=0;
+         for(int i=0;i<g_collectionList.size();++i)
+             if(IsEqualGUID(g_collectionList[i].definitionGUID,saved.definitionGUID))
+             {if(collection) return reject("Ambiguous definition");collection=i+1;}
+         if(!collection) return reject("Missing collection row");
+         // Retain legacy hotkey weapon uniqueness, but never redirect a saved slot.
+         if(c==1 && t.entityprofile[record->bankindex].isweapon>0)
+             for(const auto& entry:t.inventoryContainer[c])
+                 if(entry.collectionID==collection) return reject("Duplicate hotkey weapon");
+         if(c>=0) t.inventoryContainer[c].reserve(t.inventoryContainer[c].size()+1);
+         vSpawnList.reserve(vSpawnList.size()+1);
+         e=entity_restore_committed_collection(*record,instance,
+             world?loc.x:0,world?loc.y:0,world?loc.z:0,
+             world?loc.rx:0,world?loc.ry:0,world?loc.rz:0);
+         if(e<=0) return reject("Physical allocation failed");
+         if(e<=t.storedentityelementlist || e>=t.entityelement.size()) return reject("Invalid allocated slot");
+         vSpawnList.push_back(e);
+         const auto& ent=t.entityelement[e];
+         const auto* current=g_persistentItemRegistry.Find(instance);
+         if(!current || !PersistentRestoreRecordMatches(saved,*current) || !IsEqualGUID(level,g_currentLevelGUID) ||
+             ent.bankindex!=record->bankindex || ent.obj<=0 || !ObjectExist(ent.obj) || ent.collected || ent.consumed || ent.destroyme ||
+             !IsEqualGUID(ent.persistentGUID,instance) || ent.eleprof.quantity!=saved.quantity ||
+             ent.eleprof.iscollectable!=kind || !CollectionSpawnMatchesPickupDefinition(t.entityelement[e],saved.definitionGUID))
+         {rollback();return reject("Allocated state or owner mismatch");}
+         for(int i=0;i<t.inventoryContainers.size();++i)
+             for(const auto& entry:t.inventoryContainer[i])
+                 if(entry.e==e || IsEqualGUID(entry.persistentGUID,instance))
+                 {rollback();return reject("Allocated slot already bound to inventory");}
+         if(!world)
+         {
+             if(PersistentRestoreContainerIndex(loc)!=c) {rollback();return reject("Container changed during allocation");}
+             inventoryContainerType entry{};entry.e=e;entry.collectionID=collection;entry.slot=loc.slot;entry.persistentGUID=instance;
+             if(!BindInventoryItemIdentity(entry)) {rollback();return reject("Inventory identity mismatch");}
+             t.inventoryContainer[c].push_back(entry);
+             ParkCollectedEntity(e,c==0?1:c==1?2:3);
+             if(t.entityelement[e].collected!=(c==0?1:c==1?2:3)) {rollback();return reject("Physical parking failed");}
+         }
+     }
+     catch(...) {rollback();return reject("Physical restoration failed");}
+     try
+     {
+         char msg[640];snprintf(msg,sizeof(msg),"PERSISTENT RESTORE: %s | Entity=%d | GUID=%s | Definition=%s | Owner=%s | Slot=%d | Quantity=%d | Registry total=%zu\n",
+             world?"World":"Container",e,PersistentGUIDToString(instance).c_str(),PersistentGUIDToString(saved.definitionGUID).c_str(),
+             PersistentGUIDToString(world?loc.levelGUID:loc.containerGUID).c_str(),loc.slot,saved.quantity,g_persistentItemRegistry.Count());
+         OutputDebugStringA(msg);
+     }
+     catch(...) { /* logging must not undo a successful representation */ }
+     return e;
+ }
+
+ // Phase 5B: registry-authoritative, in-memory level reconciliation.
+ // Only the transition boundary calls these functions; no per-frame scans.
+ struct PersistentTransitionHotkey
+ {
+     GUID definition;
+     int slot;
+ };
+ static std::vector<PersistentTransitionHotkey> g_transitionHotkeys;
+ void GetPersistentSlotHotkeys(std::vector<PersistentSaveSlot::Hotkey>& out)
+ {
+     out.clear();for(const auto& h:g_transitionHotkeys)out.push_back({h.definition,h.slot});
+ }
+ void SetPersistentSlotHotkeys(const std::vector<PersistentSaveSlot::Hotkey>& in)
+ {
+     std::vector<PersistentTransitionHotkey> next;for(const auto& h:in)next.push_back({h.definition,h.slot});g_transitionHotkeys.swap(next);
+ }
+ extern bool SavePersistentGameSlot(int,const std::string&);
+ extern bool PersistentGameSlotEnabled();
+ static int PersistentSlotEnabled(lua_State* L){lua_pushinteger(L,PersistentGameSlotEnabled()?1:0);return 1;}
+ extern bool BeginPersistentGameSlotLoad(int);
+ extern int PersistentGameSlotStatus();
+ extern const std::string* PersistentGameSlotBody();
+ extern bool FinishPersistentGameSlotLoad(bool);
+ extern void MarkPersistentGameSlotLevelCache(int,bool);
+ static int PersistentSlotSave(lua_State* L)
+ {
+     size_t size=0;const char* s=LUA_GETTOP(L)==2?lua_tolstring(L,2,&size):nullptr;
+     const double raw=LUA_GETTOP(L)==2?lua_tonumber(L,1):0;
+     const int slot=raw>=1 && raw<=9999 && std::floor(raw)==raw?static_cast<int>(raw):0;
+     bool ok=false;try{if(s&&size<=PersistentSaveSlot::MaxLegacy)ok=SavePersistentGameSlot(slot,std::string(s,size));}catch(...){}
+     lua_pushinteger(L,ok?1:0);return 1;
+ }
+ static int PersistentSlotBeginLoad(lua_State* L)
+ {
+     const double raw=LUA_GETTOP(L)==1?lua_tonumber(L,1):0;
+     const int slot=raw>=1 && raw<=9999 && std::floor(raw)==raw?static_cast<int>(raw):0;
+     lua_pushinteger(L,BeginPersistentGameSlotLoad(slot)?1:0);return 1;
+ }
+ static int PersistentSlotStatus(lua_State* L){lua_pushinteger(L,PersistentGameSlotStatus());return 1;}
+ static int PersistentSlotBody(lua_State* L){const auto* body=PersistentGameSlotBody();if(body)lua_pushstring(L,body->c_str());else lua_pushnil(L);return 1;}
+ static int PersistentSlotFinishLoad(lua_State* L){const bool ok=FinishPersistentGameSlotLoad(LUA_GETTOP(L)==1&&lua_tonumber(L,1)==1);lua_pushinteger(L,ok?1:0);return 1;}
+ static int PersistentSlotMarkLevelCache(lua_State* L){if(LUA_GETTOP(L)==2)MarkPersistentGameSlotLevelCache(static_cast<int>(lua_tonumber(L,1)),lua_tonumber(L,2)==1);return 0;}
+
+
+ void ClearPersistentTransitionInventory()
+ {
+     g_transitionHotkeys.clear();
+ }
+
+ void ClearPersistentTransitionSpawnTracking()
+ {
+     // Standalone teardown has already deleted the physical entities.
+     // Old runtime indices must never address the new map.
+     vSpawnList.clear();
+ }
+
+ static bool TransitionFailure(const char* why)
+ {
+     g_persistentItemRegistry.BlockIntegrity();
+     OutputDebugStringA((std::string("PHASE5B: BLOCKED | ")+why+"\n").c_str());
+     return false;
+ }
+
+ static bool TransitionContainerLocal(const PersistentContainer& c)
+ {
+     switch(c.scope)
+     {
+     case ContainerScope::Player: return IsEqualGUID(c.ownerGUID,g_persistentPlayerGUID);
+     case ContainerScope::Project: return IsEqualGUID(c.ownerGUID,g_persistentProjectGUID);
+     case ContainerScope::Level: return IsEqualGUID(c.ownerGUID,g_currentLevelGUID);
+     default: return false;
+     }
+ }
+
+ static int TransitionCollectionRow(const GUID& definition)
+ {
+     int row=0;
+     if(IsPersistentGUIDEmpty(definition))return 0;
+     for(int i=0;i<g_collectionList.size();++i)
+         if(IsEqualGUID(g_collectionList[i].definitionGUID,definition))
+         {if(row)return 0;row=i+1;}
+     return row;
+ }
+
+ static int TransitionRuntimeContainer(const GUID& identity)
+ {
+     int c=-1;
+     for(int i=0;i<t.inventoryContainers.size();++i)
+         if(IsEqualGUID(GetRuntimeInventoryContainerGUID(i),identity))
+         {if(c!=-1)return -2;c=i;}
+     return c;
+ }
+
+ // Check both directions of inventory ownership. Metadata-only starting weapon
+ // hotkeys are a legacy exception, carried separately by definition and slot.
+ static bool TransitionAuditInventory(bool requireComplete, bool captureHotkeys)
+ {
+     if(t.inventoryContainers.size()<2 || t.inventoryContainers.size()>MAX_INVENTORY_CONTAINERS)
+         return TransitionFailure("invalid runtime container count");
+     std::unordered_set<GUID,PersistentGUIDHash,PersistentGUIDEqual> owners, seen;
+     std::vector<PersistentTransitionHotkey> metadata;
+     for(int c=0;c<t.inventoryContainers.size();++c)
+     {
+         const GUID guid=GetRuntimeInventoryContainerGUID(c);
+         const auto* owner=g_persistentContainerRegistry.Find(guid);
+         if(!owner || !TransitionContainerLocal(*owner) || !owners.insert(guid).second ||
+             stricmp(owner->name.c_str(),t.inventoryContainers[c].Get())!=0)
+             return TransitionFailure("missing or conflicting runtime container binding");
+         if(c<2 && (owner->scope!=ContainerScope::Player ||
+             stricmp(owner->name.c_str(),c==0?"inventory:player":"inventory:hotkeys")!=0))
+             return TransitionFailure("invalid native inventory binding");
+         std::unordered_set<int> slots;
+         for(const auto& entry:t.inventoryContainer[c])
+         {
+             if(entry.slot<0 || !slots.insert(entry.slot).second || entry.collectionID<=0 || entry.collectionID>g_collectionList.size())
+                 return TransitionFailure("invalid or duplicate runtime inventory slot");
+             const GUID def=g_collectionList[entry.collectionID-1].definitionGUID;
+             if(TransitionCollectionRow(def)!=entry.collectionID)
+                 return TransitionFailure("ambiguous runtime inventory definition");
+             if(entry.e==0 && c==1 && IsPersistentGUIDEmpty(entry.persistentGUID))
+             {
+                 metadata.push_back({def,entry.slot});
+                 continue;
+             }
+             if(entry.e<=0 || entry.e>g.entityelementlist || entry.e>=t.entityelement.size() ||
+                 IsPersistentGUIDEmpty(entry.persistentGUID) || !seen.insert(entry.persistentGUID).second)
+                 return TransitionFailure("unregistered or duplicate physical inventory item");
+             auto& ent=t.entityelement[entry.e];
+             const auto* item=g_persistentItemRegistry.Find(entry.persistentGUID);
+             if(!item || item->location.type!=ItemLocationType::Container ||
+                 !IsEqualGUID(item->location.containerGUID,guid) || item->location.slot!=entry.slot ||
+                 !IsEqualGUID(item->definitionGUID,def) || !IsEqualGUID(ent.persistentGUID,entry.persistentGUID) ||
+                 ent.bankindex<=0 || ent.obj<=0 || !ObjectExist(ent.obj) || ent.consumed || ent.destroyme ||
+                 (c<2 ? ent.collected!=(c==0?1:2) :
+                     (ent.collected!=3 && !(ent.collected==0 && ent.active==0))) ||
+                 (ent.eleprof.iscollectable==2?ent.eleprof.quantity:1)!=item->quantity ||
+                 !CollectionSpawnMatchesPickupDefinition(ent,def))
+                 return TransitionFailure("inventory physical representation disagrees with registry");
+         }
+     }
+     if(requireComplete)
+         for(const auto& row:g_persistentItemRegistry.Records())
+             if(row.second.location.type==ItemLocationType::Container)
+             {
+                 const auto* owner=g_persistentContainerRegistry.Find(row.second.location.containerGUID);
+                 if(!owner || (TransitionContainerLocal(*owner) && !seen.count(row.first)))
+                     return TransitionFailure("missing current inventory representation");
+             }
+     if(captureHotkeys)g_transitionHotkeys.swap(metadata);
+     return true;
+ }
+
+ bool CapturePersistentTransitionInventory()
+ {
+     if(g_persistentItemRegistry.IsIntegrityBlocked())return false;
+     try {return TransitionAuditInventory(true,true);}
+     catch(...) {return TransitionFailure("inventory capture exception");}
+ }
+
+ static bool TransitionBindLocalContainers()
+ {
+     std::vector<const PersistentContainer*> local;
+     for(const auto& row:g_persistentContainerRegistry.Records())
+         if(TransitionContainerLocal(row.second))local.push_back(&row.second);
+     if(local.size()>MAX_INVENTORY_CONTAINERS)return TransitionFailure("too many local containers");
+     std::sort(local.begin(),local.end(),[](const PersistentContainer* a,const PersistentContainer* b){return a->name<b->name;});
+     for(const auto* owner:local)
+     {
+         // Runtime IDs 0/1 are always the engine's native containers. Other
+         // names may have been bound by entity init, or need re-creating here.
+         int c=TransitionRuntimeContainer(owner->containerGUID);
+         if(c==-2)return TransitionFailure("duplicate runtime container binding");
+         if(c<0)
+         {
+             for(int i=0;i<t.inventoryContainers.size();++i)
+                 if(stricmp(owner->name.c_str(),t.inventoryContainers[i].Get())==0)
+                     return TransitionFailure("container name belongs to a different identity");
+             if(t.inventoryContainers.size()>=MAX_INVENTORY_CONTAINERS)
+                 return TransitionFailure("runtime container limit reached");
+             c=static_cast<int>(t.inventoryContainers.size());
+             // cStr accepts a mutable C string, as in MakeInventoryContainer.
+             std::vector<char> runtimeName(owner->name.begin(), owner->name.end());
+             runtimeName.push_back('\0');
+             t.inventoryContainers.push_back(runtimeName.data());
+             t.inventoryContainer[c].clear();
+             if(!BindRuntimeInventoryContainer(c,owner->scope,owner->ownerGUID,owner->name) ||
+                 !IsEqualGUID(GetRuntimeInventoryContainerGUID(c),owner->containerGUID))
+             {
+                 t.inventoryContainers.pop_back();
+                 return TransitionFailure("container restoration binding failed");
+             }
+         }
+         if(stricmp(owner->name.c_str(),t.inventoryContainers[c].Get())!=0 ||
+             !DeclareInventoryContainerScope(owner->name,owner->scope))
+             return TransitionFailure("container declaration mismatch");
+     }
+     return true;
+ }
+
+ static bool TransitionRestoreLegacyHotkeys()
+ {
+     // A destination start marker may populate metadata-only hotkeys. During
+     // a transition the incoming player's metadata takes precedence, just as
+     // the legacy global-state restore did. Never replace a physical item.
+     auto& hotkeys=t.inventoryContainer[1];
+     std::vector<inventoryContainerType> replacement;
+     std::unordered_set<int> slots;
+     for(const auto& entry:hotkeys)
+     {
+         if(entry.e==0 && IsPersistentGUIDEmpty(entry.persistentGUID))continue;
+         replacement.push_back(entry);
+         if(!slots.insert(entry.slot).second)return TransitionFailure("duplicate hotkey slot");
+     }
+     const GUID owner=GetRuntimeInventoryContainerGUID(1);
+     for(const auto& saved:g_transitionHotkeys)
+     {
+         const int collection=TransitionCollectionRow(saved.definition);
+         if(!collection || saved.slot<0 || !slots.insert(saved.slot).second)
+             return TransitionFailure("legacy hotkey metadata conflict");
+         for(const auto& row:g_persistentItemRegistry.Records())
+             if(row.second.location.type==ItemLocationType::Container &&
+                IsEqualGUID(row.second.location.containerGUID,owner) && row.second.location.slot==saved.slot)
+                 return TransitionFailure("legacy hotkey overlaps a persistent item");
+         inventoryContainerType entry{};entry.e=0;entry.collectionID=collection;entry.slot=saved.slot;
+         replacement.push_back(entry);
+     }
+     hotkeys.swap(replacement);
+     return true;
+ }
+
+ static void TransitionRefreshLuaEntity(int e)
+ {
+     // Authored objects have already run Init, and legacy Lua loaded index-keyed
+     // data. Refresh the native fields without invoking their Init a second time.
+     const int old=t.e,oldObj=t.tobj,oldFrame=t.tfrm;
+     t.e=e;t.tobj=t.entityelement[e].obj;t.tfrm=0;
+     t.entityelement[e].lua.firsttime=0;
+     extern void lua_ensureentityglobalarrayisinitialised(void);
+     lua_ensureentityglobalarrayisinitialised();
+     t.e=old;t.tobj=oldObj;t.tfrm=oldFrame;
+ }
+
+ static bool TransitionSuppressEntity(int e)
+ {
+     auto& ent=t.entityelement[e];
+     if(ent.obj>0 && ObjectExist(ent.obj))
+     {
+         if(ent.collected==0)ParkCollectedEntity(e,3);
+         else {const int old=t.e;t.e=e;entity_lua_collisionoff();t.e=old;}
+         HideObject(ent.obj);
+     }
+     if(ent.attachmentobj>0 && ObjectExist(ent.attachmentobj))HideObject(ent.attachmentobj);
+     ent.collected=3;ent.active=0;ent.lua.flagschanged=0;ent.eleprof.phyalways=0;
+     // Do not call Destroy or delete the authored element. Its GUID is still
+     // provenance for the original FPM and must survive on future loads.
+     TransitionRefreshLuaEntity(e);
+     return true;
+ }
+
+ static bool TransitionPlaceExistingWorld(int e,const PersistentItemInstance& record,bool restorePose)
+ {
+     auto& ent=t.entityelement[e];
+     if(ent.obj<=0 || !ObjectExist(ent.obj) || ent.collected || ent.consumed || ent.destroyme)
+         return TransitionFailure("existing world object unavailable");
+     if(!CollectionSpawnMatchesPickupDefinition(ent,record.definitionGUID))
+         return TransitionFailure("existing world definition mismatch");
+     ent.eleprof.quantity=record.quantity;
+     if(restorePose)
+     {
+         const auto& loc=record.location;
+         ent.x=loc.x;ent.y=loc.y;ent.z=loc.z;ent.rx=loc.rx;ent.ry=loc.ry;ent.rz=loc.rz;
+         const bool hadPhysics=ent.usingphysicsnow==1;
+         const int old=t.e;t.e=e;
+         if(hadPhysics)entity_lua_collisionoff();
+         PositionObject(ent.obj,loc.x,loc.y,loc.z);
+         RotateObject(ent.obj,loc.rx,loc.ry,loc.rz);
+         if(hadPhysics)entity_lua_collisionon();
+         t.e=old;
+         ent.beenmoved=1;
+     }
+     TransitionRefreshLuaEntity(e);
+     return true;
+ }
+
+ static bool TransitionBindExistingItem(int e,const PersistentItemInstance& record,int c)
+ {
+     const auto& loc=record.location;
+     for(const auto& entry:t.inventoryContainer[c])
+         if(entry.slot==loc.slot)
+         {
+             if(entry.e==e && IsEqualGUID(entry.persistentGUID,record.instanceGUID))
+             {TransitionRefreshLuaEntity(e);return true;} // already audited
+             return TransitionFailure("occupied saved inventory slot");
+         }
+     auto& ent=t.entityelement[e];
+     if(ent.obj<=0 || !ObjectExist(ent.obj) || ent.collected || ent.consumed || ent.destroyme ||
+         !CollectionSpawnMatchesPickupDefinition(ent,record.definitionGUID))
+         return TransitionFailure("cannot reuse authored inventory representation");
+     const int collection=TransitionCollectionRow(record.definitionGUID);
+     if(!collection)return TransitionFailure("missing inventory definition row");
+     if(c==1 && t.entityprofile[ent.bankindex].isweapon>0)
+         for(const auto& entry:t.inventoryContainer[c])
+             if(entry.collectionID==collection)return TransitionFailure("duplicate hotkey weapon");
+     inventoryContainerType entry{};entry.e=e;entry.collectionID=collection;entry.slot=loc.slot;entry.persistentGUID=record.instanceGUID;
+     if(!BindInventoryItemIdentity(entry))return TransitionFailure("authored inventory identity mismatch");
+     ent.eleprof.quantity=record.quantity;
+     t.inventoryContainer[c].push_back(entry);
+     ParkCollectedEntity(e,c==0?1:c==1?2:3);
+     ent.active=c<2?1:0;
+     TransitionRefreshLuaEntity(e);
+     return true;
+ }
+
+ bool ReconcilePersistentLevelRepresentations(int authoredLimit,bool revisit)
+ {
+     if(g_persistentItemRegistry.IsIntegrityBlocked())return false;
+     try
+     {
+         if(!g_persistentItemRegistry.AuditIntegrity() || !TransitionBindLocalContainers() ||
+             !TransitionAuditInventory(false,false) || !TransitionRestoreLegacyHotkeys())
+             return TransitionFailure("incoming container or registry preflight failed");
+         std::unordered_map<GUID,int,PersistentGUIDHash,PersistentGUIDEqual> physical;
+         for(int e=1;e<=g.entityelementlist && e<t.entityelement.size();++e)
+         {
+             const auto& ent=t.entityelement[e];
+             if(ent.bankindex<=0 || !g_persistentItemRegistry.Contains(ent.persistentGUID))continue;
+             if(!physical.emplace(ent.persistentGUID,e).second)
+                 return TransitionFailure("duplicate physical identity in destination");
+         }
+         std::vector<GUID> ordered;
+         for(const auto& row:g_persistentItemRegistry.Records())ordered.push_back(row.first);
+         std::sort(ordered.begin(),ordered.end(),[](const GUID& a,const GUID& b){return PersistentGUIDToString(a)<PersistentGUIDToString(b);});
+         // Preflight the committed definitions for all missing local items before
+         // suppressing originals. A missing bank/template must not mint a new ID.
+         for(const auto& guid:ordered)
+         {
+             const auto& item=*g_persistentItemRegistry.Find(guid);
+             const auto& loc=item.location;
+             bool wanted=loc.type==ItemLocationType::World && IsEqualGUID(loc.levelGUID,g_currentLevelGUID);
+             if(loc.type==ItemLocationType::Container)
+             {
+                 const auto* owner=g_persistentContainerRegistry.Find(loc.containerGUID);
+                 if(!owner || owner->scope==ContainerScope::Entity)return TransitionFailure("unsupported or missing container owner");
+                 wanted=TransitionContainerLocal(*owner);
+                 if(wanted && TransitionRuntimeContainer(loc.containerGUID)<0)return TransitionFailure("local container binding missing");
+             }
+             if(wanted && !physical.count(guid))
+             {
+                 auto record=std::make_unique<entitytype>();
+                 if(!rpg_get_committed_collection_spawn(item.definitionGUID,*record) ||
+                    !CollectionSpawnMatchesPickupDefinition(*record,item.definitionGUID) ||
+                    (record->eleprof.iscollectable!=1 && record->eleprof.iscollectable!=2) ||
+                    (record->eleprof.iscollectable==1 && item.quantity!=1))
+                     return TransitionFailure("missing or unsupported committed definition during preflight");
+             }
+         }
+         int reusedWorld=0,restoredWorld=0,reusedInventory=0,restoredInventory=0,suppressed=0;
+         const size_t before=g_persistentItemRegistry.Count();
+         for(const auto& guid:ordered)
+         {
+             const PersistentItemInstance item=*g_persistentItemRegistry.Find(guid);
+             const auto& loc=item.location;
+             const auto it=physical.find(guid);
+             const int e=it==physical.end()?0:it->second;
+             const bool world=loc.type==ItemLocationType::World && IsEqualGUID(loc.levelGUID,g_currentLevelGUID);
+             int c=-1;
+             if(loc.type==ItemLocationType::Container)
+             {
+                 const auto* owner=g_persistentContainerRegistry.Find(loc.containerGUID);
+                 if(owner && TransitionContainerLocal(*owner))c=TransitionRuntimeContainer(loc.containerGUID);
+             }
+             if(world)
+             {
+                 if(e){if(!TransitionPlaceExistingWorld(e,item,revisit && e<=authoredLimit))return false;++reusedWorld;}
+                 else {if(persistent_restore_collection_instance(guid)<=0)return TransitionFailure("missing world restoration failed");++restoredWorld;}
+             }
+             else if(c>=0)
+             {
+                 if(e){if(!TransitionBindExistingItem(e,item,c))return false;++reusedInventory;}
+                 else {if(persistent_restore_collection_instance(guid)<=0)return TransitionFailure("missing inventory restoration failed");++restoredInventory;}
+             }
+             else if(e)
+             {
+                 if(!TransitionSuppressEntity(e))return false;
+                 ++suppressed;
+                 OutputDebugStringA((std::string("PHASE5B: suppressed authored representation GUID=")+PersistentGUIDToString(guid)+"\n").c_str());
+             }
+         }
+         if(g_persistentItemRegistry.Count()!=before || !TransitionAuditInventory(true,false) || !g_persistentItemRegistry.AuditIntegrity())
+             return TransitionFailure("post-reconciliation audit failed");
+         char msg[320];snprintf(msg,sizeof(msg),"PHASE5B: reconcile PASS worldReused=%d worldRestored=%d inventoryReused=%d inventoryRestored=%d suppressed=%d registry=%zu\n",
+             reusedWorld,restoredWorld,reusedInventory,restoredInventory,suppressed,before);
+         OutputDebugStringA(msg);
+         return true;
+     }
+     catch(...) {return TransitionFailure("level reconciliation exception");}
+ }
+
+
+ static int PersistentTransitionOwnsItems(lua_State* L)
+ {
+     lua_pushinteger(L,g_bPersistentTransitionLegacyRestore?1:0);return 1;
+ }
+ extern bool PersistentWorldDeathOwnsEntity(int e);
+ static int PersistentWorldDeathOwnsEntityLua(lua_State* L)
+ {
+     const int e=LUA_GETTOP(L)==1?static_cast<int>(lua_tonumber(L,1)):0;
+     lua_pushinteger(L,PersistentWorldDeathOwnsEntity(e)?1:0);return 1;
+ }
+ static int PersistentTransitionRestoresEntity(lua_State* L)
+ {
+     const int e=LUA_GETTOP(L)==1?static_cast<int>(lua_tonumber(L,1)):0;
+     bool allowed=e>0 && e<=g_persistentTransitionAuthoredLimit && e<=g.entityelementlist && e<t.entityelement.size();
+     if(allowed)
+     {
+         const auto& ent=t.entityelement[e];
+         allowed=ent.bankindex>0 && !PersistentWorldDeathOwnsEntity(e) && !g_persistentItemRegistry.Contains(ent.persistentGUID) &&
+             !(ent.eleprof.iscollectable>0 && ent.x==-99999 && ent.y==-99999 && ent.z==-99999);
+     }
+     lua_pushinteger(L,allowed?1:0);return 1;
+ }
+
+ extern bool RunPersistentSessionSnapshotQA();
+ static int PersistentSnapshotQA(lua_State* L)
+ {
+     lua=L;
+     const bool ok=LUA_GETTOP(L)==0 && RunPersistentSessionSnapshotQA();
+     lua_pushinteger(L,ok?1:0);return 1;
+ }
+
+ static int RestorePersistentEntity(lua_State* L)
+ {
+     lua=L;
+     GUID instance={};
+     size_t size=0;
+     const char* key=LUA_GETTOP(L)==1 && lua_type(L,1)==LUA_TSTRING ? lua_tolstring(L,1,&size):nullptr;
+     int e=-1;
+     if(key && size==36 && PersistentGUIDFromString(std::string(key,size),instance))
+         e=persistent_restore_collection_instance(instance);
+     lua_pushinteger(L,e);return 1;
+ }
+
 
  void CleanUpSpawedObject(void)
  {
@@ -3053,13 +4955,9 @@ static int LUA_GETTOP(lua_State* L)
  }
 
 
- int DeleteNewEntity(lua_State* L)
+ static void DeleteRuntimeEntityRepresentation(int iEntityIndex)
  {
-	 lua = L;
-	 int n = LUA_GETTOP(L);
-	 if (n < 1) return 0;
-	 int iEntityIndex = lua_tonumber(L, 1);
-	 if (iEntityIndex > 0)
+	 if (iEntityIndex > 0 && iEntityIndex < t.entityelement.size() && t.entityelement[iEntityIndex].bankindex > 0)
 	 {
 		 if (iEntityIndex > t.storedentityelementlist)
 		 {
@@ -3105,6 +5003,13 @@ static int LUA_GETTOP(lua_State* L)
 			 t.entid = storeentid;
 		 }
 	 }
+ }
+
+ int DeleteNewEntity(lua_State* L)
+ {
+	 lua = L;
+	 if (LUA_GETTOP(L) < 1) return 0;
+	 DeleteRuntimeEntityRepresentation(lua_tonumber(L, 1));
 	 return 0;
  }
 
@@ -8518,6 +10423,32 @@ int GetCollectionItemAttribute(lua_State* L)
 	return 1;
 }
 
+int GetCollectionItemGUID(lua_State* L)
+{
+	lua_Integer index = luaL_checkinteger(L, 1);
+
+	if (index <= 0 ||
+		static_cast<size_t>(index) > g_collectionList.size())
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+
+	const GUID& guid =
+		g_collectionList[index - 1].definitionGUID;
+
+	if (IsPersistentGUIDEmpty(guid))
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+
+	std::string guidString = PersistentGUIDToString(guid);
+
+	lua_pushstring(L, guidString.c_str());
+	return 1;
+}
+
 // Collection Quests
 
 int GetCollectionQuestAttributeQuantity(lua_State* L)
@@ -8586,29 +10517,414 @@ int FindInventoryIndex (LPSTR pNameOfInventory)
 	}
 	return bothplayercontainers;
 }
-int MakeInventoryContainer (lua_State* L)
+
+
+// Resolve stable identities from the current runtime binding.
+extern int PersistentContainerStockState(const GUID&,const GUID&,const GUID*);
+static int PersistentInitialContainerStock(lua_State* L)
+{
+    const int n=LUA_GETTOP(L);
+    size_t len=0;const char* name=lua_tolstring(L,1,&len);
+    const lua_Number index=lua_tonumber(L,2);
+    GUID owner{},definition{},created{};
+    if((n==2||n==3)&&name&&len>0&&len<512&&strlen(name)==len&&
+        index>=1&&index<=g_collectionList.size()&&index<=2147483647.0&&index==static_cast<int>(index)) {
+        char buffer[512];strcpy(buffer,name);
+        const int c=FindInventoryIndex(buffer);
+        if(c>=0)owner=GetRuntimeInventoryContainerGUID(c);
+        definition=g_collectionList[static_cast<int>(index)-1].definitionGUID;
+    }
+    if(n==3) {
+        const lua_Number e=lua_tonumber(L,3);
+        if(e>=1&&e<t.entityelement.size()&&e<=2147483647.0&&e==static_cast<int>(e))
+            created=t.entityelement[static_cast<int>(e)].persistentGUID;
+    }
+    lua_pushinteger(L,PersistentContainerStockState(owner,definition,n==3?&created:nullptr));
+    return 1;
+}
+
+// Partial stack transfer into a container without a matching stack.
+static int SplitPersistentResourceToWorld(lua_State* L)
+{
+    lua = L;
+    auto reject = [L](const char* reason) -> int {
+        OutputDebugStringA((std::string("PERSISTENT SPLIT: World rejected | ") + reason + "\n").c_str());
+        lua_pushinteger(L, 0);
+        return 1;
+    };
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
+    if (LUA_GETTOP(L) != 4) return reject("Expected source and XYZ");
+    for (int i = 1; i <= 4; ++i)
+        if (lua_type(L,i) != LUA_TNUMBER) return reject("Invalid argument type");
+    const lua_Number e = lua_tonumber(L,1);
+    if (!(e >= 1 && e < t.entityelement.size() && e <= 2147483647.0))
+        return reject("Invalid source index");
+    const int sourceE = static_cast<int>(e);
+    if (e != sourceE) return reject("Expected integer source");
+    const GUID sourceGUID = t.entityelement[sourceE].persistentGUID;
+    const auto* record = g_persistentItemRegistry.Find(sourceGUID);
+    const int oldQty = t.entityelement[sourceE].eleprof.quantity;
+    if (t.entityelement[sourceE].bankindex <= 0 ||
+        t.entityelement[sourceE].eleprof.iscollectable != 2 || oldQty <= 1 ||
+        !record || record->quantity != oldQty || !ValidatePersistentResourceOwner(sourceE,*record))
+        return reject("Invalid source stack");
+    ItemLocation destination;
+    destination.type = ItemLocationType::World;
+    destination.levelGUID = g_currentLevelGUID;
+    destination.x = static_cast<float>(lua_tonumber(L,2));
+    destination.y = static_cast<float>(lua_tonumber(L,3));
+    destination.z = static_cast<float>(lua_tonumber(L,4));
+    destination.rx = t.entityelement[sourceE].rx;
+    destination.ry = t.entityelement[sourceE].ry;
+    destination.rz = t.entityelement[sourceE].rz;
+    if (IsPersistentGUIDEmpty(destination.levelGUID) ||
+        !std::isfinite(destination.x) || !std::isfinite(destination.y) || !std::isfinite(destination.z) ||
+        !std::isfinite(destination.rx) || !std::isfinite(destination.ry) || !std::isfinite(destination.rz))
+        return reject("Invalid world destination");
+    vSpawnList.reserve(vSpawnList.size()+1);
+    const int newE = SpawnNewEntityCoreAt(sourceE,&destination);
+    if (newE <= 0 || newE == sourceE || newE >= t.entityelement.size())
+        return reject("Spawn failed");
+    auto rollback = [&]() {
+        if (newE > t.storedentityelementlist) {
+            lua_settop(L,0); lua_pushinteger(L,newE); DeleteNewEntity(L); lua_settop(L,0);
+        } else {
+            // Legacy deletion cannot free a reused map slot. Quarantine it instead.
+            auto& failed = t.entityelement[newE];
+            failed.active = 0; failed.collected = 1; failed.eleprof.quantity = 0;
+            failed.lua.flagschanged = 0;
+            int store = t.e; t.e = newE; entity_lua_collisionoff(); t.e = store;
+            if (failed.obj > 0) HideObject(failed.obj);
+            OutputDebugStringA("PERSISTENT SPLIT: Failed allocation quarantined in reused slot\n");
+        }
+    };
+    const GUID newGUID = t.entityelement[newE].persistentGUID;
+    if (t.entityelement[newE].eleprof.iscollectable != 2 ||
+        t.entityelement[newE].collected != 0 || IsPersistentGUIDEmpty(newGUID) ||
+        g_persistentItemRegistry.Contains(newGUID)) {
+        rollback(); return reject("Invalid spawned identity");
+    }
+    if (!g_persistentItemRegistry.SplitStack(sourceGUID,newGUID,1,destination)) {
+        rollback(); return reject("Registry split failed");
+    }
+    t.entityelement[sourceE].eleprof.quantity = oldQty-1;
+    t.entityelement[newE].eleprof.quantity = 1;
+    t.entityelement[newE].consumed = 0;
+	// Leave activation to the engine's deferred spawn lifecycle.
+	t.entityelement[newE].active = 0;
+	t.entityelement[newE].lua.flagschanged = 123;
+    vSpawnList.push_back(newE);
+    OutputDebugStringA((std::string("PERSISTENT SPLIT: World allocation | SourceEntity=") + std::to_string(sourceE) +
+        " | SourceGUID=" + PersistentGUIDToString(sourceGUID) + " | NewEntity=" + std::to_string(newE) +
+        " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) +
+        "->" + std::to_string(oldQty-1) + "+1 | Level=" + PersistentGUIDToString(destination.levelGUID) + "\n").c_str());
+    lua_pushinteger(L,newE);
+    return 1;
+}
+
+static int SplitPersistentResourceToContainer(lua_State* L)
+{
+    lua = L;
+    auto reject = [L](const char* reason) -> int {
+        OutputDebugStringA((std::string("PERSISTENT SPLIT: Rejected | ") + reason + "\n").c_str());
+        lua_pushboolean(L, false);
+        return 1;
+    };
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
+    if (LUA_GETTOP(L) != 3 || lua_type(L,1) != LUA_TNUMBER ||
+        lua_type(L,2) != LUA_TSTRING || lua_type(L,3) != LUA_TNUMBER)
+        return reject("Invalid arguments");
+    const lua_Number e = lua_tonumber(L,1), q = lua_tonumber(L,3);
+    if (!(e >= 1 && e < t.entityelement.size() && e <= 2147483647.0 && q >= 1 && q <= 2147483647.0))
+        return reject("Arguments out of range");
+    const int sourceE = static_cast<int>(e), quantity = static_cast<int>(q);
+    if (e != sourceE || q != quantity) return reject("Expected integers");
+    size_t len = 0;
+    const char* name = lua_tolstring(L,2,&len);
+    if (!name || !len || len >= 512 || strlen(name) != len) return reject("Invalid container name");
+    char containerName[512]; strcpy(containerName,name);
+    const int c = FindInventoryIndex(containerName);
+    if (c < 0) return reject("Unknown container");
+    const GUID containerGUID = GetRuntimeInventoryContainerGUID(c);
+    if (!g_persistentContainerRegistry.Contains(containerGUID)) return reject("Unbound container");
+    const GUID sourceGUID = t.entityelement[sourceE].persistentGUID;
+    const auto* record = g_persistentItemRegistry.Find(sourceGUID);
+    const int oldQty = t.entityelement[sourceE].eleprof.quantity;
+    if (t.entityelement[sourceE].bankindex <= 0 || t.entityelement[sourceE].eleprof.iscollectable != 2 ||
+        !record || !ValidatePersistentResourceOwner(sourceE,*record) || record->quantity != oldQty ||
+        quantity >= oldQty || IsEqualGUID(record->location.containerGUID,containerGUID))
+        return reject("Invalid source stack");
+    const GUID definition = record->definitionGUID;
+    int collectionID = 0;
+    for (int i = 0; i < t.inventoryContainers.size(); ++i)
+        for (const auto& entry : t.inventoryContainer[i])
+            if (entry.e == sourceE) collectionID = entry.collectionID;
+    auto& entries = t.inventoryContainer[c];
+    for (const auto& entry : entries)
+        if (entry.collectionID == collectionID || (entry.collectionID > 0 && entry.collectionID <= g_collectionList.size() &&
+            IsEqualGUID(g_collectionList[entry.collectionID-1].definitionGUID,definition)))
+            return reject("Destination already has matching item");
+    int slot = 0;
+    for (;; ++slot) {
+        bool occupied = false;
+        for (const auto& entry : entries) if (entry.slot == slot) { occupied = true; break; }
+        if (!occupied) break;
+    }
+    // Reserve before allocating the representation or committing the registry.
+    entries.reserve(entries.size()+1);
+    vSpawnList.reserve(vSpawnList.size()+1);
+    const int newE = SpawnNewEntityCore(sourceE);
+    if (newE <= 0 || newE == sourceE || newE >= t.entityelement.size()) return reject("Spawn failed");
+    vSpawnList.push_back(newE);
+    auto rollback = [&]() {
+        for (auto it = entries.begin(); it != entries.end(); ++it)
+            if (it->e == newE) { entries.erase(it); break; }
+        // DeleteNewEntity only deletes runtime entities above the stored map range.
+        lua_settop(L,0); lua_pushinteger(L,newE); DeleteNewEntity(L); lua_settop(L,0);
+    };
+    const GUID newGUID = t.entityelement[newE].persistentGUID;
+    if (t.entityelement[newE].bankindex <= 0 || t.entityelement[newE].eleprof.iscollectable != 2 ||
+        IsPersistentGUIDEmpty(newGUID) || g_persistentItemRegistry.Contains(newGUID)) {
+        rollback(); return reject("Invalid spawned identity");
+    }
+    t.entityelement[newE].consumed = 0;
+    t.entityelement[newE].eleprof.quantity = quantity;
+    // Use the existing collection path to park the physical entity, with an explicit free slot.
+    lua_settop(L,0); lua_pushinteger(L,newE); lua_pushinteger(L,3);
+    lua_pushinteger(L,slot); lua_pushstring(L,containerName);
+    SetEntityCollectedEx(L,false);
+    bool bound = false;
+    for (const auto& entry : entries)
+        if (entry.e == newE && entry.slot == slot && entry.collectionID == collectionID &&
+            IsEqualGUID(entry.persistentGUID,newGUID)) bound = true;
+    if (!bound || t.entityelement[newE].collected == 0) {
+        rollback(); return reject("Collection failed");
+    }
+    ItemLocation location;
+    location.type = ItemLocationType::Container;
+    location.containerGUID = containerGUID;
+    location.slot = slot;
+    if (!g_persistentItemRegistry.SplitStack(sourceGUID,newGUID,quantity,location)) {
+        rollback(); return reject("Registry split failed");
+    }
+    t.entityelement[sourceE].eleprof.quantity = oldQty - quantity;
+	// Allow the engine to initialize the cloned entity and
+	// determine its active state based on container ownership.
+	t.entityelement[newE].active = 0;
+	t.entityelement[newE].lua.flagschanged = 123;
+    OutputDebugStringA((std::string("PERSISTENT SPLIT: Container | SourceGUID=") + PersistentGUIDToString(sourceGUID) +
+        " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) + "->" +
+        std::to_string(oldQty-quantity) + "+" + std::to_string(quantity) + " | Container=" +
+        PersistentGUIDToString(containerGUID) + " | Slot=" + std::to_string(slot) + "\n").c_str());
+    lua_settop(L,0); lua_pushboolean(L,true); return 1;
+}
+
+int MakeInventoryContainer(lua_State* L)
 {
 	int containerindex = -1;
-	char pNameOfInventory[512];
-	strcpy(pNameOfInventory, lua_tostring(L, 1));
-	for (int n = 0; n < t.inventoryContainers.size(); n++)
+
+	// Validate the supplied container name.
+	size_t nameLength = 0;
+	const char* requestedName =
+		lua_tolstring(L, 1, &nameLength);
+
+	if (!requestedName ||
+		nameLength == 0 ||
+		nameLength >= 512 ||
+		strlen(requestedName) != nameLength)
 	{
-		if (stricmp(t.inventoryContainers[n].Get(), pNameOfInventory) == NULL)
+		lua_pushnumber(L, -1);
+		return 1;
+	}
+
+	char pNameOfInventory[512];
+	strcpy(pNameOfInventory, requestedName);
+
+	// --------------------------------------------------
+	// Persistent container ownership
+	// --------------------------------------------------
+
+	const bool hasExplicitScope =
+		lua_gettop(L) >= 2 && !lua_isnil(L, 2);
+
+	ContainerScope requestedScope =
+		ContainerScope::Level;
+
+	if (hasExplicitScope)
+	{
+		const char* scopeName = lua_tostring(L, 2);
+
+		if (scopeName &&
+			stricmp(scopeName, "player") == 0)
 		{
-			containerindex = n;
-			break;
+			requestedScope = ContainerScope::Player;
+		}
+		else if (scopeName &&
+			stricmp(scopeName, "level") == 0)
+		{
+			requestedScope = ContainerScope::Level;
+		}
+		else if (scopeName &&
+			stricmp(scopeName, "project") == 0)
+		{
+			requestedScope = ContainerScope::Project;
+		}
+		else
+		{
+			OutputDebugStringA(
+				"PERSISTENT CONTAINERS: Invalid scope\n");
+
+			lua_pushnumber(L, -1);
+			return 1;
 		}
 	}
+
+	ContainerScope scope = ContainerScope::Level;
+
+	if (!ResolveInventoryContainerScope(
+		pNameOfInventory,
+		hasExplicitScope,
+		requestedScope,
+		scope))
+	{
+		std::string debug =
+			"PERSISTENT CONTAINERS: Ownership conflict for " +
+			std::string(pNameOfInventory) + "\n";
+
+		OutputDebugStringA(debug.c_str());
+
+		lua_pushnumber(L, -1);
+		return 1;
+	}
+
+	GUID ownerGUID = {};
+
+	switch (scope)
+	{
+	case ContainerScope::Player:
+		ownerGUID = g_persistentPlayerGUID;
+		break;
+
+	case ContainerScope::Project:
+		ownerGUID = g_persistentProjectGUID;
+		break;
+
+	case ContainerScope::Level:
+		ownerGUID = g_currentLevelGUID;
+		break;
+
+	default:
+		lua_pushnumber(L, -1);
+		return 1;
+	}
+
+	// --------------------------------------------------
+	// Existing runtime inventory creation
+	// --------------------------------------------------
+
+	containerindex = FindInventoryIndex(pNameOfInventory);
+
+	bool createdNewContainer = false;
+
 	if (containerindex == -1)
 	{
-		// create new container
+		if (t.inventoryContainers.size() >=
+			MAX_INVENTORY_CONTAINERS)
+		{
+			OutputDebugStringA(
+				"INVENTORY: Maximum container count reached\n");
+
+			lua_pushnumber(L, -1);
+			return 1;
+		}
+
 		t.inventoryContainers.push_back(pNameOfInventory);
-		containerindex = t.inventoryContainers.size() - 1;
+
+		containerindex =
+			static_cast<int>(t.inventoryContainers.size()) - 1;
+
 		t.inventoryContainer[containerindex].clear();
+
+		createdNewContainer = true;
 	}
+
+	// --------------------------------------------------
+	// Persistent identity binding
+	// --------------------------------------------------
+
+	const bool wasAlreadyBound =
+		!IsPersistentGUIDEmpty(
+			GetRuntimeInventoryContainerGUID(containerindex));
+
+	if (!BindRuntimeInventoryContainer(
+		containerindex,
+		scope,
+		ownerGUID,
+		pNameOfInventory))
+	{
+		std::string debug =
+			"PERSISTENT CONTAINERS: Binding failed for " +
+			std::string(pNameOfInventory) + "\n";
+
+		OutputDebugStringA(debug.c_str());
+
+		// Explicit ownership requests must not report
+		// success if their persistent binding failed.
+		if (hasExplicitScope)
+		{
+			if (createdNewContainer)
+			{
+				t.inventoryContainer[containerindex].clear();
+				t.inventoryContainers.pop_back();
+			}
+
+			lua_pushnumber(L, -1);
+			return 1;
+		}
+
+		// Legacy calls retain existing runtime behavior
+		// while persistence remains in shadow mode.
+		lua_pushnumber(L, containerindex);
+		return 1;
+	}
+
+	// Record ownership only after successful binding.
+	if (!DeclareInventoryContainerScope(
+		pNameOfInventory,
+		scope))
+	{
+		OutputDebugStringA(
+			"PERSISTENT CONTAINERS: Declaration failed\n");
+
+		lua_pushnumber(L, -1);
+		return 1;
+	}
+
+	if (!wasAlreadyBound)
+	{
+		std::string debug =
+			"PERSISTENT CONTAINERS: Bound " +
+			std::string(pNameOfInventory) +
+			" | Index=" +
+			std::to_string(containerindex) +
+			" | Scope=" +
+			std::to_string(static_cast<int>(scope)) +
+			" | GUID=" +
+			PersistentGUIDToString(
+				GetRuntimeInventoryContainerGUID(containerindex)) +
+			" | Total=" +
+			std::to_string(
+				g_persistentContainerRegistry.Count()) +
+			"\n";
+
+		OutputDebugStringA(debug.c_str());
+	}
+
+	// Preserve the original Lua return value.
 	lua_pushnumber(L, containerindex);
 	return 1;
 }
+
 int GetInventoryTotal(lua_State* L)
 {
 	int iQty = t.inventoryContainers.size();
@@ -8716,7 +11032,17 @@ int SetInventoryItemSlot(lua_State* L)
 		if (iInventoryIndex > 0 && iInventoryIndex <= t.inventoryContainer[bothplayercontainers].size())
 		{
 			int iNewSlotIndex = lua_tonumber(L, 3);
-			t.inventoryContainer[bothplayercontainers][iInventoryIndex - 1].slot = iNewSlotIndex;
+			auto& item =
+				t.inventoryContainer[bothplayercontainers][iInventoryIndex - 1];
+
+			item.slot = iNewSlotIndex;
+
+			if (item.e > 0 &&
+				t.entityelement[item.e].eleprof.iscollectable != 2)
+			{
+				SyncPersistentInventoryLocation(
+					"SetSlot", bothplayercontainers, item);
+			}
 		}
 	}
 	return 0;
@@ -8826,7 +11152,17 @@ int MoveInventoryItem (lua_State* L)
 						{
 							if (t.inventoryContainer[bothplayercontainersfrom][n].e == entityindex)
 							{
-								t.inventoryContainer[bothplayercontainersfrom][n].slot = slotindex;
+								auto& item =
+									t.inventoryContainer[bothplayercontainersfrom][n];
+
+								item.slot = slotindex;
+
+								if (item.e > 0 &&
+									item.e < t.entityelement.size())
+								{
+									SyncPersistentInventoryLocation(
+										"Reposition", bothplayercontainersfrom, item);
+								}
 								break;
 							}
 						}
@@ -8834,7 +11170,17 @@ int MoveInventoryItem (lua_State* L)
 						{
 							if (t.inventoryContainer[bothplayercontainersfrom][n].collectionID == collectionindex)
 							{
-								t.inventoryContainer[bothplayercontainersfrom][n].slot = slotindex;
+								auto& item =
+									t.inventoryContainer[bothplayercontainersfrom][n];
+
+								item.slot = slotindex;
+
+								if (item.e > 0 &&
+									item.e < t.entityelement.size())
+								{
+									SyncPersistentInventoryLocation(
+										"Reposition", bothplayercontainersfrom, item);
+								}
 								break;
 							}
 						}
@@ -8860,10 +11206,16 @@ int MoveInventoryItem (lua_State* L)
 					}
 					if (bMatch==true)
 					{
-						// create item
-						inventoryContainerType item;
+						// create item (DEPRECIATED)
+						/*inventoryContainerType item;
 						item.e = t.inventoryContainer[bothplayercontainersfrom][n].e;
 						item.collectionID = t.inventoryContainer[bothplayercontainersfrom][n].collectionID;
+						item.slot = slotindex;*/
+
+						// Copy the existing item, preserving its persistent identity.
+						inventoryContainerType item =
+							t.inventoryContainer[bothplayercontainersfrom][n];
+
 						item.slot = slotindex;
 						if (item.slot == -1)
 						{
@@ -8885,9 +11237,6 @@ int MoveInventoryItem (lua_State* L)
 									break;
 							}
 						}
-						// remove from old (below)
-						t.inventoryContainer[bothplayercontainersfrom][n].e = -2;
-						bNeedToRecreateContainerFrom = true;
 						// add new item or increase resource quantity
 						bool bWeAddedToQuantityOfAnother = false;
 						if ( item.e > 0 && t.entityelement[item.e].eleprof.iscollectable == 2)
@@ -8903,6 +11252,18 @@ int MoveInventoryItem (lua_State* L)
 									{
 										int iQtyToAdd = t.entityelement[item.e].eleprof.quantity;
 										if (iQtyToAdd < 1) iQtyToAdd = 1;
+
+										// Synchronize the resource merge before modifying
+										// the physical entity quantities.
+										if (!SyncPersistentResourceMerge(
+											"Transfer",
+											bothplayercontainersto,
+											t.inventoryContainer[bothplayercontainersto][n],
+											item.e,
+											item.persistentGUID,
+											iQtyToAdd))
+											return 0;
+
 										t.entityelement[ee].eleprof.quantity += iQtyToAdd;
 										t.entityelement[item.e].eleprof.quantity = 0;
 										bWeAddedToQuantityOfAnother = true;
@@ -8911,11 +11272,24 @@ int MoveInventoryItem (lua_State* L)
 								}
 							}
 						}
-						if (bWeAddedToQuantityOfAnother == false )
+						if (bWeAddedToQuantityOfAnother == false)
 						{
 							// add new item to dest
 							t.inventoryContainer[bothplayercontainersto].push_back(item);
+
+							DebugPersistentInventoryItem(
+								"Transfer", bothplayercontainersto, item);
+
+							if (item.e > 0 &&
+								item.e < t.entityelement.size())
+							{
+								SyncPersistentInventoryLocation(
+									"Transfer", bothplayercontainersto, item);
+							}
 						}
+						// Remove the source only after the destination operation completes.
+						t.inventoryContainer[bothplayercontainersfrom][n].e = -2;
+						bNeedToRecreateContainerFrom = true;
 						// ensure activate and deactivate entity as it passes from player/hotkeys to shop/chest/etc
 						if (item.e > 0)
 						{
@@ -8983,15 +11357,19 @@ int MoveInventoryItem (lua_State* L)
 }
 int DeleteAllInventoryContainers (lua_State* L)
 {
+    if(RejectLegacyTransitionItemWrite())return 0;
 	for (int c = 0; c < t.inventoryContainers.size(); c++)
 	{
 		t.inventoryContainer[c].clear();
 	}
 	t.inventoryContainers.clear();
+	ClearRuntimeInventoryContainerBindings();
+
 	return 0;
 }
 int AddInventoryItem (lua_State* L)
 {
+    if(RejectLegacyTransitionItemWrite())return 0;
 	lua = L;
 	int n = LUA_GETTOP(L);
 	if (n < 4) return 0;
@@ -9007,7 +11385,21 @@ int AddInventoryItem (lua_State* L)
 		item.e = newe;
 		item.collectionID = collectionindex;
 		item.slot = slotindex;
+
+		if (item.e > 0)
+		{
+			if (!BindInventoryItemIdentity(item))
+			{
+				OutputDebugStringA(
+					"PERSISTENT INVENTORY: "
+					"Add item identity binding failed\n");
+			}
+		}
+
 		t.inventoryContainer[bothplayercontainersto].push_back(item);
+
+		DebugPersistentInventoryItem(
+			"Add", bothplayercontainersto, item);
 		// ensure activate and deactivate entity as it passes from player/hotkeys to shop/chest/etc
 		if (bothplayercontainersto == 0 || bothplayercontainersto == 1)
 			t.entityelement[item.e].active = 1;
@@ -11928,6 +14320,201 @@ int lua_set_lut(lua_State* L)
 	return 0;
 }
 
+// Persistent Entity Identity - Lua interface
+// Phase 4C.5e.2c: execute a validated Lua ingredient plan.
+// Recipe semantics are checked by the caller; native code checks ownership.
+static int CommitPersistentCraft(lua_State* L)
+{
+    lua = L;
+    auto reject = [L](const char* why) -> int {
+        OutputDebugStringA((std::string("PERSISTENT CRAFT: Rejected | ") + why + "\n").c_str());
+        lua_pushboolean(L, false); return 1;
+    };
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return reject("Session integrity blocked");
+    const int n = LUA_GETTOP(L);
+    if (n < 7 || (n-2)%5 || lua_type(L,1)!=LUA_TSTRING)
+        return reject("Invalid plan arguments");
+    auto integer = [L](int i, int minimum, int& out) -> bool {
+        if (lua_type(L,i)!=LUA_TNUMBER) return false;
+        const lua_Number v=lua_tonumber(L,i);
+        if (!(v>=minimum && v<=2147483647.0)) return false;
+        out=static_cast<int>(v); return v==out;
+    };
+    size_t len=0;
+    const char* name=lua_tolstring(L,1,&len);
+    if (!name || !len || len>=512 || strlen(name)!=len) return reject("Invalid container");
+    char sourceName[512]; strcpy(sourceName,name);
+    char playerName[]="inventory:player";
+    const int c=FindInventoryIndex(sourceName), p=FindInventoryIndex(playerName);
+    if (c<0 || p!=0 || c==p) return reject("Invalid ingredient container");
+    const GUID sourceContainer=GetRuntimeInventoryContainerGUID(c);
+    const GUID playerContainer=GetRuntimeInventoryContainerGUID(p);
+    if (!g_persistentContainerRegistry.Contains(sourceContainer) ||
+        !g_persistentContainerRegistry.Contains(playerContainer)) return reject("Unbound container");
+    int templateE=0;
+    if (!integer(2,1,templateE) || templateE>=t.entityelement.size()) return reject("Invalid template");
+    const int bank=t.entityelement[templateE].bankindex;
+    int kind=t.entityelement[templateE].eleprof.iscollectable;
+    if (templateE>g.entityelementlist || bank<=0 || bank>g.entidmaster || bank>=t.entityprofile.size() || bank>=t.entitybank_s.size())
+        return reject("Invalid output type");
+    int collection=0;
+    if (t.entityprofile[bank].isweapon>0)
+        collection=find_rpg_collectionindex(t.entityprofile[bank].isweapon_s.Get());
+    if (collection<=0) collection=find_rpg_collectionindex(t.entityelement[templateE].eleprof.name_s.Get());
+    if (collection<=0 || collection>g_collectionList.size()) return reject("Missing output definition");
+    const GUID definition=g_collectionList[collection-1].definitionGUID;
+    if (IsPersistentGUIDEmpty(definition)) return reject("Missing definition GUID");
+    // Physical outputs are new instances, not clones of mutable map objects.
+    // Metadata-only definitions retain their previous output path.
+    auto& definitionRow = g_collectionList[collection-1];
+    const bool physical = definitionRow.collectionFields.size()>1 &&
+        definitionRow.collectionFields[1].Len()>0 &&
+        stricmp(definitionRow.collectionFields[1].Get(),"none")!=0 &&
+        stricmp(definitionRow.collectionFields[1].Get(),"default")!=0;
+    std::unique_ptr<entitytype> committedOutput;
+    if (physical) {
+        committedOutput = std::make_unique<entitytype>();
+        if (!rpg_get_committed_collection_spawn(definition,*committedOutput))
+            return reject("Committed physical output unavailable");
+        if (stricmp(t.entitybank_s[bank].Get(),definitionRow.collectionFields[1].Get())!=0)
+            return reject("Output source asset does not match definition");
+        kind = committedOutput->eleprof.iscollectable;
+    }
+    if (kind!=1 && kind!=2) return reject("Invalid output type");
+    std::vector<PersistentConsumption> inputs;
+    std::vector<int> entities;
+    for (int i=3;i<=n;i+=5) {
+        int e=0,qty=0,take=0,slot=0;
+        if (!integer(i,1,e) || e>=t.entityelement.size() || lua_type(L,i+1)!=LUA_TSTRING ||
+            !integer(i+2,1,qty) || !integer(i+3,1,take) || !integer(i+4,0,slot) || take>qty)
+            return reject("Invalid ingredient row");
+        const auto& entity=t.entityelement[e];
+        const int type=entity.eleprof.iscollectable;
+        const GUID guid=entity.persistentGUID;
+        const auto* record=g_persistentItemRegistry.Find(guid);
+		if (entity.bankindex <= 0 || (type != 1 && type != 2) ||
+            PersistentGUIDToString(guid)!=lua_tostring(L,i+1) || !record ||
+            record->quantity!=qty || (type==2?entity.eleprof.quantity:1)!=qty ||
+            record->location.slot!=slot || !IsEqualGUID(record->location.containerGUID,sourceContainer) ||
+            !ValidatePersistentResourceOwner(e,*record)) return reject("Stale ingredient or invalid ownership");
+        for (int prior:entities) if (prior==e) return reject("Duplicate ingredient");
+        PersistentConsumption input; input.expected=*record; input.quantity=take;
+        inputs.push_back(input); entities.push_back(e);
+    }
+    auto& entries=t.inventoryContainer[p];
+    PersistentItemInstance output;
+    output.definitionGUID=definition; output.quantity=1;
+    output.location.type=ItemLocationType::Container; output.location.containerGUID=playerContainer;
+    int newE=0, mergeE=0;
+    if (kind==2) for (const auto& entry:entries) {
+        if (entry.collectionID!=collection) continue;
+        if (entry.e<=0 || entry.e>=t.entityelement.size()) return reject("Invalid output stack");
+        const auto& entity=t.entityelement[entry.e];
+        const auto* record=g_persistentItemRegistry.Find(entry.persistentGUID);
+        if (!record || entity.eleprof.iscollectable!=2 || record->quantity!=entity.eleprof.quantity ||
+            !IsEqualGUID(entity.persistentGUID,entry.persistentGUID) ||
+            !ValidatePersistentResourceOwner(entry.e,*record)) return reject("Invalid output stack ownership");
+        mergeE=entry.e; output.instanceGUID=entry.persistentGUID; output.location.slot=entry.slot; break;
+    }
+    auto rollback=[&]() {
+        if (newE<=0) return;
+        for (auto it=entries.begin();it!=entries.end();++it) if (it->e==newE) {entries.erase(it);break;}
+        if (newE>t.storedentityelementlist) {
+            lua_settop(L,0); lua_pushinteger(L,newE); DeleteNewEntity(L);
+        } else {
+            auto& entity=t.entityelement[newE];
+            entity.active=0; entity.lua.flagschanged=2; entity.eleprof.quantity=0;
+            entity.eleprof.phyalways=0;
+            int saved=t.e; t.e=newE; entity_lua_collisionoff(); t.e=saved;
+            if (entity.obj>0 && ObjectExist(entity.obj)) HideObject(entity.obj);
+            OutputDebugStringA("PERSISTENT CRAFT: Rollback quarantined reused entity slot\n");
+        }
+    };
+    if (!mergeE) {
+        int slot=0;
+        for (;;) { bool occupied=false; for (const auto& entry:entries) if(entry.slot==slot) {occupied=true;break;} if(!occupied) break; ++slot; }
+        output.location.slot=slot;
+        entries.reserve(entries.size()+1); vSpawnList.reserve(vSpawnList.size()+1);
+        if (committedOutput) {
+            // Park at the legacy template location until SetEntityCollectedEx
+            // transfers the new instance into the player's inventory.
+            committedOutput->eleprof.quantity = 1;
+            const float x=t.entityelement[templateE].x, y=t.entityelement[templateE].y, z=t.entityelement[templateE].z;
+            newE=entity_spawn_committed_collection(*committedOutput,x,y,z);
+        } else newE=SpawnNewEntityCore(templateE);
+        if (newE<=0 || newE>=t.entityelement.size()) return reject("Output allocation failed");
+        output.instanceGUID=t.entityelement[newE].persistentGUID;
+        if (IsPersistentGUIDEmpty(output.instanceGUID) || g_persistentItemRegistry.Contains(output.instanceGUID)) {
+            rollback(); return reject("Invalid output identity");
+        }
+        t.entityelement[newE].consumed=0; t.entityelement[newE].eleprof.quantity=1;
+        lua_settop(L,0); lua_pushinteger(L,newE); lua_pushinteger(L,1); lua_pushinteger(L,slot);
+        SetEntityCollectedEx(L,false);
+        bool bound=false;
+        for (const auto& entry:entries) if(entry.e==newE && entry.slot==slot && entry.collectionID==collection && IsEqualGUID(entry.persistentGUID,output.instanceGUID)) bound=true;
+        if (!bound || !t.entityelement[newE].collected) {rollback();return reject("Output collection failed");}
+    }
+    if (!g_persistentItemRegistry.TransformItems(inputs,output,mergeE!=0)) {
+        rollback(); return reject("Registry transaction failed");
+    }
+    for (size_t i=0;i<inputs.size();++i) {
+        const int e=entities[i], left=inputs[i].expected.quantity-inputs[i].quantity;
+        t.entityelement[e].eleprof.quantity=left;
+        if (!left) {
+            lua_settop(L,0); lua_pushinteger(L,e); lua_pushinteger(L,0); lua_pushinteger(L,0);
+            SetEntityCollectedEx(L,false);
+            t.entityelement[e].active=1; t.entityelement[e].destroyme=1;
+        }
+        OutputDebugStringA((std::string("PERSISTENT CRAFT: Consume | GUID=")+PersistentGUIDToString(inputs[i].expected.instanceGUID)+" | Quantity="+std::to_string(inputs[i].expected.quantity)+"->"+std::to_string(left)+"\n").c_str());
+    }
+    if (mergeE) ++t.entityelement[mergeE].eleprof.quantity;
+    else { t.entityelement[newE].active=0; t.entityelement[newE].lua.flagschanged=123; vSpawnList.push_back(newE); }
+    OutputDebugStringA((std::string("PERSISTENT CRAFT: Committed | OutputGUID=")+PersistentGUIDToString(output.instanceGUID)+" | Mode="+(mergeE?"Merge":"Create")+" | Registry total="+std::to_string(g_persistentItemRegistry.Count())+"\n").c_str());
+    lua_settop(L,0); lua_pushboolean(L,true); return 1;
+}
+
+static int PersistentCraftDiagnostic(lua_State* L)
+{
+    if (lua_gettop(L) != 1 || !lua_isstring(L, 1)) return 0;
+    std::string message = "PERSISTENT CRAFT: ";
+    message += lua_tostring(L, 1);
+    message += "\n";
+    OutputDebugStringA(message.c_str());
+    return 0;
+}
+
+int GetEntityGUID(lua_State* L)
+{
+	int e = (int)luaL_checkinteger(L, 1);
+
+	if (e <= 0 || e >= t.entityelement.size())
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+
+	const GUID& guid = t.entityelement[e].persistentGUID;
+
+	char buffer[37];
+
+	snprintf(buffer, sizeof(buffer),
+		"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		(unsigned long)guid.Data1,
+		(unsigned int)guid.Data2,
+		(unsigned int)guid.Data3,
+		(unsigned int)guid.Data4[0],
+		(unsigned int)guid.Data4[1],
+		(unsigned int)guid.Data4[2],
+		(unsigned int)guid.Data4[3],
+		(unsigned int)guid.Data4[4],
+		(unsigned int)guid.Data4[5],
+		(unsigned int)guid.Data4[6],
+		(unsigned int)guid.Data4[7]);
+
+	lua_pushstring(L, buffer);
+	return 1;
+}
+
 // 260 LUA Internal Commands (was in lua_loop_finish)
 enum eInternalCommandNames
 {
@@ -13337,6 +15924,12 @@ void addFunctions()
 	lua_register(lua, "SetEntityObjective", SetEntityObjective);
 	lua_register(lua, "SetEntityCollectable", SetEntityCollectable);
 	lua_register(lua, "SetEntityCollected", SetEntityCollected);
+	lua_register(lua, "CommitPersistentItemDrop", CommitPersistentItemDrop);
+	lua_register(lua, "RegisterPersistentCreatedItem", RegisterPersistentCreatedItem);
+	lua_register(lua, "CommitPersistentResourceSplit", CommitPersistentResourceSplit);
+	lua_register(lua, "TransferPersistentResourceQuantity", TransferPersistentResourceQuantity);
+	lua_register(lua, "SplitPersistentResourceToContainer", SplitPersistentResourceToContainer);
+	lua_register(lua, "SplitPersistentResourceToWorld", SplitPersistentResourceToWorld);
 	lua_register(lua, "SetEntityCollectedForce", SetEntityCollectedForce);
 	lua_register(lua, "SetEntityUsed", SetEntityUsed);
 	lua_register(lua, "GetEntityObjective", GetEntityObjective);
@@ -13345,8 +15938,13 @@ void addFunctions()
 	lua_register(lua, "SetExplosionHeight", SetExplosionHeight);
 	lua_register(lua, "SetExplosionDamage", SetExplosionDamage);
 	lua_register(lua, "SetCustomExplosion", SetCustomExplosion);
-	
-	
+
+	// Persistent GUID Functions
+	lua_register(lua, "GetEntityName", GetEntityName);
+	lua_register(lua, "GetEntityGUID", GetEntityGUID);
+	lua_register(lua, "PersistentCraftDiagnostic", PersistentCraftDiagnostic);
+	lua_register(lua, "CommitPersistentCraft", CommitPersistentCraft);
+
 	lua_register(lua, "GetEntityProjectGlobal", GetEntityProjectGlobal);
 	lua_register(lua, "GetEntityCollectable", GetEntityCollectable);
 	lua_register(lua, "GetEntityCollected", GetEntityCollected);
@@ -13456,6 +16054,19 @@ void addFunctions()
 	lua_register(lua, "GetOriginalEntityElementMax", GetOriginalEntityElementMax);
 	lua_register(lua, "CreateEntityIfNotPresent", CreateEntityIfNotPresent);
 	lua_register(lua, "SpawnNewEntity", SpawnNewEntity);
+	lua_register(lua, "SpawnCollectionEntity", SpawnCollectionEntity);
+	lua_register(lua, "RestorePersistentEntity", RestorePersistentEntity);
+	lua_register(lua, "PersistentSnapshotQA", PersistentSnapshotQA);
+    lua_register(lua, "PersistentSlotSave", PersistentSlotSave);
+    lua_register(lua, "PersistentSlotEnabled", PersistentSlotEnabled);
+    lua_register(lua, "PersistentSlotBeginLoad", PersistentSlotBeginLoad);
+    lua_register(lua, "PersistentSlotStatus", PersistentSlotStatus);
+    lua_register(lua, "PersistentSlotBody", PersistentSlotBody);
+    lua_register(lua, "PersistentSlotFinishLoad", PersistentSlotFinishLoad);
+    lua_register(lua, "PersistentSlotMarkLevelCache", PersistentSlotMarkLevelCache);
+	lua_register(lua, "PersistentTransitionOwnsItems", PersistentTransitionOwnsItems);
+	lua_register(lua, "PersistentTransitionRestoresEntity", PersistentTransitionRestoresEntity);
+	lua_register(lua, "PersistentWorldDeathOwnsEntity", PersistentWorldDeathOwnsEntityLua);
 	lua_register(lua, "DeleteNewEntity", DeleteNewEntity);
 
 	lua_register(lua, "GetAmmoClipMax", GetAmmoClipMax);
@@ -14415,12 +17026,15 @@ void addFunctions()
 	lua_register(lua, "GetCollectionAttributeQuantity", GetCollectionAttributeQuantity);
 	lua_register(lua, "GetCollectionAttributeLabel", GetCollectionAttributeLabel);
 	lua_register(lua, "GetCollectionItemQuantity", GetCollectionItemQuantity);
-	lua_register(lua, "GetCollectionItemAttribute", GetCollectionItemAttribute);	
+	lua_register(lua, "GetCollectionItemAttribute", GetCollectionItemAttribute);
+	// Persistent GUID command
+	lua_register(lua, "GetCollectionItemGUID", GetCollectionItemGUID);
 	lua_register(lua, "GetCollectionQuestAttributeQuantity", GetCollectionQuestAttributeQuantity);
 	lua_register(lua, "GetCollectionQuestAttributeLabel", GetCollectionQuestAttributeLabel);
 	lua_register(lua, "GetCollectionQuestQuantity", GetCollectionQuestQuantity);
 	lua_register(lua, "GetCollectionQuestAttribute", GetCollectionQuestAttribute);
 	lua_register(lua, "MakeInventoryContainer", MakeInventoryContainer);
+	lua_register(lua, "PersistentInitialContainerStock", PersistentInitialContainerStock);
 	lua_register(lua, "GetInventoryTotal", GetInventoryTotal);
 	lua_register(lua, "GetInventoryName", GetInventoryName);
 	lua_register(lua, "GetInventoryExist", GetInventoryExist);

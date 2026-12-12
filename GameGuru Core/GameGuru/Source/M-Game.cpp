@@ -12,7 +12,16 @@
 #include <iostream>
 #include <fstream>
 #include <iterator>
+#include <unordered_set>
 #include "master.h"
+//Persistent Game Registry/GUID
+#include "PersistentItemRegistry.h"
+#include "PersistentContainerRegistry.h"
+#include "PersistentSnapshot.h"
+#include "PersistentSaveSlot.h"
+#include <memory>
+
+#include "M-RPG.h"
 
 //PE: GameGuru IMGUI.
 #include "..\Imgui\imgui.h"
@@ -55,6 +64,303 @@ int g_iActivelyUsingVRNow = 0;
 int g_iInGameMenuState = 0;
 extern Master master;
 bool g_bResetHasForLevelGeneration = false;
+// True during the initial level preparation of a game session.
+// Note for Lee: t.game.levelplrstatsetup = 0 is explicitly reset during level prep despite comments to opposite
+// I didn't want to cause regressive bugs, so I just added my own global to track
+bool g_bPersistentInitialLevelSetup = false;
+
+// Phase 5B is deliberately limited to actual single-player game level loops.
+// A single-map editor test cannot perform the real transition path.
+bool g_bPersistentTransitionLegacyRestore = false;
+int g_persistentTransitionAuthoredLimit = 0;
+static bool g_persistentReconcilePending = false;
+static bool g_persistentRevisit = false;
+static bool g_persistentTransitionCaptured = false;
+static int g_persistentPreviousStoredBoundary = -1;
+// 5C: one explicit saved-timeline replacement, never a merge with current state.
+static std::unique_ptr<PersistentSaveSlot::Data> g_pendingPersistentSlot;
+static int g_persistentSlotPhase=0; // 0 idle, 1 awaiting target, 2 ready, 3 failed
+static bool g_persistentSlotTimeline=false;
+static int g_persistentSlotTargetNode=-1;
+static std::unordered_set<int> g_persistentSlotWrittenNodes;
+extern void GetPersistentSlotHotkeys(std::vector<PersistentSaveSlot::Hotkey>&);
+extern void SetPersistentSlotHotkeys(const std::vector<PersistentSaveSlot::Hotkey>&);
+static bool ImportPendingPersistentSlot();
+static PersistentSaveSlot::ContainerStock g_persistentContainerStock;
+
+extern bool CapturePersistentTransitionInventory();
+extern bool ReconcilePersistentLevelRepresentations(int authoredLimit,bool revisit);
+extern void ClearPersistentTransitionInventory();
+extern void ClearPersistentTransitionSpawnTracking();
+bool CapturePersistentSessionSnapshot(PersistentSnapshot::Session& out,PersistentSnapshot::GuidSet& definitions);
+
+
+// IG-D: session-local provenance. Do not silently re-key copied maps or
+// authored entities. Phase 5 must audit before publishing a snapshot.
+static std::unordered_map<GUID, std::string, PersistentGUIDHash, PersistentGUIDEqual> g_persistentLevelPaths;
+static std::unordered_map<GUID, GUID, PersistentGUIDHash, PersistentGUIDEqual> g_persistentAuthoredOrigins;
+// N3C: immutable authored spawn -> latest physical generation. Only renewed
+// spawns need a row; before the first renewal the authored GUID is the instance.
+using RenewableItemInstances = std::unordered_map<GUID, GUID, PersistentGUIDHash, PersistentGUIDEqual>;
+static RenewableItemInstances g_renewableItemInstances;
+
+static bool AuditRenewableItemInstances()
+{
+    std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> current;
+    for(const auto& row:g_renewableItemInstances)
+    {
+        const auto origin=g_persistentAuthoredOrigins.find(row.first);
+        const auto* original=g_persistentItemRegistry.Find(row.first);
+        const auto* latest=g_persistentItemRegistry.Find(row.second);
+        if(origin==g_persistentAuthoredOrigins.end() || !g_persistentLevelPaths.count(origin->second) ||
+            !original || !latest || !IsEqualGUID(original->definitionGUID,latest->definitionGUID) ||
+            g_persistentAuthoredOrigins.count(row.second) || !current.insert(row.second).second)return false;
+    }
+    return true;
+}
+
+// N3B: ordinary authored world deaths. No item records and no per-frame polling.
+// Both policies record death at departure; the authored policy decides on arrival.
+extern GUID g_currentLevelGUID;
+using WorldDeathSet = std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual>;
+using WorldDeathMap = PersistentSaveSlot::WorldDeathMap;
+static WorldDeathMap g_worldDeaths;
+struct WorldDeathCandidate { int e; GUID guid; bool respawn; bool diedOnPreviousVisit; };
+static std::vector<WorldDeathCandidate> g_worldDeathCandidates;
+
+static void ClearPersistentWorldDeaths()
+{
+    g_worldDeaths.clear();
+    g_worldDeathCandidates.clear();
+}
+
+static bool WorldDeathEligible(int e)
+{
+    if(e<=0 || e>g.entityelementlist || e>=t.entityelement.size())return false;
+    const auto& ent=t.entityelement[e];
+    const int bank=ent.bankindex;
+    if(bank<=0 || bank>=t.entityprofile.size() || ent.staticflag!=0 ||
+        ent.eleprof.iscollectable!=0 || t.entityprofile[bank].ismarker!=0 ||
+        t.entityprofile[bank].isebe!=0 || ent.eleprof.spawnatstart!=1 ||
+        IsPersistentGUIDEmpty(ent.persistentGUID) || g_persistentItemRegistry.Contains(ent.persistentGUID) ||
+        (ent.x==-99999 && ent.y==-99999 && ent.z==-99999))return false;
+    if(t.playercontrol.thirdperson.enabled==1 && t.playercontrol.thirdperson.charactere==e)return false;
+    return true;
+}
+
+static bool PreparePersistentWorldDeaths()
+{
+    g_worldDeathCandidates.clear();
+    if(t.game.gameisexe!=1 || t.game.runasmultiplayer!=0 || g_persistentItemRegistry.IsIntegrityBlocked())return true;
+    try
+    {
+        WorldDeathSet seen;
+        const auto previous=g_worldDeaths.find(g_currentLevelGUID);
+        for(int e=1;e<=g_persistentTransitionAuthoredLimit && e<=g.entityelementlist && e<t.entityelement.size();++e)
+        {
+            if(!WorldDeathEligible(e))continue;
+            const auto& ent=t.entityelement[e];
+            if(ent.obj<=0 || !ObjectExist(ent.obj) || ent.health<=0)continue;
+            if(!seen.insert(ent.persistentGUID).second)return false;
+            const bool died=previous!=g_worldDeaths.end() && previous->second.count(ent.persistentGUID)!=0;
+            g_worldDeathCandidates.push_back({e,ent.persistentGUID,ent.eleprof.respawnOnLevelLoad==1,died});
+        }
+        // Saved deaths must still refer to an eligible authored entity on the
+        // loaded map. Do not silently drop a death after an incompatible edit.
+        if(previous!=g_worldDeaths.end())
+            for(const auto& id:previous->second)if(!seen.count(id))return false;
+        return true;
+    }catch(...){return false;}
+}
+
+static bool WorldDeathCandidateMatches(const WorldDeathCandidate& c)
+{
+    return c.e>0 && c.e<=g.entityelementlist && c.e<t.entityelement.size() &&
+        t.entityelement[c.e].bankindex>0 && IsEqualGUID(t.entityelement[c.e].persistentGUID,c.guid) &&
+        !g_persistentItemRegistry.Contains(c.guid) &&
+        !(t.playercontrol.thirdperson.enabled==1 && t.playercontrol.thirdperson.charactere==c.e);
+}
+
+static bool CapturePersistentWorldDeathsInto(WorldDeathMap& target)
+{
+    try
+    {
+        WorldDeathSet next;
+        for(const auto& c:g_worldDeathCandidates)
+        {
+            // A reused/deleted runtime slot is not evidence of death.
+            if(!WorldDeathCandidateMatches(c))continue;
+            const auto& ent=t.entityelement[c.e];
+            if(ent.health<=0 || ent.destroyme==1)next.insert(c.guid);
+        }
+        const auto count=next.size();
+        if(next.empty())target.erase(g_currentLevelGUID);
+        else target[g_currentLevelGUID].swap(next);
+        char msg[192];snprintf(msg,sizeof(msg),"N3B: captured level=%s deaths=%zu\n",PersistentGUIDToString(g_currentLevelGUID).c_str(),count);
+        OutputDebugStringA(msg);
+        return true;
+    }catch(...){return false;}
+}
+
+static bool CapturePersistentWorldDeaths()
+{
+    return CapturePersistentWorldDeathsInto(g_worldDeaths);
+}
+
+// The native world state owns dead entities during travel and manual loading.
+// Candidate vector is in ascending entity-index order; no scan per saved field.
+bool PersistentWorldDeathOwnsEntity(int e)
+{
+    if(e<=0 || !(g_persistentSlotPhase==2 || (g_bPersistentTransitionLegacyRestore && g_persistentSlotPhase==0)))return false;
+    const auto it=std::lower_bound(g_worldDeathCandidates.begin(),g_worldDeathCandidates.end(),e,
+        [](const WorldDeathCandidate& c,int index){return c.e<index;});
+    return it!=g_worldDeathCandidates.end() && it->e==e && it->diedOnPreviousVisit && WorldDeathCandidateMatches(*it);
+}
+
+static void ApplyPersistentWorldDeaths()
+{
+    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase>1)return;
+    const bool exactLoad=g_persistentSlotPhase==1;
+    const int oldE=t.e,oldObj=t.obj,oldTObj=t.tobj,oldEntid=t.entid,oldChar=t.tcharanimindex;
+    const auto oldCharState=t.charanimstate;
+    for(const auto& c:g_worldDeathCandidates)
+    {
+        if(!c.diedOnPreviousVisit || !WorldDeathCandidateMatches(c))continue;
+        auto& ent=t.entityelement[c.e];
+        if(exactLoad || !c.respawn)
+        {
+            // Restore absence, not a second death event. No damage, XP, loot,
+            // explosion, ragdoll or inventory transaction is replayed.
+            t.e=c.e;
+            entity_lua_hide();
+            entity_lua_collisionoff();
+            entity_lua_findcharanimstate();
+            if(t.tcharanimindex!=-1)
+            {
+                darkai_killai();
+                t.charanimstates[t.tcharanimindex]=t.charanimstate;
+            }
+            ent.active=0;ent.health=0;ent.destroyme=0;ent.explodefusetime=0;
+            ent.eleprof.phyalways=0;ent.eleprof.aimain=0;ent.eleprof.lootpercentage=0;
+            ent.eleprof.cantakeweapon=0;ent.lua.flagschanged=0;
+        }
+        OutputDebugStringA((std::string("N3B: ")+(exactLoad?"restored saved death":c.respawn?"respawned":"kept destroyed")+
+            " | Entity="+std::to_string(c.e)+" | GUID="+PersistentGUIDToString(c.guid)+"\n").c_str());
+    }
+    t.e=oldE;t.obj=oldObj;t.tobj=oldTObj;t.entid=oldEntid;t.tcharanimindex=oldChar;t.charanimstate=oldCharState;
+}
+
+static void PublishPersistentWorldDeathsToLua()
+{
+    // Permanent deaths skipped their Init; publish their native state once
+    // after GameLoopInit has initialized g_Entity. Fresh respawns keep Init's state.
+    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase>1)return;
+    const bool exactLoad=g_persistentSlotPhase==1;
+    const int oldE=t.e,oldObj=t.tobj,oldFrame=t.tfrm;
+    extern void lua_ensureentityglobalarrayisinitialised(void);
+    for(const auto& c:g_worldDeathCandidates)
+    {
+        if((c.respawn && !exactLoad) || !c.diedOnPreviousVisit || !WorldDeathCandidateMatches(c))continue;
+        t.e=c.e;t.tobj=t.entityelement[c.e].obj;t.tfrm=0;
+        t.entityelement[c.e].lua.firsttime=0;
+        lua_ensureentityglobalarrayisinitialised();
+    }
+    t.e=oldE;t.tobj=oldObj;t.tfrm=oldFrame;
+}
+
+static void ClearPersistentSessionIntegrity()
+{
+    g_pendingPersistentSlot.reset();g_persistentSlotPhase=0;g_persistentSlotTargetNode=-1;
+    g_persistentSlotTimeline=false;g_persistentSlotWrittenNodes.clear();
+    g_persistentContainerStock.clear();
+    g_persistentLevelPaths.clear();
+    g_persistentAuthoredOrigins.clear();
+    g_renewableItemInstances.clear();
+    ClearPersistentWorldDeaths();
+    g_bPersistentTransitionLegacyRestore=false;
+    g_persistentTransitionAuthoredLimit=0;
+    g_persistentReconcilePending=false;
+    g_persistentRevisit=false;
+    g_persistentTransitionCaptured=false;
+    if(g_persistentPreviousStoredBoundary>=0)
+    {
+        t.storedentityelementlist=g_persistentPreviousStoredBoundary;
+        g_persistentPreviousStoredBoundary=-1;
+    }
+    ClearPersistentTransitionInventory();
+}
+
+static bool RejectPersistentLevel(const char* reason)
+{
+    g_persistentItemRegistry.BlockIntegrity();
+    char message[512];
+    snprintf(message, sizeof(message), "IG INTEGRITY: blocked session; %s\n", reason);
+    OutputDebugStringA(message);
+    return false;
+}
+
+static bool PersistentLevelPathKeyFor(const char* name,std::string& key)
+{
+    if (!name || !*name) return false;
+    std::string path(name);
+    for (auto& ch : path) if (ch == '/') ch = '\\';
+    // Anchor relative mapbank paths to Files, not the transient scratch CWD.
+    if (!(path.size() > 2 && path[1] == ':' && path[2] == '\\') &&
+        !(path.size() > 1 && path[0] == '\\' && path[1] == '\\'))
+    {
+        if (path[0] == '\\' || (path.size() > 1 && path[1] == ':')) return false;
+        path = std::string(g.fpscrootdir_s.Get()) + "\\Files\\" + path;
+    }
+    char full[MAX_PATH] = {};
+    const DWORD n = GetFullPathNameA(path.c_str(), MAX_PATH, full, nullptr);
+    if (!n || n >= MAX_PATH) return false;
+    // The legacy resolver does not support UNC paths.
+    if (full[1] == ':') GG_GetRealPath(full, 0);
+    char canonical[MAX_PATH] = {};
+    const DWORD m = GetFullPathNameA(full, MAX_PATH, canonical, nullptr);
+    if (!m || m >= MAX_PATH) return false;
+    key.assign(canonical);
+    for (auto& ch : key)
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    return true;
+}
+
+static bool PersistentLevelPathKey(std::string& key)
+{ return PersistentLevelPathKeyFor(g.projectfilename_s.Get(),key); }
+
+static bool CheckPersistentLevelIdentity(const GUID& level, const std::string& path)
+{
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return false;
+    if (IsPersistentGUIDEmpty(level) || path.empty()) return RejectPersistentLevel("missing level identity or path");
+    auto prior = g_persistentLevelPaths.find(level);
+    if (prior != g_persistentLevelPaths.end() && prior->second != path)
+        return RejectPersistentLevel("same level GUID used by different map paths");
+    for (const auto& row : g_persistentLevelPaths)
+        if (row.second == path && !IsEqualGUID(row.first, level))
+            return RejectPersistentLevel("map path changed level GUID during session");
+    return true;
+}
+
+// Origin is separate from current ownership: a picked-up, dropped or destroyed
+// authored item still belongs to the map that originally declared its identity.
+static bool CheckPersistentAuthoredIdentity(const GUID& instance, const GUID& level,
+    const GUID& definition, std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual>& seen)
+{
+    if (IsPersistentGUIDEmpty(instance) || IsPersistentGUIDEmpty(definition))
+        return RejectPersistentLevel("authored item missing identity");
+    if (!seen.insert(instance).second) return RejectPersistentLevel("duplicate authored item GUID in level");
+    const auto origin = g_persistentAuthoredOrigins.find(instance);
+    if (origin != g_persistentAuthoredOrigins.end() && !IsEqualGUID(origin->second, level))
+        return RejectPersistentLevel("authored item GUID reused by another level");
+    const auto* existing = g_persistentItemRegistry.Find(instance);
+    if (existing && !IsEqualGUID(existing->definitionGUID, definition))
+        return RejectPersistentLevel("authored item definition identity changed");
+    if (existing && origin == g_persistentAuthoredOrigins.end())
+        return RejectPersistentLevel("authored GUID collides with an unrelated registered instance");
+    return true;
+}
+
+
 
 // 
 //  Game Module to manage all game flow
@@ -1014,6 +1320,9 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 		}
 	}
 
+	// Resolve the current level's persistent identity.
+	mapfile_loadlevelguid();
+
 	// reload gunspecs
 	if (g.reloadWeaponGunspecs == 1)
 	{
@@ -1306,6 +1615,9 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 	void printscreenprompt(char*);
 	printscreenprompt(pProgressStr);
 	game_preparelevel_finally ( );
+
+	// Subsequent level preparations are not initial session setup.
+	g_bPersistentInitialLevelSetup = false;
 
 	//PE: Disable collision.
 	for (t.e = 1; t.e <= g.entityelementlist; t.e++)
@@ -2160,19 +2472,40 @@ void game_masterroot_gameloop_initcode(int iUseVRTest)
 	}
 
 
+	// Keep the legacy non-item stats/quest/global restoration. During this
+    // callback the matched restoregame.lua must not rebuild physical items.
+    g_bPersistentTransitionLegacyRestore=g_persistentReconcilePending;
+    if(g_persistentReconcilePending && g_persistentSlotPhase==0)LuaSetInt("g_EntityElementMax",g.entityelementlist);
 	// if reloading standalone level, need to restore basic stats from LUA save file
 	// must now reload preserved state of level when enter it (g_LevelFilename)
-	if (!g_Storyboard_Starting_New_Level)
+	if (!g_Storyboard_Starting_New_Level && g_persistentSlotPhase!=1 && g_persistentSlotPhase!=3)
 	{
 		char pLUACustomLoadCall[256];
 		strcpy(pLUACustomLoadCall, "GameLoopLoadStats");
 		LuaSetFunction(pLUACustomLoadCall, 2, 0);
 		LuaPushInt(g_Storyboard_Current_Level);
-		LuaPushInt(t.game.jumplevelresetstates);
+		LuaPushInt(g_persistentSlotTimeline && !g_persistentSlotWrittenNodes.count(g_Storyboard_Current_Level) ? 0 : t.game.jumplevelresetstates);
 		t.game.jumplevelresetstates = 0;
 		LuaCall();
 	}
 	g_Storyboard_Starting_New_Level = false;
+    g_bPersistentTransitionLegacyRestore=false;
+    if(g_persistentReconcilePending)
+    {
+        if(!g_persistentTransitionCaptured || g_persistentItemRegistry.IsIntegrityBlocked() ||
+            !ReconcilePersistentLevelRepresentations(g_persistentTransitionAuthoredLimit,g_persistentRevisit))
+        {
+            if(g_persistentSlotPhase==1)g_persistentSlotPhase=3;
+            RejectPersistentLevel("Phase 5B transition reconciliation failed; exit this session");
+            t.visuals.generalprompt_s="PERSISTENCE BLOCKED - EXIT SESSION AND CHECK LOG";
+            t.visuals.generalpromptstatetimer=Timer()+15000;
+        }
+        else if(g_persistentSlotPhase==1)
+        {if(t.luaglobal.gamestatechange==0)t.luaglobal.gamestatechange=1;g_persistentSlotPhase=2;OutputDebugStringA("PHASE5C: saved target reconciled; applying saved non-item state\n");}
+        g_persistentTransitionCaptured=false;
+        g_persistentReconcilePending=false;
+        LuaSetInt("g_EntityElementMax",g.entityelementlist);
+    }
 
 	// one final command to improve static physics performance
 	physics_finalize ( );
@@ -2584,13 +2917,33 @@ void game_masterroot_gameloop_afterloopcode(int iUseVRTest)
 	extern void GuruLoopStopExtraThread(void);
 	GuruLoopStopExtraThread();
 
+    // Before Lua saves, resets or physics teardown, commit current world poses
+    // from a validated detached snapshot. No file I/O is needed for a travel.
+    g_persistentTransitionCaptured=false;
+    if(g_persistentSlotPhase!=1 && t.game.gameisexe==1 && t.game.runasmultiplayer==0 && !g_persistentItemRegistry.IsIntegrityBlocked())
+    {
+        PersistentSnapshot::Session staged;
+        PersistentSnapshot::GuidSet definitions;
+        if(CapturePersistentSessionSnapshot(staged,definitions) && CapturePersistentTransitionInventory() && CapturePersistentWorldDeaths())
+        {
+            g_persistentItemRegistry=std::move(staged.items);
+            g_persistentTransitionCaptured=true;
+            char msg[192];snprintf(msg,sizeof(msg),"PHASE5B: departure captured level=%s registry=%zu\n",
+                PersistentGUIDToString(g_currentLevelGUID).c_str(),g_persistentItemRegistry.Count());
+            OutputDebugStringA(msg);
+        }
+        else RejectPersistentLevel("Phase 5B departure capture failed; previous registry retained");
+    }
 	// first save current level stats before reset LUA
 	// must now preserve state of level when leave it
 	char pLUACustomSaveCall[256];
 	strcpy ( pLUACustomSaveCall, "GameLoopSaveStats" );
-	LuaSetFunction ( pLUACustomSaveCall, 1, 0 ); 
-	LuaPushInt(g_Storyboard_Current_Level);
-	LuaCall ();
+	if(g_persistentSlotPhase!=1)
+    {
+        LuaSetFunction ( pLUACustomSaveCall, 1, 0 );
+        LuaPushInt(g_Storyboard_Current_Level);
+        LuaCall ();
+    }
 
 	// free any lua activity (restore FOV if ingame activity there)
 	timestampactivity(0,"finalising LUA system before reset");
@@ -2968,6 +3321,21 @@ void game_masterroot_gameloop_afterloopcode(int iUseVRTest)
 
 bool game_masterroot_levelloop_initcode(int iUseVRTest)
 {
+	g_bPersistentInitialLevelSetup = true; //See header for details
+	// Initialize persistent item state for a new game session.
+	g_persistentItemRegistry.Clear();
+	ClearPersistentSessionIntegrity();
+	ClearRuntimeInventoryContainerBindings();
+	g_persistentContainerRegistry.Clear();
+
+	ClearPersistentContainerOwners();
+
+	if (!InitializePersistentContainerOwners())
+	{
+		OutputDebugStringA(
+			"PERSISTENT CONTAINERS: Owner initialization failed\n");
+	}
+
 	// first hide rendering of 3D while we set up
 	SyncMaskOverride ( 0 );
 
@@ -3517,6 +3885,592 @@ void game_loadinleveldata ( void )
 
 float GetWAVtoLIPProgress(void);
 
+// Register physical collectibles; on an ordinary revisit only, rebind a
+// renewable authored representation to its latest physical generation.
+static void RegisterLevelPersistentItems()
+{
+    if (g_persistentItemRegistry.IsIntegrityBlocked()) return;
+    try
+    {
+        std::string path;
+        if (!PersistentLevelPathKey(path)) { RejectPersistentLevel("cannot resolve map path"); return; }
+        if (!CheckPersistentLevelIdentity(g_currentLevelGUID, path)) return;
+        if (!g_persistentItemRegistry.AuditIntegrity()) { RejectPersistentLevel("registry audit failed before level registration"); return; }
+        if (!AuditRenewableItemInstances()) { RejectPersistentLevel("N3C renewable association audit failed"); return; }
+        std::vector<PersistentItemInstance> pending;
+        std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> seen;
+        // Stage the association changes and rebinds until the world batch succeeds.
+        const bool renewOnArrival=g_persistentSlotPhase==0 && g_persistentRevisit &&
+            g_persistentReconcilePending && g_persistentTransitionCaptured &&
+            t.game.gameisexe==1 && t.game.runasmultiplayer==0;
+        RenewableItemInstances nextRenewables=g_renewableItemInstances;
+        struct RenewableRebind { int e; GUID spawn, previous, current; bool replenished; };
+        std::vector<RenewableRebind> rebinds;
+        std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> loadedGUIDs;
+        // Include markers, ordinary objects and hidden templates in collision
+        // detection, not just items. The new GUID must not already be physical.
+        if(renewOnArrival)
+            for(int e=1;e<=g.entityelementlist && e<t.entityelement.size();++e)
+                if(t.entityelement[e].bankindex>0)loadedGUIDs.insert(t.entityelement[e].persistentGUID);
+
+    	int registered = 0;
+    	int existing = 0;
+    	int proxies = 0;
+    	int staticSkipped = 0;
+    	int unresolved = 0;
+    	int rejected = 0;
+
+    	for (int e = 1;
+    		e <= g.entityelementlist &&
+    		e < t.entityelement.size();
+    		e++)
+    	{
+    		auto& entity = t.entityelement[e];
+
+    		// Ignore vacant or invalid entity slots.
+    		int entid = entity.bankindex;
+
+    		if (entid <= 0 ||
+    			entid >= t.entityprofile.size())
+    			continue;
+
+    		// Static scenery cannot be a physical inventory item. Preserve its
+    		// entity GUID and saved metadata; do not register stale collectible flags.
+    		if (entity.staticflag != 0)
+    		{
+    		    if (g_persistentItemRegistry.Contains(entity.persistentGUID))
+    		    {
+    		        RejectPersistentLevel("static entity collides with registered item identity");
+    		        return;
+    		    }
+    		    if (entity.eleprof.iscollectable > 0)
+    		    {
+    		        ++staticSkipped;
+    		        OutputDebugStringA((std::string("PERSISTENT ITEMS: skipped static collectible metadata | Entity=") +
+    		            std::to_string(e) + " | Name=" + entity.eleprof.name_s.Get() +
+    		            " | Static=" + std::to_string(entity.staticflag) +
+    		            " | Collectable=" + std::to_string(entity.eleprof.iscollectable) + "\n").c_str());
+    		    }
+    		    continue;
+    		}
+
+    		// Ignore non-collectible entities.
+    		if (entity.eleprof.iscollectable <= 0)
+    			continue;
+
+    		// Ignore hidden collection template entities.
+    		if (entity.x == -99999 &&
+    			entity.y == -99999 &&
+    			entity.z == -99999)
+    		{
+    			proxies++;
+    			continue;
+    		}
+
+    		// Ignore entities already collected or consumed.
+    		if (entity.collected != 0 ||
+    			entity.consumed != 0)
+    			continue;
+
+    		// Ignore entities not spawned at level start.
+    		if (entity.eleprof.spawnatstart == 0)
+    			continue;
+
+    		// Resolve collection using existing engine semantics.
+    		int collectionID = 0;
+
+    		if (t.entityprofile[entid].isweapon > 0)
+    		{
+    			collectionID = find_rpg_collectionindex(
+    				t.entityprofile[entid].isweapon_s.Get());
+    		}
+
+    		if (collectionID == 0)
+    		{
+    			collectionID = find_rpg_collectionindex(
+    				entity.eleprof.name_s.Get());
+    		}
+
+    		// Collection IDs are one-based.
+    		if (collectionID <= 0 ||
+    			collectionID > g_collectionList.size())
+    		{
+    			unresolved++;
+
+    			std::string message =
+    				"PERSISTENT ITEMS: Unresolved definition: ";
+
+    			message += entity.eleprof.name_s.Get();
+    			message += " | Entity=" + std::to_string(e) +
+    				" | Bank=" + std::to_string(entid) +
+    				" | Static=" + std::to_string(entity.staticflag) +
+    				" | Collectable=" + std::to_string(entity.eleprof.iscollectable) +
+    				" | GUID=" + PersistentGUIDToString(entity.persistentGUID) + "\n";
+
+    			OutputDebugStringA(message.c_str());
+    			continue;
+    		}
+
+    		const auto& definition =
+    			g_collectionList[collectionID - 1];
+
+            const GUID spawn=entity.persistentGUID;
+            if (!CheckPersistentAuthoredIdentity(spawn, g_currentLevelGUID, definition.definitionGUID, seen)) return;
+            GUID instance=spawn;
+            const auto generation=nextRenewables.find(spawn);
+            if(generation!=nextRenewables.end())instance=generation->second;
+            const auto* current=g_persistentItemRegistry.Find(instance);
+            if(current)
+            {
+                // Same-level world ownership includes moved/dropped items and
+                // partially harvested resources. Retain that instance and pose.
+                const bool occupied=current->location.type==ItemLocationType::World &&
+                    IsEqualGUID(current->location.levelGUID,g_currentLevelGUID);
+                if(renewOnArrival && entity.eleprof.respawnOnLevelLoad==1 && !occupied)
+                {
+                    GUID fresh{};
+                    if(!GeneratePersistentGUID(fresh) || IsPersistentGUIDEmpty(fresh) ||
+                        g_persistentItemRegistry.Contains(fresh) || !loadedGUIDs.insert(fresh).second)
+                    { RejectPersistentLevel("N3C could not allocate unique renewable instance GUID"); return; }
+                    nextRenewables[spawn]=fresh;
+                    rebinds.push_back({e,spawn,instance,fresh,true});
+                    instance=fresh;
+                }
+                else
+                {
+                    if(!IsEqualGUID(instance,spawn))rebinds.push_back({e,spawn,instance,instance,false});
+                    ++existing;
+                    continue;
+                }
+            }
+
+    		// Construct the persistent record.
+    		PersistentItemInstance item;
+
+    		item.instanceGUID = instance;
+    		item.definitionGUID = definition.definitionGUID;
+
+    		item.quantity = entity.eleprof.quantity;
+
+    		if (item.quantity <= 0)
+    			item.quantity = 1;
+
+    		item.location.type = ItemLocationType::World;
+    		item.location.levelGUID = g_currentLevelGUID;
+
+    		item.location.x = entity.x;
+    		item.location.y = entity.y;
+    		item.location.z = entity.z;
+
+    		item.location.rx = entity.rx;
+    		item.location.ry = entity.ry;
+    		item.location.rz = entity.rz;
+
+            pending.push_back(item);
+        }
+        // Unresolved legacy items may still participate in legacy gameplay. Do not
+        // represent a partially registered level as safe for authoritative saving.
+        if (unresolved || rejected) { RejectPersistentLevel("unresolved authored collectible definitions"); return; }
+        // A known renewable spawn must still be present as an eligible authored
+        // item on its originating map. Refuse ambiguous mid-session map edits.
+        for(const auto& row:g_renewableItemInstances)
+        {
+            const auto origin=g_persistentAuthoredOrigins.find(row.first);
+            if(origin!=g_persistentAuthoredOrigins.end() && IsEqualGUID(origin->second,g_currentLevelGUID) && !seen.count(row.first))
+            { RejectPersistentLevel("N3C authored renewable spawn missing or ineligible"); return; }
+        }
+        // Publish provenance before records (allocation failures latch the session;
+        // no further writes or restore attempts may use a partial provenance map).
+        g_persistentLevelPaths.emplace(g_currentLevelGUID, path);
+        for (const auto& guid : seen) g_persistentAuthoredOrigins.emplace(guid, g_currentLevelGUID);
+        if (!g_persistentItemRegistry.RegisterWorldBatch(pending))
+        {
+            RejectPersistentLevel("authored world batch rejected; previous records retained"); return;
+        }
+        // All potentially allocating association operations occurred before the
+        // registry batch. Swap and POD identity assignment commit the rebinds.
+        g_renewableItemInstances.swap(nextRenewables);
+        for(const auto& row:rebinds)t.entityelement[row.e].persistentGUID=row.current;
+        for(const auto& row:rebinds)
+            OutputDebugStringA((std::string("N3C: ")+(row.replenished?"replenished":"retained")+
+                " | Entity="+std::to_string(row.e)+" | Spawn="+PersistentGUIDToString(row.spawn)+
+                " | Previous="+PersistentGUIDToString(row.previous)+" | Instance="+PersistentGUIDToString(row.current)+"\n").c_str());
+        registered = static_cast<int>(pending.size());
+        OutputDebugStringA((std::string("IG INTEGRITY: level accepted guid=") + PersistentGUIDToString(g_currentLevelGUID) +
+            " maps=" + std::to_string(g_persistentLevelPaths.size()) + " authored=" + std::to_string(g_persistentAuthoredOrigins.size()) + "\n").c_str());
+
+    	// Registration summary for this level.
+    	std::string levelMessage =
+    		"PERSISTENT ITEMS: Level ";
+
+    	levelMessage += PersistentGUIDToString(
+    		g_currentLevelGUID);
+    	levelMessage += "\n";
+
+    	OutputDebugStringA(levelMessage.c_str());
+
+    	char summary[512];
+
+    	snprintf(summary, sizeof(summary),
+    		"PERSISTENT ITEMS: New: %d | Existing: %d"
+    		" | Proxies: %d | Unresolved: %d"
+    		" | Rejected: %d | Static skipped: %d | Registry total: %zu\n",
+    		registered,
+    		existing,
+    		proxies,
+    		unresolved,
+    		rejected,
+    		staticSkipped,
+    		g_persistentItemRegistry.Count());
+
+    	OutputDebugStringA(summary);
+    }
+    catch (...) { RejectPersistentLevel("level registration exception"); }
+}
+
+// Capture only at a stable gameplay boundary, before physical teardown. The
+// live registry remains unchanged: physics transforms update the staged copy.
+bool CapturePersistentSessionSnapshot(PersistentSnapshot::Session& out,
+    PersistentSnapshot::GuidSet& definitions)
+{
+    using namespace PersistentSnapshot;
+    try
+    {
+        if (!g_persistentItemRegistry.AuditIntegrity() || !AuditRenewableItemInstances() || out.items.IsIntegrityBlocked()) return false;
+        Session s;
+        s.player=g_persistentPlayerGUID;s.project=g_persistentProjectGUID;s.level=g_currentLevelGUID;
+        s.items=g_persistentItemRegistry;s.containers=g_persistentContainerRegistry;
+        s.levels=g_persistentLevelPaths;s.origins=g_persistentAuthoredOrigins;
+        GuidSet defs;
+        for(const auto& row:g_collectionList)
+            if(!IsPersistentGUIDEmpty(row.definitionGUID) && !defs.insert(row.definitionGUID).second) return false;
+        if(!Validate(s,defs)) return false;
+        GuidSet sampled;
+        for(int e=1;e<=g.entityelementlist && static_cast<size_t>(e)<t.entityelement.size();++e)
+        {
+            const auto& entity=t.entityelement[e];
+            const auto* item=s.items.Find(entity.persistentGUID);
+            if(!item || item->location.type!=ItemLocationType::World || !IsEqualGUID(item->location.levelGUID,s.level))continue;
+            if(entity.bankindex<=0 || entity.collected || entity.consumed || entity.destroyme || entity.obj<=0 || !ObjectExist(entity.obj))continue;
+            if(!sampled.insert(entity.persistentGUID).second)return false;
+            const int obj=entity.obj;
+            if(!s.items.MoveToWorld(entity.persistentGUID,s.level,ObjectPositionX(obj),ObjectPositionY(obj),ObjectPositionZ(obj),
+                ObjectAngleX(obj),ObjectAngleY(obj),ObjectAngleZ(obj)))return false;
+        }
+        for(const auto& row:s.items.Records())
+            if(row.second.location.type==ItemLocationType::World && IsEqualGUID(row.second.location.levelGUID,s.level) && !sampled.count(row.first))
+            {
+                OutputDebugStringA((std::string("PERSISTENT SNAPSHOT: missing current world representation ")+PersistentGUIDToString(row.first)+"\n").c_str());return false;
+            }
+        if(!Validate(s,defs))return false;
+        out=std::move(s);definitions.swap(defs);return true;
+    }
+    catch(...){return false;}
+}
+
+// File helpers are intentionally not connected to legacy save slots yet. The
+// caller must supply a project-owned path and verify project identity on load.
+bool ReadPersistentSnapshotFile(const char* path,const PersistentSnapshot::GuidSet& defs,
+    PersistentSnapshot::Session& out)
+{
+    using namespace PersistentSnapshot;
+    if(!path || !*path)return false;
+    HANDLE h=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return false;
+    bool ok=false;Bytes bytes;
+    try
+    {
+        LARGE_INTEGER n{};
+        if(GetFileSizeEx(h,&n) && n.QuadPart>=76 && n.QuadPart<=static_cast<LONGLONG>(MaxBytes))
+        {
+            bytes.resize(static_cast<size_t>(n.QuadPart));DWORD read=0;
+            ok=ReadFile(h,bytes.data(),static_cast<DWORD>(bytes.size()),&read,nullptr) && read==bytes.size();
+        }
+    }
+    catch(...){ok=false;}
+    if(!CloseHandle(h))ok=false;
+    return ok && Decode(bytes,defs,out);
+}
+
+bool WritePersistentSnapshotFile(const char* path,const PersistentSnapshot::Session& snapshot,
+    const PersistentSnapshot::GuidSet& defs)
+{
+    using namespace PersistentSnapshot;
+    if(!path || !*path)return false;
+    try
+    {
+        Bytes bytes;
+        if(!Encode(snapshot,defs,bytes))return false;
+        GUID unique{};if(!GeneratePersistentGUID(unique))return false;
+        const std::string stage=std::string(path)+".stage-"+PersistentGUIDToString(unique);
+        if(stage.size()>=MAX_PATH)return false;
+        HANDLE h=CreateFileA(stage.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(h==INVALID_HANDLE_VALUE)return false;
+        DWORD written=0;
+        bool ok=WriteFile(h,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr) && written==bytes.size() && FlushFileBuffers(h);
+        if(!CloseHandle(h))ok=false;
+        // Decode the staged file independently and compare its canonical bytes.
+        Session verify;Bytes encoded;
+        if(ok)ok=ReadPersistentSnapshotFile(stage.c_str(),defs,verify) && Encode(verify,defs,encoded) && encoded==bytes;
+        if(ok)ok=MoveFileExA(stage.c_str(),path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+        if(!ok)DeleteFileA(stage.c_str());
+        return ok;
+    }
+    catch(...){return false;}
+}
+
+// Phase 5C: keep the existing savegames/gameslotN.dat location and header.
+static bool PersistentSlotRejected(const char* reason)
+{
+    OutputDebugStringA((std::string("PHASE5C: slot rejected | ")+reason+"\n").c_str());
+    return false;
+}
+bool PersistentGameSlotEnabled()
+{
+    return t.game.gameisexe==1 && t.game.runasmultiplayer==0 && *Storyboard.gamename;
+}
+// N4G: 0 = unstocked, 1 = stocked, -1 = rejected. Never infer from contents.
+int PersistentContainerStockState(const GUID& owner,const GUID& definition,const GUID* created)
+{
+    if(!PersistentGameSlotEnabled()||g_persistentSlotPhase!=0||g_persistentItemRegistry.IsIntegrityBlocked())return -1;
+    auto reject=[&]()->int {
+        if(created)RejectPersistentLevel("N4G initial container stock commit failed; exit session");
+        return -1;
+    };
+    try {
+        if(!g_persistentContainerRegistry.Contains(owner)||IsPersistentGUIDEmpty(definition))return reject();
+        const auto row=g_persistentContainerStock.find(owner);
+        const bool seeded=row!=g_persistentContainerStock.end() && row->second.count(definition)!=0;
+        if(!created)return seeded?1:0;
+        const auto* item=g_persistentItemRegistry.Find(*created);
+        if(seeded||!item||item->quantity<=0||item->location.type!=ItemLocationType::Container||
+            !IsEqualGUID(item->location.containerGUID,owner)||!IsEqualGUID(item->definitionGUID,definition))return reject();
+        g_persistentContainerStock[owner].insert(definition);
+        OutputDebugStringA("N4G: initial container stock committed\n");
+        return 1;
+    }catch(...){return reject();}
+}
+static bool PersistentSlotDefinitions(PersistentSnapshot::GuidSet& defs)
+{
+    for(const auto& row:g_collectionList)
+        if(!IsPersistentGUIDEmpty(row.definitionGUID) && !defs.insert(row.definitionGUID).second)return false;
+    return true;
+}
+static std::string PersistentSlotPath(int slot, bool forWrite = false)
+{
+    if(slot<1||slot>9999)return {};
+    const auto relative=std::string("savegames\\gameslot")+std::to_string(slot)+".dat";
+    char path[MAX_PATH]={};DWORD n=GetFullPathNameA(relative.c_str(),MAX_PATH,path,nullptr);
+    if(!n||n>=MAX_PATH){PersistentSlotRejected("save slot path invalid or too long");return {};}
+    // Match GG_fopen: resolve the engine's configured writable area before
+    // raw Win32 I/O. Only saving may create the missing parent directories.
+    const int resolved=GG_GetRealPath(path,forWrite?1:0);
+    if(forWrite && !resolved)
+    {
+        // Never fall back to the installation folder on a failed write redirect.
+        PersistentSlotRejected("save slot writable path could not be resolved or created");
+        return {};
+    }
+    OutputDebugStringA((std::string("PHASE5C: slot path | mode=")+(forWrite?"write":"read")+" | resolved="+std::to_string(resolved)+" | path="+path+"\n").c_str());
+    return std::string(path);
+}
+static bool ReadPersistentSlotText(const char* path,std::string& out)
+{
+    HANDLE h=CreateFileA(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return false;
+    bool ok=false;std::string staged;
+    try {LARGE_INTEGER size{};if(GetFileSizeEx(h,&size)&&size.QuadPart>0&&size.QuadPart<=static_cast<LONGLONG>(PersistentSaveSlot::MaxFile))
+    {staged.resize(static_cast<size_t>(size.QuadPart));DWORD read=0;ok=ReadFile(h,&staged[0],static_cast<DWORD>(staged.size()),&read,nullptr)&&read==staged.size();}}
+    catch(...){ok=false;}
+    if(!CloseHandle(h))ok=false;if(ok)out.swap(staged);return ok;
+}
+// Log the precise publication stage and Win32 error before cleanup can overwrite it.
+static bool PersistentSlotIOFailure(const char* stage,const std::string& path,DWORD error)
+{
+    OutputDebugStringA((std::string("PHASE5C: publication failed | stage=")+stage+" | win32="+std::to_string(error)+" | path="+path+"\n").c_str());
+    return false;
+}
+static bool PublishPersistentSlot(const std::string& path,const std::string& text,const PersistentSnapshot::GuidSet& defs,const std::string& project)
+{
+    GUID unique{};if(!GeneratePersistentGUID(unique))return PersistentSlotRejected("stage GUID generation failed");
+    const auto stage=path+".stage-"+PersistentGUIDToString(unique);
+    if(stage.size()>=MAX_PATH)return PersistentSlotRejected("staging path exceeds MAX_PATH");
+    HANDLE h=CreateFileA(stage.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(h==INVALID_HANDLE_VALUE)return PersistentSlotIOFailure("CreateFileA",stage,GetLastError());
+    DWORD written=0;bool ok=true;
+    if(!WriteFile(h,text.data(),static_cast<DWORD>(text.size()),&written,nullptr))ok=PersistentSlotIOFailure("WriteFile",stage,GetLastError());
+    else if(written!=text.size())ok=PersistentSlotIOFailure("short write",stage,0);
+    if(ok&&!FlushFileBuffers(h))ok=PersistentSlotIOFailure("FlushFileBuffers",stage,GetLastError());
+    if(!CloseHandle(h))ok=PersistentSlotIOFailure("CloseHandle",stage,GetLastError());
+    try {
+        std::string verify;PersistentSaveSlot::Data decoded;
+        if(ok&&!ReadPersistentSlotText(stage.c_str(),verify))ok=PersistentSlotIOFailure("read staged file",stage,GetLastError());
+        if(ok&&verify!=text)ok=PersistentSlotIOFailure("staged bytes differ",stage,0);
+        if(ok&&!PersistentSaveSlot::Decode(verify,defs,project,decoded))ok=PersistentSlotIOFailure("decode staged file",stage,0);
+    }catch(...){ok=PersistentSlotRejected("exception verifying staged file");}
+    if(ok&&!MoveFileExA(stage.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))ok=PersistentSlotIOFailure("MoveFileExA",path,GetLastError());
+    if(!ok)DeleteFileA(stage.c_str());return ok;
+}
+bool SavePersistentGameSlot(int slot,const std::string& legacy)
+{
+    try {
+        if(!PersistentGameSlotEnabled()||g_persistentSlotPhase!=0)return false;
+        PersistentSaveSlot::Data d;PersistentSnapshot::GuidSet defs;
+        d.project=Storyboard.gamename;d.legacy=legacy;
+        if(!PersistentSaveSlot::Header(legacy,d.target))return PersistentSlotRejected("invalid legacy save header or incomplete body");
+        if(!CapturePersistentSessionSnapshot(d.session,defs)||!CapturePersistentTransitionInventory())return PersistentSlotRejected("snapshot or inventory audit failed");
+        // Snapshot live deaths on the active map without publishing a change
+        // to the running session. Off-map records were captured at departure.
+        d.worldDeaths=g_worldDeaths;d.renewables=g_renewableItemInstances;d.stocked=g_persistentContainerStock;
+        if(!CapturePersistentWorldDeathsInto(d.worldDeaths))return PersistentSlotRejected("N3D active world death capture failed");
+        if(!PersistentSaveSlot::ValidateTimeline(d))return PersistentSlotRejected("N3D timeline audit failed");
+        const auto path=PersistentSlotPath(slot,true);if(path.empty())return false;
+        GetPersistentSlotHotkeys(d.hotkeys);std::string text;
+        // The stock directory can be shared by test projects. Never overwrite
+        // another project's slot (or an unrecognized legacy/corrupt slot).
+        const DWORD attributes=GetFileAttributesA(path.c_str());
+        if(attributes!=INVALID_FILE_ATTRIBUTES)
+        {
+            std::string previous;PersistentSaveSlot::Data old;std::string resolved;
+            if((attributes&FILE_ATTRIBUTE_DIRECTORY)||!ReadPersistentSlotText(path.c_str(),previous)||
+                !PersistentSaveSlot::Decode(previous,defs,d.project,old))return PersistentSlotRejected("existing slot is corrupt, foreign or pre-N4G; choose an empty slot");
+            auto oldTarget=PersistentSaveSlot::Lower(old.target);if(oldTarget.compare(0,8,"mapbank\\")!=0)oldTarget="mapbank\\"+oldTarget;
+            if(!PersistentLevelPathKeyFor(oldTarget.c_str(),resolved)||old.session.levels.at(old.session.level)!=resolved)return PersistentSlotRejected("existing slot belongs to another map root");
+        }
+        else if(GetLastError()!=ERROR_FILE_NOT_FOUND && GetLastError()!=ERROR_PATH_NOT_FOUND)return false;
+        const auto level=d.session.levels.find(d.session.level);
+        OutputDebugStringA((std::string("PHASE5C: save preflight | target=")+d.target+" | canonical="+(level==d.session.levels.end()?std::string("<missing>"):level->second)+" | slot="+path+" | legacy bytes="+std::to_string(legacy.size())+" | hotkeys="+std::to_string(d.hotkeys.size())+"\n").c_str());
+        const char* validationReason=nullptr;
+        if(!PersistentSaveSlot::Validate(d,defs,&validationReason))return PersistentSlotRejected(validationReason?validationReason:"slot envelope validation failed");
+        if(!PersistentSaveSlot::Encode(d,defs,text))return PersistentSlotRejected("slot encoding failed after validation");
+        OutputDebugStringA((std::string("PHASE5C: slot encoded bytes=")+std::to_string(text.size())+"\n").c_str());
+        if(!PublishPersistentSlot(path,text,defs,d.project))return PersistentSlotRejected("verified file publication failed; see stage above");
+        OutputDebugStringA((std::string("N3D: saved death maps=")+std::to_string(d.worldDeaths.size())+
+            " renewable associations="+std::to_string(d.renewables.size())+"\n").c_str());
+        OutputDebugStringA((std::string("PHASE5C: slot saved slot=")+std::to_string(slot)+" items="+std::to_string(d.session.items.Count())+" level="+PersistentGUIDToString(d.session.level)+"\n").c_str());return true;
+    }catch(...){return false;}
+}
+int PersistentGameSlotStatus(){return g_persistentSlotPhase;}
+bool BeginPersistentGameSlotLoad(int slot)
+{
+    try {
+        if(!PersistentGameSlotEnabled()||g_persistentSlotPhase!=0||t.game.gameloop!=1||t.game.levelendingcycle!=0)return false;
+        const auto path=PersistentSlotPath(slot);if(path.empty())return false;
+        auto next=std::make_unique<PersistentSaveSlot::Data>();PersistentSnapshot::GuidSet defs;std::string text;
+        if(!PersistentSlotDefinitions(defs))return PersistentSlotRejected("ambiguous definition identity");
+        if(!ReadPersistentSlotText(path.c_str(),text))return PersistentSlotRejected("slot missing or unreadable");
+        if(!PersistentSaveSlot::Decode(text,defs,Storyboard.gamename,*next))return PersistentSlotRejected("slot checksum, project, definition or format mismatch (N4G v3 required)");
+        // Match a real storyboard map, not an arbitrary relative filename.
+        auto target=PersistentSaveSlot::Lower(next->target);if(target.compare(0,8,"mapbank\\")!=0)target="mapbank\\"+target;
+        int matches=0,node=-1;for(int i=0;i<STORYBOARD_MAXNODES;++i)if(Storyboard.Nodes[i].used)
+        {auto name=PersistentSaveSlot::Lower(Storyboard.Nodes[i].level_name);if(name.compare(0,8,"mapbank\\")!=0)name="mapbank\\"+name;if(name==target){++matches;node=i;}}
+        if(matches!=1)return PersistentSlotRejected("saved map is not a unique storyboard level");
+        std::string resolved;
+        if(!PersistentLevelPathKeyFor(target.c_str(),resolved)||next->session.levels.at(next->session.level)!=resolved)return PersistentSlotRejected("saved map path mismatch");
+        const DWORD attributes=GetFileAttributesA(resolved.c_str());
+        if(attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_DIRECTORY))return PersistentSlotRejected("saved map file unavailable");
+        if(next->target.size()>=sizeof(t.game.pAdvanceWarningOfLevelFilename))return false;
+        // Use the existing load-game override (also forces a fresh map on same-level loads).
+        t.game.jumplevel_s=const_cast<char*>(next->target.c_str());
+        strcpy(t.game.pAdvanceWarningOfLevelFilename,next->target.c_str());
+        g_pendingPersistentSlot=std::move(next);g_persistentSlotPhase=1;g_persistentSlotTargetNode=node;
+        t.luaglobal.gamestatechange=slot;
+        t.game.lostthegame=0;t.game.quitflag=0;
+        t.game.gameloop=0;
+        OutputDebugStringA("PHASE5C: slot validated; fresh target load queued\n");return true;
+    }catch(...){return false;}
+}
+static bool ImportPendingPersistentSlot()
+{
+    try {
+        if(!g_pendingPersistentSlot || g_persistentSlotTargetNode<0 || g_persistentSlotTargetNode>=STORYBOARD_MAXNODES)return false;
+        auto& d=*g_pendingPersistentSlot;auto& s=d.session;std::string path;PersistentSnapshot::GuidSet defs;
+        if(d.project!=Storyboard.gamename||!IsEqualGUID(s.level,g_currentLevelGUID)||!PersistentLevelPathKey(path)||s.levels.at(s.level)!=path||!PersistentSlotDefinitions(defs)||!PersistentSaveSlot::Validate(d,defs))return false;
+        // Restore owner scope declarations before lua_init creates new bindings.
+        ClearRuntimeInventoryContainerBindings();ClearPersistentContainerOwners();
+        for(const auto& row:s.containers.Records())if(!DeclareInventoryContainerScope(row.second.name,row.second.scope))return false;
+        SetPersistentSlotHotkeys(d.hotkeys);
+        g_persistentPlayerGUID=s.player;g_persistentProjectGUID=s.project;
+        g_persistentItemRegistry=std::move(s.items);g_persistentContainerRegistry=std::move(s.containers);
+        g_persistentLevelPaths.swap(s.levels);g_persistentAuthoredOrigins.swap(s.origins);
+        // Replace, never merge, the abandoned timeline. Fresh authored
+        // candidates are constructed after import, before script Init.
+        g_renewableItemInstances.swap(d.renewables);
+        g_worldDeaths.swap(d.worldDeaths);
+        g_persistentContainerStock.swap(d.stocked);
+        g_worldDeathCandidates.clear();
+        OutputDebugStringA((std::string("N3D: imported death maps=")+std::to_string(g_worldDeaths.size())+
+            " renewable associations="+std::to_string(g_renewableItemInstances.size())+"\n").c_str());
+        g_Storyboard_Current_Level=g_persistentSlotTargetNode;
+        strcpy(g_Storyboard_Current_fpm,Storyboard.Nodes[g_Storyboard_Current_Level].level_name);
+        g_persistentSlotTimeline=true;g_persistentSlotWrittenNodes.clear();g_persistentTransitionCaptured=true;
+        OutputDebugStringA((std::string("PHASE5C: saved registry imported items=")+std::to_string(g_persistentItemRegistry.Count())+" level="+PersistentGUIDToString(g_currentLevelGUID)+"\n").c_str());return true;
+    }catch(...){return false;}
+}
+const std::string* PersistentGameSlotBody()
+{
+    return g_persistentSlotPhase==2 && g_pendingPersistentSlot?&g_pendingPersistentSlot->legacy:nullptr;
+}
+bool FinishPersistentGameSlotLoad(bool ok)
+{
+    if(g_persistentSlotPhase==0)return false;
+    ok=ok && g_persistentSlotPhase==2 && !g_persistentItemRegistry.IsIntegrityBlocked();
+    if(!ok)RejectPersistentLevel("Phase 5C saved session restore failed; exit session");
+    else OutputDebugStringA("PHASE5C: slot restore PASS\n");
+    g_pendingPersistentSlot.reset();g_persistentSlotPhase=0;g_persistentSlotTargetNode=-1;return ok;
+}
+void MarkPersistentGameSlotLevelCache(int node,bool ok)
+{
+    if(!g_persistentSlotTimeline)return;
+    if(!ok){RejectPersistentLevel("Phase 5C transition cache write failed");return;}
+    if(node>=0 && node<STORYBOARD_MAXNODES)try{g_persistentSlotWrittenNodes.insert(node);}catch(...){RejectPersistentLevel("Phase 5C transition cache tracking failed");}
+}
+
+// Explicit diagnostic only. Round trip the real current session through a
+// uniquely named OS temporary file; never touch player save slots or import it.
+bool RunPersistentSessionSnapshotQA()
+{
+    using namespace PersistentSnapshot;
+    char folder[MAX_PATH]={},file[MAX_PATH]={};
+    bool ok=false, ownsTemporaryFile=false;
+    try
+    {
+        Session captured,loaded;GuidSet defs;Bytes a,b;
+        if(CapturePersistentSessionSnapshot(captured,defs) && Encode(captured,defs,a))
+        {
+            const DWORD n=GetTempPathA(MAX_PATH,folder);
+            if(n && n<MAX_PATH && GetTempFileNameA(folder,"ggp",0,file))
+            {
+                ownsTemporaryFile=true;
+                ok=WritePersistentSnapshotFile(file,captured,defs) && ReadPersistentSnapshotFile(file,defs,loaded) &&
+                    Encode(loaded,defs,b) && a==b;
+                if(ok)
+                {
+                    size_t world=0,container=0,destroyed=0;
+                    for(const auto& row:loaded.items.Records())
+                    {
+                        const auto& item=row.second;const auto& loc=item.location;
+                        if(loc.type==ItemLocationType::World)++world;
+                        else if(loc.type==ItemLocationType::Container)++container;else ++destroyed;
+                        char msg[512];snprintf(msg,sizeof(msg),"PERSISTENT SNAPSHOT: item=%s definition=%s quantity=%d type=%u owner=%s slot=%d pose=(%.3f,%.3f,%.3f;%.3f,%.3f,%.3f)\n",
+                            PersistentGUIDToString(item.instanceGUID).c_str(),PersistentGUIDToString(item.definitionGUID).c_str(),item.quantity,
+                            static_cast<unsigned>(loc.type),PersistentGUIDToString(loc.type==ItemLocationType::World?loc.levelGUID:loc.containerGUID).c_str(),
+                            loc.slot,loc.x,loc.y,loc.z,loc.rx,loc.ry,loc.rz);
+                        OutputDebugStringA(msg);
+                    }
+                    char msg[320];snprintf(msg,sizeof(msg),"PERSISTENT SNAPSHOT: roundtrip PASS items=%zu world=%zu container=%zu destroyed=%zu containers=%zu levels=%zu origins=%zu bytes=%zu\n",
+                        loaded.items.Count(),world,container,destroyed,loaded.containers.Count(),loaded.levels.size(),loaded.origins.size(),a.size());
+                    OutputDebugStringA(msg);
+                }
+            }
+        }
+    }
+    catch(...){ok=false;}
+    if(ownsTemporaryFile && !DeleteFileA(file))OutputDebugStringA("PERSISTENT SNAPSHOT: QA temporary file cleanup failed\n");
+    if(!ok)OutputDebugStringA("PERSISTENT SNAPSHOT: roundtrip FAILED; live registries unchanged\n");
+    return ok;
+}
+
 void game_preparelevel ( void )
 {
 	// need the latest refreshed gunlist for each new level
@@ -3660,6 +4614,24 @@ void game_preparelevel ( void )
 	timestampactivity(0, t.screenprompt_s.Get());
 	decal_loadonlyactivedecals ( );
 	if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
+
+	// Record the actual loaded level boundary before script Init can spawn objects.
+    g_persistentTransitionAuthoredLimit=g.entityelementlist;
+    if(t.game.gameisexe==1 && t.game.runasmultiplayer==0)
+    {
+        // Standalone maps have different authored limits. The runtime allocator
+        // and deletion guard must not use the previous map's boundary. Preserve
+        // the editor's backup count for return from a session.
+        if(g_persistentPreviousStoredBoundary<0)g_persistentPreviousStoredBoundary=t.storedentityelementlist;
+        t.storedentityelementlist=g_persistentTransitionAuthoredLimit;
+    }
+    if(g_persistentSlotPhase==1 && !ImportPendingPersistentSlot())
+    {g_persistentSlotPhase=3;RejectPersistentLevel("Phase 5C saved target identity or definition mismatch; exit session");}
+    g_persistentRevisit=g_persistentLevelPaths.find(g_currentLevelGUID)!=g_persistentLevelPaths.end();
+    g_persistentReconcilePending=(g_persistentSlotPhase==1 || !g_bPersistentInitialLevelSetup) && g_persistentSlotPhase!=3 && t.game.gameisexe==1 && t.game.runasmultiplayer==0;
+	// Register authored physical collectibles.
+	RegisterLevelPersistentItems();
+    if(!PreparePersistentWorldDeaths())RejectPersistentLevel("N3B world lifecycle preflight failed");
 
 	// load required scripts
 	void GunInitAnimationSettings(void);
@@ -3879,8 +4851,10 @@ void game_preparelevel_finally ( void )
 	//  Final states of entities and call ALL entity script INIT functions
 	timestampactivity(0,"Entity Initiations");
 	entity_initafterphysics ( );
+    ApplyPersistentWorldDeaths();
 	if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
 	lua_launchallinitscripts ( );
+    PublishPersistentWorldDeathsToLua();
 	if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
 
 	//  Once player start known, fill veg area instantly
@@ -3923,6 +4897,15 @@ void game_stopallsounds ( void )
 
 void game_freelevel ( void )
 {
+    const bool registryHealthy = g_persistentItemRegistry.AuditIntegrity();
+    if (!registryHealthy && !g_persistentItemRegistry.IsIntegrityBlocked())
+        RejectPersistentLevel("registry audit failed at level unload");
+    char integrityMessage[192];
+    snprintf(integrityMessage, sizeof(integrityMessage),
+        "IG INTEGRITY: unload audit=%s registry=%zu\n",
+        registryHealthy ? "PASS" : "BLOCKED", g_persistentItemRegistry.Count());
+    OutputDebugStringA(integrityMessage);
+
 	// remove any bulletholes
 	bulletholes_free();
 
@@ -4009,6 +4992,7 @@ void game_freelevel ( void )
 
 		// only for standalone as test game needs entities for editor :)
 		entity_delete();
+        ClearPersistentTransitionSpawnTracking();
 		ClearAnyLightMapInternalTextures();
 
 		//PE: Delete all entitybank textures used.
@@ -4061,6 +5045,15 @@ void game_init ( void )
 
 void game_freegame ( void )
 {
+	g_bPersistentInitialLevelSetup = false; //See header for details
+	// Release persistent item state at game-session termination.
+	g_persistentItemRegistry.Clear();
+	ClearPersistentSessionIntegrity();
+	ClearRuntimeInventoryContainerBindings();
+	g_persistentContainerRegistry.Clear();
+
+	ClearPersistentContainerOwners();
+
 	// Ensure we are switched back to full res
 	t.bHiResMode = true;
 	t.bOldHiResMode = true;

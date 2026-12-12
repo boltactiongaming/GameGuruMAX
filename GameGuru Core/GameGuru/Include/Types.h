@@ -6254,6 +6254,7 @@ struct entityeleproftype
 	int texidmax;
 	cstr effect_s;
 	int iscollectable; // was usingeffect;
+	int respawnOnLevelLoad; // Authored placement policy, not collection metadata.
 	int transparency;
 	int strength;
 	int isimmobile;
@@ -6495,6 +6496,7 @@ struct entityeleproftype
 		 strength = 0;
 		 transparency = 0;
 		 iscollectable = 0; // was usingeffect = 0;
+		 respawnOnLevelLoad = 0;
 		 effect_s = "";
 		 texidmax = 0;
 		 texaltdid = 0;
@@ -6566,6 +6568,9 @@ struct entityluastatestype
 //  Entity Elements Data (entityelement array)
 struct entitytype
 {
+	// Persistent entity identity
+	GUID persistentGUID = {};
+
 	float animspeedmod;
 	int isflak;
 	int spine;

@@ -11,6 +11,11 @@
 
 #include "GGTerrain\GGTerrain.h"
 #include "GGTerrain\GGTrees.h"
+
+// Persistent GUID
+extern bool g_bPersistentInitialLevelSetup; // See M-game for details
+#include "PersistentGUID.h"
+
 using namespace GGTerrain;
 using namespace GGTrees;
 bool g_bSpecialPhysicsDebuggingMode = false;
@@ -1711,6 +1716,10 @@ void physics_player_init ( void )
 			}
 			item.slot = 0;
 			for (int n = 1; n <= 10; n++) { if (t.weaponslot[n].pref == t.weaponindex) { item.slot = n - 1; break; } }
+			// A player-start weapon has no world entity and cannot be dropped.
+			// Preserve it as legacy hotkey metadata, not a physical registry item.
+			item.persistentGUID = GUID{};
+			OutputDebugStringA("PERSISTENT INVENTORY: Starting weapon metadata (no physical entity)\n");
 			t.inventoryContainer[1].push_back(item);
 		}
 	}

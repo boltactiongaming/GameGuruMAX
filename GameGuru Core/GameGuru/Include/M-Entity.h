@@ -21,6 +21,9 @@ void entity_updatetextureandeffectfromgrideleprof ( void );
 void entity_getgunidandflakid ( void );
 void entity_loadtexturesandeffect ( void );
 void entity_saveelementsdata ( bool bForCollectionELE );
+// Writes a staged collection ELE from an independent, 1-based record array.
+bool entity_writecollectionelementsdata(const char* stagingPath,
+    std::vector<entitytype>& records);
 void entity_savebank ( void );
 void entity_savebank_ebe ( void );
 void entity_loadbank ( void );
@@ -32,6 +35,10 @@ void entity_deleteelements ( void );
 void entity_assignentityparticletodecalelement ( void );
 void entity_addentitytomap_core ( void );
 void entity_addentitytomap ( void );
+// Explicit editor reconstruction; ordinary creation never inherits a GUID.
+void entity_addentitytomap_withidentity(const GUID& identity);
+void editor_capture_entity_identity(int e);
+void editor_discard_entity_identity(void);
 void entity_deleteentityfrommap ( void );
 void entity_createundoaction (int eventtype, int te, bool bUserAction = true);
 void entity_undo ( void );

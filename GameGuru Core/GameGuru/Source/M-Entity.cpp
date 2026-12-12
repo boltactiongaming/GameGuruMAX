@@ -6,6 +6,10 @@
 
 #include "stdafx.h"
 #include "gameguru.h"
+#include "EntityIntegrityAudit.h"
+#include <stdexcept>
+#include <cmath>
+#include <memory>
 
 // OPTICK Performance
 #ifdef OPTICK_ENABLE
@@ -27,6 +31,9 @@ using namespace std;
 using namespace wiGraphics;
 using namespace wiScene;
 using namespace wiECS;
+
+#include <objbase.h>
+#pragma comment(lib, "Ole32.lib")
 
 #define MAXREADYDECALS 5
 #define MAXUNIQUEDECALS 100
@@ -55,6 +62,80 @@ extern std::vector<int> g_ObjectHighlightList;
 extern std::vector<sRubberBandType> vEntityGroupList[MAXGROUPSLISTS];
 extern cstr sEntityGroupListName[MAXGROUPSLISTS];
 extern int GetGroupIndexFromName(cstr sLookFor);
+
+// Persistent Entity Identity GUID Functions
+static bool GenerateEntityGUID(GUID& guid)
+{
+	guid = GUID{};
+
+	return SUCCEEDED(CoCreateGuid(&guid));
+}
+
+static const char* ENTITY_GUID_PREFIX = "ENTITY_GUID:";
+
+static std::string SerializeEntityGUID(const GUID& guid)
+{
+	if (IsEqualGUID(guid, GUID{}))
+		return "";
+
+	char buffer[37];
+
+	snprintf(buffer, sizeof(buffer),
+		"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+		(unsigned long)guid.Data1,
+		(unsigned int)guid.Data2,
+		(unsigned int)guid.Data3,
+		(unsigned int)guid.Data4[0],
+		(unsigned int)guid.Data4[1],
+		(unsigned int)guid.Data4[2],
+		(unsigned int)guid.Data4[3],
+		(unsigned int)guid.Data4[4],
+		(unsigned int)guid.Data4[5],
+		(unsigned int)guid.Data4[6],
+		(unsigned int)guid.Data4[7]);
+
+	return std::string(ENTITY_GUID_PREFIX) + buffer;
+}
+
+static bool DeserializeEntityGUID(
+	const char* value, GUID& guid)
+{
+	guid = GUID{};
+
+	if (!value)
+		return false;
+
+	const size_t prefixLength = strlen(ENTITY_GUID_PREFIX);
+
+	if (strncmp(value, ENTITY_GUID_PREFIX, prefixLength) != 0)
+		return false;
+
+	const char* text = value + prefixLength;
+
+	if (strlen(text) != 36)
+		return false;
+
+	wchar_t buffer[39] = {};
+
+	buffer[0] = L'{';
+
+	for (int i = 0; i < 36; i++)
+		buffer[i + 1] = (wchar_t)text[i];
+
+	buffer[37] = L'}';
+
+	GUID parsed = {};
+
+	if (FAILED(CLSIDFromString(buffer, &parsed)))
+		return false;
+
+	if (IsEqualGUID(parsed, GUID{}))
+		return false;
+
+	guid = parsed;
+
+	return true;
+}
 
 // 
 //  ENTITY COMMON CODE (not game specific)
@@ -4075,6 +4156,8 @@ void entity_fillgrideleproffromprofile ( void )
 	t.grideleprof.lives=t.entityprofile[t.entid].lives;
 	t.grideleprof.isimmobile = t.entityprofile[t.entid].isimmobile;
 	t.grideleprof.iscollectable = t.entityprofile[t.entid].iscollectable;
+	// Fresh placements default OFF; copies and undo retain their instance profile.
+	t.grideleprof.respawnOnLevelLoad = 0;
 	t.grideleprof.lodmodifier=t.entityprofile[t.entid].lodmodifier;
 	t.grideleprof.isocluder=t.entityprofile[t.entid].isocluder;
 	t.grideleprof.isocludee=t.entityprofile[t.entid].isocludee;
@@ -4844,6 +4927,756 @@ LPSTR c_ReadStringIncl0xAOLD(int f)
 
 int g_iAddEntityElementsMode = 0;
 
+// IG-C2: collection titles are the legacy definition key. Asset banks are level-local.
+static int CollectionDefinitionForTemplate(const char* name)
+{
+    if (!name || !*name) return -1;
+    int found = -1;
+    for (int n = 0; n < (int)g_collectionList.size(); ++n)
+    {
+        auto& item = g_collectionList[n];
+        if (item.collectionFields.size() < 2) continue;
+        if (stricmp(item.collectionFields[0].Get(), name) != 0) continue;
+        if (found != -1) return -1; // ambiguous title: never guess
+        found = n;
+    }
+    return found;
+}
+
+static bool CollectionEntityMatches(int e, int bank, const char* name)
+{
+    return e > 0 && e <= g.entityelementlist && e < t.entityelement.size() &&
+        bank > 0 && t.entityelement[e].maintype != 0 &&
+        t.entityelement[e].bankindex == bank &&
+        stricmp(t.entityelement[e].eleprof.name_s.Get(), name) == 0;
+}
+
+
+// IG-C3d2: one versioned record schema, two readers. The memory reader never
+// changes the map loader's file cursor, string ring, or scratch globals.
+class EntityELERecordReader
+{
+    const std::vector<unsigned char>* bytes;
+    size_t pos = 0;
+    std::string text;
+    void Read(void* dst, size_t count)
+    {
+        if (count > bytes->size() - pos) throw std::runtime_error("short committed ELE record");
+        memcpy(dst, bytes->data() + pos, count); pos += count;
+    }
+    LPSTR ReadText(bool allowLF)
+    {
+        const size_t start = pos;
+        while (pos < bytes->size() && (*bytes)[pos] != 13)
+        {
+            unsigned char ch = (*bytes)[pos++];
+            if (ch < 32 && ch != 9 && !(allowLF && ch == 10))
+                throw std::runtime_error("invalid committed ELE string");
+            if (pos - start > 1024 * 1024) throw std::runtime_error("oversized committed ELE string");
+        }
+        if (bytes->size() - pos < 2 || (*bytes)[pos+1] != 10)
+            throw std::runtime_error("unterminated committed ELE string");
+        text.assign(reinterpret_cast<const char*>(bytes->data()+start), pos-start);
+        pos += 2;
+        return const_cast<char*>(text.c_str());
+    }
+public:
+    explicit EntityELERecordReader(const std::vector<unsigned char>* data = nullptr) : bytes(data) {}
+    int Long() { if (!bytes) return c_ReadLong(1); int v; Read(&v,4); return v; }
+    float Float() { if (!bytes) return c_ReadFloat(1); float v; Read(&v,4); return v; }
+    LPSTR String() { return bytes ? ReadText(false) : c_ReadString(1); }
+    LPSTR StringIncl0xA() { return bytes ? ReadText(true) : c_ReadStringIncl0xA(1); }
+    bool Complete() const { return bytes && pos == bytes->size(); }
+};
+
+static void ReadEntityELERecord(EntityELERecordReader& reader, entitytype& record,
+    int version, int addMode, bool& bFirstTimeOnlyToGrabGroupDataOops,
+    decltype(t.a)& a, decltype(t.a_f)& a_f, cstr& a_s, decltype(t.dw)& dw,
+    int forcedBank = 0)
+{
+	// Always reset this placement-only property, including reused slots and legacy ELE.
+	record.eleprof.respawnOnLevelLoad = 0;
+	//  actual file data
+	if (  version >= 101 ) 
+	{
+		//  Version 1.01
+		a = reader.Long(); record.maintype=a;
+		a = reader.Long(); record.bankindex=a;
+		a = reader.Long(); record.staticflag=a;
+		a_f = reader.Float(); record.x=a_f;
+		a_f = reader.Float(); record.y=a_f;
+		a_f = reader.Float(); record.z=a_f;
+		a_f = reader.Float(); record.rx=a_f;
+		a_f = reader.Float(); record.ry=a_f;
+		a_f = reader.Float(); record.rz=a_f;
+		a_s = reader.String(); record.eleprof.name_s=a_s;
+        // Resolve the template's asset before material defaults or profile access.
+        // A saved collection bank number belongs to the level that wrote it.
+        if (forcedBank > 0) record.bankindex = forcedBank;
+        else if (addMode == 1 && record.maintype != 0 &&
+            record.bankindex > 0)
+        {
+            int row = CollectionDefinitionForTemplate(record.eleprof.name_s.Get());
+            int bank = row >= 0 ? g_collectionList[row].iEntityID : 0;
+            if (bank > 0 && bank <= g.entidmaster && bank < t.entityprofile.size())
+                record.bankindex = bank;
+            else
+            {
+                record.bankindex = 0;
+                OutputDebugStringA("IG COLLECTION: unresolved template title or asset\n");
+            }
+        }
+
+		a_s = reader.String(); // record.eleprof.aiinit_s=a_s; //PE: Not used anymore.
+		a_s = reader.String();
+		if (strnicmp (a_s.Get(), "default.lua", 11) == NULL)
+		{
+			record.eleprof.aimain_s = "no_behavior_selected.lua";
+		}
+		else
+		{
+			if (strlen(a_s.Get()) < 4)
+			{
+				record.eleprof.aimain_s = "no_behavior_selected.lua";
+			}
+			else
+			{
+				record.eleprof.aimain_s = a_s;
+			}
+		}
+		a_s = reader.String(); // record.eleprof.aidestroy_s=a_s;  //PE: Not used anymore.
+		a = reader.Long(); record.eleprof.isobjective=a;
+		a_s = reader.String(); record.eleprof.usekey_s=a_s;
+		a_s = reader.String(); record.eleprof.ifused_s=a_s;
+		a_s = reader.String(); //record.eleprof.ifusednear_s=a_s;
+		a = reader.Long(); record.eleprof.uniqueelement=a;
+		a_s = reader.String(); record.eleprof.texd_s=a_s;
+		a_s = reader.String(); record.eleprof.texaltd_s=a_s;
+		a_s = reader.String(); record.eleprof.effect_s=a_s;
+		a = reader.Long(); record.eleprof.transparency=a;
+		a = reader.Long(); record.editorfixed=a;
+		a_s = reader.String(); record.eleprof.soundset_s=a_s;
+		a_s = reader.String(); record.eleprof.soundset1_s=a_s;
+		a = reader.Long(); record.eleprof.spawnmax=a;
+		a = reader.Long(); record.eleprof.spawndelay=a;
+		a = reader.Long(); record.eleprof.spawnqty=a;
+		a = reader.Long(); record.eleprof.hurtfall=a;
+		a = reader.Long(); record.eleprof.castshadow=a;
+		a = reader.Long(); record.eleprof.reducetexture=a;
+		a = reader.Long(); record.eleprof.speed=a;
+		a_s = reader.String(); // record.eleprof.aishoot_s=a_s;  //PE: Not used anymore.
+		a_s = reader.String(); record.eleprof.hasweapon_s=a_s;
+		a = reader.Long(); record.eleprof.lives=a;
+		a = reader.Long(); record.spawn.max=a;
+		a = reader.Long(); record.spawn.delay=a;
+		a = reader.Long(); record.spawn.qty=a;
+		a_f = reader.Float(); record.eleprof.scale=a_f;
+		a_f = reader.Float(); record.eleprof.coneheight=a_f;
+		a_f = reader.Float(); record.eleprof.coneangle=a_f;
+		a = reader.Long(); record.eleprof.strength=a;
+		a = reader.Long(); record.eleprof.isimmobile=a;
+		a = reader.Long(); record.eleprof.cantakeweapon=a;
+		a = reader.Long(); record.eleprof.quantity=a;
+		a = reader.Long(); record.eleprof.markerindex=a;
+		a = reader.Long(); dw=a ; dw=dw+0xFF000000 ; record.eleprof.light.color=dw;
+		a = reader.Long(); record.eleprof.light.range=a;
+		a = reader.Long(); record.eleprof.trigger.stylecolor=a;
+		a = reader.Long(); record.eleprof.trigger.waypointzoneindex=a;
+		a_s = reader.String(); // record.eleprof.basedecal_s=a_s;  //PE: Not used anymore.
+	}
+	if (  version >= 102 ) 
+	{
+		//  Version 1.02
+		a = reader.Long(); record.eleprof.rateoffire=a;
+		a = reader.Long(); record.eleprof.damage=a;
+		a = reader.Long(); record.eleprof.accuracy=a;
+		a = reader.Long(); record.eleprof.reloadqty=a;
+		a = reader.Long(); record.eleprof.fireiterations=a;
+		a = reader.Long(); record.eleprof.lifespan=a;
+		a_f = reader.Float(); record.eleprof.throwspeed=a_f;
+		a_f = reader.Float(); record.eleprof.throwangle=a_f;
+		a = reader.Long(); record.eleprof.bounceqty=a;
+		a = reader.Long(); record.eleprof.explodeonhit=a;
+		a = reader.Long(); record.eleprof.weaponisammo=a;
+		a = reader.Long(); record.eleprof.spawnupto=a;
+		a = reader.Long(); record.eleprof.spawnafterdelay=a;
+		a = reader.Long(); record.eleprof.spawnwhendead=a;
+		a = reader.Long(); record.eleprof.perentityflags =a;
+		a = reader.Long(); record.eleprof.perentityflags =a;
+		a = reader.Long(); record.eleprof.perentityflags =a;
+		a = reader.Long(); record.eleprof.perentityflags =a;
+		a = reader.Long(); record.eleprof.perentityflags =a;
+		a = reader.Long(); record.eleprof.perentityflags =a;
+	}
+	if (  version >= 103 ) 
+	{
+		//  Version 1.03 - V1 draft physics
+		a = reader.Long(); record.eleprof.physics=a;
+		a = reader.Long(); record.eleprof.phyweight=a;
+		a = reader.Long(); record.eleprof.phyfriction=a;
+		a = reader.Long(); record.eleprof.phyforcedamage=a;
+		a = reader.Long(); record.eleprof.rotatethrow=a;
+		a = reader.Long(); record.eleprof.explodable=a;
+		a = reader.Long(); record.eleprof.explodedamage=a;
+		a = reader.Long(); //record.eleprof.phydw4=a;
+		a = reader.Long(); //record.eleprof.phydw5=a;
+	}
+	if (  version >= 104 ) 
+	{
+		//  Version 1.04 - BETA4 extra field
+		a = reader.Long(); record.eleprof.phyalways=a;
+	}
+	if (  version >= 105 ) 
+	{
+		//  Version 1.05 - BETA8 extra fields
+		a = reader.Long(); record.eleprof.spawndelayrandom=a;
+		a = reader.Long(); record.eleprof.spawnqtyrandom=a;
+		a = reader.Long(); record.eleprof.spawnvel=a;
+		a = reader.Long(); record.eleprof.spawnvelrandom=a;
+		a = reader.Long(); record.eleprof.spawnangle=a;
+		a = reader.Long(); record.eleprof.spawnanglerandom=a;
+	}
+	if (  version >= 106 ) 
+	{
+		//  Version 1.06 - BETA10 extra fields
+		a = reader.Long(); record.eleprof.spawnatstart=a;
+		a = reader.Long(); record.eleprof.spawnlife=a;
+	}
+	if (  version >= 107 ) 
+	{
+		//  FPSCV104RC8 - forgot to save infinilight index (dynamic lights in final build never worked)
+		a = reader.Long(); record.eleprof.light.index=a;
+	}
+	if (  version >= 199 ) 
+	{
+		//  X10 EXTRAS - Ignored in X9
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+	}
+	if (  version >= 200 ) 
+	{
+		//  X10 EXTRAS 190707 - Ignored in X9
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+		a = reader.Long();
+	}
+	if (  version >= 217 ) 
+	{
+		//  FPGC - 300710 - save new entity element data
+		a = reader.Long(); record.eleprof.particleoverride=a;
+		a = reader.Long(); record.eleprof.particle.offsety=a;
+		a = reader.Long(); record.eleprof.particle.scale=a;
+		a = reader.Long(); record.eleprof.particle.randomstartx=a;
+		a = reader.Long(); record.eleprof.particle.randomstarty=a;
+		a = reader.Long(); record.eleprof.particle.randomstartz=a;
+		a = reader.Long(); record.eleprof.particle.linearmotionx=a;
+		a = reader.Long(); record.eleprof.particle.linearmotiony=a;
+		a = reader.Long(); record.eleprof.particle.linearmotionz=a;
+		a = reader.Long(); record.eleprof.particle.randommotionx=a;
+		a = reader.Long(); record.eleprof.particle.randommotiony=a;
+		a = reader.Long(); record.eleprof.particle.randommotionz=a;
+		a = reader.Long(); record.eleprof.particle.mirrormode=a;
+		a = reader.Long(); record.eleprof.particle.camerazshift=a;
+		a = reader.Long(); record.eleprof.particle.scaleonlyx=a;
+		a = reader.Long(); record.eleprof.particle.lifeincrement=a;
+		a = reader.Long(); record.eleprof.particle.alphaintensity=a;
+	}
+	if (  version >= 218 ) 
+	{
+		//  V118 - 060810 - knxrb - Decal animation setting (Added animation choice setting).
+		a = reader.Long(); record.eleprof.particle.animated=a;
+	}
+	if (  version >= 301 ) 
+	{
+		//  Reloaded ALPHA 1.0045
+		a_s = reader.String(); //record.eleprof.aiinitname_s=a_s; //PE: Not used anymore.
+		a_s = reader.String(); record.eleprof.aimainname_s=a_s;
+		a_s = reader.String(); //record.eleprof.aidestroyname_s=a_s;
+		a_s = reader.String(); //record.eleprof.aishootname_s=a_s;
+	}
+	if (  version >= 302 ) 
+	{
+		//  Reloaded BETA 1.005
+	}
+	if (  version >= 303 ) 
+	{
+		//  Reloaded BETA 1.007
+		a = reader.Long(); record.eleprof.animspeed=a;
+	}
+	if (  version >= 304 ) 
+	{
+		//  Reloaded BETA 1.007-200514
+		a_f = reader.Float(); record.eleprof.conerange=a_f;
+	}
+	if (  version >= 305 ) 
+	{
+		//  Reloaded BETA 1.0085
+		a_f = reader.Float(); 
+		if ( a_f > 1e8 ) a_f = 0;
+		record.scalex=a_f;
+		a_f = reader.Float(); 
+		if ( a_f > 1e8 ) a_f = 0;
+		record.scaley=a_f;
+		a_f = reader.Float(); 
+		if ( a_f > 1e8 ) a_f = 0;
+		record.scalez=a_f;
+		a = reader.Long(); record.eleprof.range=a;
+		a = reader.Long(); record.eleprof.dropoff=a;
+	}
+	if (  version >= 306 ) 
+	{
+		//  GameGuru 1.00.010
+		a = reader.Long(); record.eleprof.isviolent=a;
+	}
+	if (  version >= 307 ) 
+	{
+		//  GameGuru 1.00.020
+		a = reader.Long(); record.eleprof.explodeheight =a;
+	}
+	if (  version >= 308 ) 
+	{
+		//  GameGuru 1.01.001
+		a = reader.Long(); record.eleprof.usespotlighting=a;
+	}
+	if (  version >= 309 ) 
+	{
+		//  GameGuru 1.01.002
+		a = reader.Long(); record.eleprof.lodmodifier=a;
+	}
+	if (  version >= 310 ) 
+	{
+		//  GameGuru 1.133
+		a = reader.Long(); record.eleprof.isocluder=a;
+		a = reader.Long(); record.eleprof.isocludee=a;
+		a = reader.Long(); record.eleprof.colondeath=a;
+		a = reader.Long(); record.eleprof.parententityindex=a;
+		a = reader.Long(); record.eleprof.parentlimbindex=a;
+		a_s = reader.String(); record.eleprof.soundset2_s=a_s;
+		a_s = reader.String(); record.eleprof.soundset3_s=a_s;
+		a_s = reader.StringIncl0xA(); record.eleprof.soundset4_s=a_s;
+	}
+	if (  version >= 311 ) 
+	{
+		//  GameGuru 1.133B
+		a_f = reader.Float(); record.eleprof.lootpercentage = a_f; // was specularperc
+	}
+	if (  version >= 312 ) 
+	{
+		//  GameGuru 1.14 EBE
+		a = reader.Long(); record.iHasParentIndex = a;
+	}
+	if (  version >= 313 ) 
+	{
+		// VRQ V3
+		a_s = reader.String(); record.eleprof.voiceset_s=a_s;
+		a = reader.Long(); record.eleprof.voicerate = a;
+	}
+	if (version >= 314)
+	{
+		//PE: we need to copy t.entityprofile[t.ttentid].WEMaterial before customizing.
+		int tmaster = record.bankindex;
+		if (tmaster < t.entityprofile.size())
+		{
+			record.eleprof.WEMaterial = t.entityprofile[tmaster].WEMaterial;
+		}
+
+		a = reader.Long(); record.eleprof.bCustomWickedMaterialActive = a;
+		a = reader.Long(); record.eleprof.WEMaterial.MaterialActive = a;
+		a = reader.Long(); record.eleprof.WEMaterial.bCastShadows[0] = a;
+		a = reader.Long(); record.eleprof.WEMaterial.bDoubleSided[0] = a;
+		a = reader.Long(); record.eleprof.WEMaterial.bPlanerReflection[0] = a;
+		a = reader.Long(); record.eleprof.WEMaterial.bTransparency[0] = a;
+
+		unsigned long ulValue = 0;
+		a_s = reader.String();
+		sscanf(a_s.Get(), "%lu", &ulValue);
+		record.eleprof.WEMaterial.dwBaseColor[0] = ulValue;
+
+		a_s = reader.String();
+		sscanf(a_s.Get(), "%lu", &ulValue);
+		record.eleprof.WEMaterial.dwEmmisiveColor[0] = ulValue;
+
+		a_f = reader.Float(); record.eleprof.WEMaterial.fReflectance[0] = a_f;
+
+		// LB: in previous builds, only one mesh material details where stored, we can retain this for single material objects in slot 0
+		a = reader.Long();
+		int iFrameAndWEMaterialSlotIndex = 0;
+		a_s = reader.String(); record.eleprof.WEMaterial.baseColorMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+		a_s = reader.String(); record.eleprof.WEMaterial.normalMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+		a_s = reader.String(); record.eleprof.WEMaterial.surfaceMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+		a_s = reader.String(); record.eleprof.WEMaterial.displacementMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+		a_s = reader.String(); record.eleprof.WEMaterial.emissiveMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+		a_s = reader.String();
+		#ifndef DISABLEOCCLUSIONMAP
+		record.eleprof.WEMaterial.occlusionMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+		#endif
+		a_f = reader.Float(); record.eleprof.WEMaterial.fNormal[iFrameAndWEMaterialSlotIndex] = a_f;
+		a_f = reader.Float(); record.eleprof.WEMaterial.fRoughness[iFrameAndWEMaterialSlotIndex] = a_f;
+		a_f = reader.Float(); record.eleprof.WEMaterial.fMetallness[iFrameAndWEMaterialSlotIndex] = a_f;
+		a_f = reader.Float(); record.eleprof.WEMaterial.fEmissive[iFrameAndWEMaterialSlotIndex] = a_f;
+		a_f = reader.Float(); record.eleprof.WEMaterial.fAlphaRef[iFrameAndWEMaterialSlotIndex] = a_f;
+	}
+	if (version >= 315)
+	{
+		a = reader.Long(); record.eleprof.light.fLightHasProbe = a;
+	}
+	if (version >= 316)
+	{
+		a = reader.Long(); record.eleprof.iObjectLinkID = a;
+		a = reader.Long(); record.eleprof.iCharAlliance = a;
+		a = reader.Long(); record.eleprof.iCharFaction = a;
+		a = reader.Long(); record.eleprof.iObjectReserved1 = a;
+		a = reader.Long(); record.eleprof.iObjectReserved2 = a;
+		a = reader.Long(); record.eleprof.iObjectReserved3 = a;
+		a = reader.Long(); record.eleprof.iCharPatrolMode = a;
+		a = reader.Float(); record.eleprof.fCharRange[0] = a;
+		a = reader.Float(); record.eleprof.fCharRange[1] = a;
+		for (int i = 0;i < 10;i++)
+		{
+			a = reader.Float(); record.eleprof.fObjectDataReserved[i] = a;
+			a = reader.Long(); record.eleprof.iObjectRelationships[i] = a;
+			a = reader.Long(); record.eleprof.iObjectRelationshipsType[i] = a;
+			a = reader.Long(); record.eleprof.iObjectRelationshipsData[i] = a;
+		}
+	}
+	if (version >= 317)
+	{
+		for (int i = 1; i < MAXMESHMATERIALS; i++)
+		{
+			a = reader.Long(); record.eleprof.WEMaterial.bCastShadows[i] = a;
+			a = reader.Long(); record.eleprof.WEMaterial.bDoubleSided[i] = a;
+			a = reader.Long(); record.eleprof.WEMaterial.bPlanerReflection[i] = a;
+			a = reader.Long(); record.eleprof.WEMaterial.bTransparency[i] = a;
+
+			unsigned long ulValue = 0;
+			a_s = reader.String();
+			sscanf(a_s.Get(), "%lu", &ulValue);
+			record.eleprof.WEMaterial.dwBaseColor[i] = ulValue;
+
+			a_s = reader.String();
+			sscanf(a_s.Get(), "%lu", &ulValue);
+			record.eleprof.WEMaterial.dwEmmisiveColor[i] = ulValue;
+
+			a_f = reader.Float(); record.eleprof.WEMaterial.fReflectance[i] = a_f;
+
+			int iFrameAndWEMaterialSlotIndex = i;
+			a_s = reader.String(); record.eleprof.WEMaterial.baseColorMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+			a_s = reader.String(); record.eleprof.WEMaterial.normalMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+			a_s = reader.String(); record.eleprof.WEMaterial.surfaceMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+			a_s = reader.String(); record.eleprof.WEMaterial.displacementMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+			a_s = reader.String(); record.eleprof.WEMaterial.emissiveMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+			a_s = reader.String();
+			#ifndef DISABLEOCCLUSIONMAP
+			record.eleprof.WEMaterial.occlusionMapName[iFrameAndWEMaterialSlotIndex] = a_s;
+			#endif
+			a_f = reader.Float(); record.eleprof.WEMaterial.fNormal[iFrameAndWEMaterialSlotIndex] = a_f;
+			a_f = reader.Float(); record.eleprof.WEMaterial.fRoughness[iFrameAndWEMaterialSlotIndex] = a_f;
+			a_f = reader.Float(); record.eleprof.WEMaterial.fMetallness[iFrameAndWEMaterialSlotIndex] = a_f;
+			a_f = reader.Float(); record.eleprof.WEMaterial.fEmissive[iFrameAndWEMaterialSlotIndex] = a_f;
+			a_f = reader.Float(); record.eleprof.WEMaterial.fAlphaRef[iFrameAndWEMaterialSlotIndex] = a_f;
+		}
+	}
+	if (version >= 318)
+	{
+		a = reader.Float(); record.eleprof.WEMaterial.fRenderOrderBias[0] = a;
+		for (int i = 1; i < MAXMESHMATERIALS; i++)
+		{
+			a = reader.Float(); record.eleprof.WEMaterial.fRenderOrderBias[i] = a;
+		}
+	}
+	if (version >= 319)
+	{
+		//PE: The same group data is stored under ALL t.e and get reset each time.
+		//PE: So level with 1000 objects , WILL setup groups and load ALL group images 1000 times ?
+		//PE: We cant change old level now, so use this hack.
+		//PE: Also this was leaking mem , not sure where. anyway this hack fix it. New maps will only save it under t.e == 1
+		extern int g_iUniqueGroupID;
+		a = reader.Long(); 
+		if (a > 0 && addMode != 1) g_iUniqueGroupID = a; // strange bug that resets this a to zero, the writer dumped in zeros!!
+		int iNumberOfGroups = 0;
+		a = reader.Long(); iNumberOfGroups = a;
+        if (forcedBank && (a < 0 || a > MAXGROUPSLISTS)) throw std::runtime_error("invalid group count");
+		for (int gi = 0; gi < iNumberOfGroups; gi++)
+		{
+			if (bFirstTimeOnlyToGrabGroupDataOops == true) vEntityGroupList[gi].clear();
+			int iItemsInThisGroup = 0;
+			a = reader.Long(); iItemsInThisGroup = a;
+            if (forcedBank && (a < 0 || a > 1000000)) throw std::runtime_error("invalid group item count");
+			for (int i = 0; i < iItemsInThisGroup; i++)
+			{
+				sRubberBandType item;
+				a = reader.Long(); item.iGroupID = a;
+				a = reader.Long(); item.iParentGroupID = a;
+				a = reader.Long(); item.e = a;
+				a = reader.Float(); item.x = a;
+				a = reader.Float(); item.y = a;
+				a = reader.Float(); item.z = a;
+				a = reader.Float(); item.quatAngle.x = a;
+				a = reader.Float(); item.quatAngle.y = a;
+				a = reader.Float(); item.quatAngle.z = a;
+				a = reader.Float(); item.quatAngle.w = a;
+				if (bFirstTimeOnlyToGrabGroupDataOops == true) vEntityGroupList[gi].push_back(item);
+			}
+		}
+		// and load in group thumb images, and load them into the iEntityGroupListImage image list (so can see them in groups tab)
+		extern int iEntityGroupListImage[MAXGROUPSLISTS];
+		for (int gi = 0; gi < iNumberOfGroups; gi++)
+		{
+			if (bFirstTimeOnlyToGrabGroupDataOops==true) iEntityGroupListImage[gi] = 0;
+			a = reader.Long(); int iHasImage = a;
+			if (iHasImage == 1 && bFirstTimeOnlyToGrabGroupDataOops == true)
+			{
+				char pGroupImgFilename[MAX_PATH];
+				sprintf(pGroupImgFilename, "%sgroupimg%d.png", g.mysystem.levelBankTestMap_s.Get(), gi);
+				if (FileExist(pGroupImgFilename) == 1)
+				{
+					//Find free image id.
+					int iImageID = 0;
+					for (int i = 0; i < MAXGROUPSLISTS; i++)
+					{
+						bool bAlreadyUsed = false;
+						int iNewImageID = (110000 + 9000) + i;// (g.perentitypromptimageoffset + 9000) + i;
+						for (int l = MAXGROUPSLISTS; l > 0; l--)
+						{
+							if (iEntityGroupListImage[l] == iNewImageID)
+							{
+								bAlreadyUsed = true;
+								break;
+							}
+						}
+						if (!bAlreadyUsed)
+						{
+							iImageID = iNewImageID;
+							break;
+						}
+					}
+					if (iImageID != 0)
+					{
+						image_setlegacyimageloading(true);
+						LoadImage(pGroupImgFilename, iImageID);
+						image_setlegacyimageloading(false);
+						iEntityGroupListImage[gi] = iImageID;
+					}
+				}
+			}
+		}
+
+		// subsequent entities will just read the data but do nothing with vEntityGroupList!
+		bFirstTimeOnlyToGrabGroupDataOops = false;
+	}
+
+	if (version >= 320)
+	{
+		a = reader.Long(); record.eleprof.newparticle.bParticle_Preview = a;
+		a = reader.Long(); record.eleprof.newparticle.bParticle_Show_At_Start = a;
+		a = reader.Long(); record.eleprof.newparticle.bParticle_Looping_Animation = a;
+		a = reader.Long(); record.eleprof.newparticle.bParticle_Full_Screen = a;
+		a_f = reader.Float(); record.eleprof.newparticle.fParticle_Fullscreen_Duration = a_f;
+		a_f = reader.Float(); record.eleprof.newparticle.fParticle_Fullscreen_Fadein = a_f;
+		a_f = reader.Float(); record.eleprof.newparticle.fParticle_Fullscreen_Fadeout = a_f;
+		a_s = reader.String(); record.eleprof.newparticle.Particle_Fullscreen_Transition = a_s;
+		a_f = reader.Float(); record.eleprof.newparticle.fParticle_Speed = a_f;
+		a_f = reader.Float(); record.eleprof.newparticle.fParticle_Opacity = a_f;
+	}
+	if (version >= 321)
+	{
+		a_s = reader.String(); record.eleprof.newparticle.emittername= a_s;
+	}
+	if (version >= 322)
+	{
+		a_f = reader.Float(); record.fDecalSpeed = a_f;
+		a_f = reader.Float(); record.fDecalOpacity = a_f;
+	}
+	if (version >= 323)
+	{
+		a = reader.Long(); record.eleprof.iOverrideCollisionMode = a;
+	}
+	if (version >= 324)
+	{
+		a_f = reader.Float(); record.eleprof.weapondamagemultiplier = a_f;
+		a_f = reader.Float(); record.eleprof.meleedamagemultiplier = a_f;
+	}
+	if (version >= 325)
+	{
+		a = reader.Long(); record.eleprof.iAffectedByGravity = a;
+		a = reader.Long(); record.eleprof.iMoveSpeed = a;
+		a = reader.Long(); record.eleprof.iTurnSpeed = a;
+	}
+
+	if (version >= 326)
+	{
+		a = reader.Long(); record.eleprof.light.offsetup =a; //Store spot radius.
+	}
+	if (version >= 327)
+	{
+		a_s = reader.String(); record.eleprof.soundset5_s = a_s;
+		a_s = reader.String(); record.eleprof.soundset6_s = a_s;
+	}
+	if (version >= 328)
+	{
+		a = reader.Long(); record.eleprof.iUseSoundVariants = a;
+	}
+	if (version >= 329)
+	{
+		a = reader.Long(); record.quatmode = a;
+		a_f = reader.Float(); record.quatx = a_f;
+		a_f = reader.Float(); record.quaty = a_f;
+		a_f = reader.Float(); record.quatz = a_f;
+		a_f = reader.Float(); record.quatw = a_f;
+	}
+	if (version >= 330)
+	{
+		a = reader.Long(); record.eleprof.bAutoFlatten = a;
+	}
+	if (version >= 331)
+	{
+		a_s = reader.String(); record.eleprof.overrideanimset_s = a_s;
+	}
+	if (version >= 332)
+	{
+		a = reader.Long(); record.eleprof.iscollectable = a;
+	}
+	if (version >= 333)
+	{
+		a = reader.Long(); record.eleprof.iSwimSpeed = a;
+	}
+	if (version >= 334)
+	{
+		extern cstr sEntityGroupListName[MAXGROUPSLISTS];
+		int iNumberOfGroups = reader.Long();
+        if (forcedBank && (iNumberOfGroups < 0 || iNumberOfGroups > MAXGROUPSLISTS)) throw std::runtime_error("invalid group name count");
+		for (int gi = 0; gi < iNumberOfGroups; gi++)
+		{
+			a_s = reader.String();
+			if (addMode != 1) sEntityGroupListName[gi] = a_s;
+		}
+	}
+	if (version >= 335)
+	{
+		a = reader.Long(); record.creationOfGroupID = a;
+	}
+	if (version >= 336)
+	{
+		a = reader.Long(); record.eleprof.light.fLightHasProbeX = a;
+		a = reader.Long(); record.eleprof.light.fLightHasProbeY = a;
+		a = reader.Long(); record.eleprof.light.fLightHasProbeZ = a;
+	}
+	if (version >= 337)
+	{
+		a = reader.Long(); record.iCanGoUnderwater = a;
+	}
+	if (version >= 338)
+	{
+		a = reader.Long(); record.eleprof.clipcapacity = a;
+		a = reader.Long(); record.eleprof.weaponpropres1 = a;
+		a = reader.Long(); record.eleprof.weaponpropres2 = a;
+	}
+	if (version >= 339)
+	{
+		a = reader.Long(); record.eleprof.WEMaterial.customShaderID = a;
+		a = a_f = reader.Float(); record.eleprof.WEMaterial.customShaderParam1 = a_f;
+		a = a_f = reader.Float(); record.eleprof.WEMaterial.customShaderParam2 = a_f;
+		a = a_f = reader.Float(); record.eleprof.WEMaterial.customShaderParam3 = a_f;
+		a = a_f = reader.Float(); record.eleprof.WEMaterial.customShaderParam4 = a_f;
+		a = a_f = reader.Float(); record.eleprof.WEMaterial.customShaderParam5 = a_f;
+		a = a_f = reader.Float(); record.eleprof.WEMaterial.customShaderParam6 = a_f;
+		a = a_f = reader.Float(); record.eleprof.WEMaterial.customShaderParam7 = a_f;
+		a_s = reader.String(); record.eleprof.explodable_decalname = a_s;
+	}
+	if (version >= 340)
+	{
+		//PE: For next version add: used_old_particle_effect. bindtoMeshID.
+		a_s = reader.String(); record.eleprof.WEMaterial.WPEffect = a_s;
+		//PE: Add some fillers we can use later.
+		float fFiller;
+		int iFiller;
+		cstr sFiller;
+		
+		a = a_f = reader.Float(); record.eleprof.light.fProbeBrightness = a_f;
+
+		a = reader.Long(); record.iAllowBuletHole = a;
+		a = reader.Long(); record.eleprof.iMaterialSoundIndex = a;
+		
+		a = a_f = reader.Float(); fFiller = a_f;
+		a = a_f = reader.Float(); fFiller = a_f;
+		a = reader.Long();
+		record.eleprof.systemwide_lua = a;
+		if (record.eleprof.systemwide_lua > 1)
+			record.eleprof.systemwide_lua = 0;
+		a = reader.Long(); record.eleprof.isobjective_alwaysactive = a;
+		a = reader.Long(); record.eleprof.isProjectGlobal = a;
+
+		// Persistent entity identity (first reserved v340 string).
+		a_s = reader.String();
+
+		if (addMode == 0)
+		{
+			if (!DeserializeEntityGUID(
+				a_s.Get(),
+				record.persistentGUID))
+			{
+				if (strlen(a_s.Get()) > 0)
+				{
+					OutputDebugStringA(
+						"ELE: Unrecognized or invalid GUID field\n");
+				}
+			}
+		}
+
+		// Second reserved v340 string: authored respawn policy.
+		// Collection templates never own a placement policy; group imports do.
+		a_s = reader.String();
+		if (addMode != 1 && strcmp(a_s.Get(), "RESPAWN_ON_LEVEL_LOAD:1") == 0)
+			record.eleprof.respawnOnLevelLoad = 1;
+		// Remaining reserved field.
+		a_s = reader.String(); sFiller = a_s;
+	}
+	if (version >= 341)
+	{
+		a = reader.Long(); record.eleprof.bUseFPESettings = a;
+	}
+	if (version >= 342)
+	{
+		a_s = reader.String(); record.eleprof.soundset4a_s = a_s;
+	}
+
+}
+
+bool entity_decode_committed_collection_record(const std::vector<unsigned char>& bytes,
+    int bank, entitytype& result)
+{
+    if (bytes.empty() || bank <= 0 || bank > g.entidmaster || bank >= t.entityprofile.size()) return false;
+    try
+    {
+        EntityELERecordReader reader(&bytes);
+        bool groups = false;
+        decltype(t.a) a = 0; decltype(t.a_f) a_f = 0;
+        cstr a_s; decltype(t.dw) dw = 0;
+        result = entitytype{};
+        ReadEntityELERecord(reader, result, 342, 1, groups, a, a_f, a_s, dw, bank);
+        return reader.Complete() && result.maintype > 0 && result.bankindex == bank;
+    }
+    catch (...) { return false; }
+}
+
 void c_entity_loadelementsdata ( void )
 {
 	// Free any old elements
@@ -4884,7 +5717,7 @@ void c_entity_loadelementsdata ( void )
 		{
 			if (iElementsInFile > 0)//g.entityelementlist>0 )
 			{
-				bool bFirstTimeOnlyToGrabGroupDataOops = true;
+				bool bFirstTimeOnlyToGrabGroupDataOops = (g_iAddEntityElementsMode != 1);
 				if (g_iAddEntityElementsMode == 0)
 				{
 					UnDim (t.entityelement);
@@ -4967,625 +5800,12 @@ void c_entity_loadelementsdata ( void )
 							t.entityelement[t.e].specialentityloadflag = 123;
 					}
 					if ( t.game.runasmultiplayer == 1 ) mp_refresh ( );
-					//  actual file data
-					if (  t.versionnumberload >= 101 ) 
-					{
-						//  Version 1.01
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].maintype=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].bankindex=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].staticflag=t.a;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].x=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].y=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].z=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].rx=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].ry=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].rz=t.a_f;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.name_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); // t.entityelement[t.e].eleprof.aiinit_s=t.a_s; //PE: Not used anymore.
-						t.a_s = c_ReadString (1);
-						if (strnicmp (t.a_s.Get(), "default.lua", 11) == NULL)
-						{
-							t.entityelement[t.e].eleprof.aimain_s = "no_behavior_selected.lua";
-						}
-						else
-						{
-							if (strlen(t.a_s.Get()) < 4)
-							{
-								t.entityelement[t.e].eleprof.aimain_s = "no_behavior_selected.lua";
-							}
-							else
-							{
-								t.entityelement[t.e].eleprof.aimain_s = t.a_s;
-							}
-						}
-						t.a_s = c_ReadString ( 1 ); // t.entityelement[t.e].eleprof.aidestroy_s=t.a_s;  //PE: Not used anymore.
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.isobjective=t.a;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.usekey_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.ifused_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); //t.entityelement[t.e].eleprof.ifusednear_s=t.a_s;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.uniqueelement=t.a;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.texd_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.texaltd_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.effect_s=t.a_s;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.transparency=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].editorfixed=t.a;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.soundset_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.soundset1_s=t.a_s;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnmax=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawndelay=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnqty=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.hurtfall=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.castshadow=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.reducetexture=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.speed=t.a;
-						t.a_s = c_ReadString ( 1 ); // t.entityelement[t.e].eleprof.aishoot_s=t.a_s;  //PE: Not used anymore.
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.hasweapon_s=t.a_s;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.lives=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].spawn.max=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].spawn.delay=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].spawn.qty=t.a;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].eleprof.scale=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].eleprof.coneheight=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].eleprof.coneangle=t.a_f;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.strength=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.isimmobile=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.cantakeweapon=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.quantity=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.markerindex=t.a;
-						t.a = c_ReadLong ( 1 ); t.dw=t.a ; t.dw=t.dw+0xFF000000 ; t.entityelement[t.e].eleprof.light.color=t.dw;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.light.range=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.trigger.stylecolor=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.trigger.waypointzoneindex=t.a;
-						t.a_s = c_ReadString ( 1 ); // t.entityelement[t.e].eleprof.basedecal_s=t.a_s;  //PE: Not used anymore.
-					}
-					if (  t.versionnumberload >= 102 ) 
-					{
-						//  Version 1.02
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.rateoffire=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.damage=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.accuracy=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.reloadqty=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.fireiterations=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.lifespan=t.a;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].eleprof.throwspeed=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].eleprof.throwangle=t.a_f;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.bounceqty=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.explodeonhit=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.weaponisammo=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnupto=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnafterdelay=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnwhendead=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.perentityflags =t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.perentityflags =t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.perentityflags =t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.perentityflags =t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.perentityflags =t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.perentityflags =t.a;
-					}
-					if (  t.versionnumberload >= 103 ) 
-					{
-						//  Version 1.03 - V1 draft physics
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.physics=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.phyweight=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.phyfriction=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.phyforcedamage=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.rotatethrow=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.explodable=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.explodedamage=t.a;
-						t.a = c_ReadLong ( 1 ); //t.entityelement[t.e].eleprof.phydw4=t.a;
-						t.a = c_ReadLong ( 1 ); //t.entityelement[t.e].eleprof.phydw5=t.a;
-					}
-					if (  t.versionnumberload >= 104 ) 
-					{
-						//  Version 1.04 - BETA4 extra field
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.phyalways=t.a;
-					}
-					if (  t.versionnumberload >= 105 ) 
-					{
-						//  Version 1.05 - BETA8 extra fields
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawndelayrandom=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnqtyrandom=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnvel=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnvelrandom=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnangle=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnanglerandom=t.a;
-					}
-					if (  t.versionnumberload >= 106 ) 
-					{
-						//  Version 1.06 - BETA10 extra fields
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnatstart=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.spawnlife=t.a;
-					}
-					if (  t.versionnumberload >= 107 ) 
-					{
-						//  FPSCV104RC8 - forgot to save infinilight index (dynamic lights in final build never worked)
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.light.index=t.a;
-					}
-					if (  t.versionnumberload >= 199 ) 
-					{
-						//  X10 EXTRAS - Ignored in X9
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-					}
-					if (  t.versionnumberload >= 200 ) 
-					{
-						//  X10 EXTRAS 190707 - Ignored in X9
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-						t.a = c_ReadLong ( 1 );
-					}
-					if (  t.versionnumberload >= 217 ) 
-					{
-						//  FPGC - 300710 - save new entity element data
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particleoverride=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.offsety=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.scale=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.randomstartx=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.randomstarty=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.randomstartz=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.linearmotionx=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.linearmotiony=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.linearmotionz=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.randommotionx=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.randommotiony=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.randommotionz=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.mirrormode=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.camerazshift=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.scaleonlyx=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.lifeincrement=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.alphaintensity=t.a;
-					}
-					if (  t.versionnumberload >= 218 ) 
-					{
-						//  V118 - 060810 - knxrb - Decal animation setting (Added animation choice setting).
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.particle.animated=t.a;
-					}
-					if (  t.versionnumberload >= 301 ) 
-					{
-						//  Reloaded ALPHA 1.0045
-						t.a_s = c_ReadString ( 1 ); //t.entityelement[t.e].eleprof.aiinitname_s=t.a_s; //PE: Not used anymore.
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.aimainname_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); //t.entityelement[t.e].eleprof.aidestroyname_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); //t.entityelement[t.e].eleprof.aishootname_s=t.a_s;
-					}
-					if (  t.versionnumberload >= 302 ) 
-					{
-						//  Reloaded BETA 1.005
-					}
-					if (  t.versionnumberload >= 303 ) 
-					{
-						//  Reloaded BETA 1.007
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.animspeed=t.a;
-					}
-					if (  t.versionnumberload >= 304 ) 
-					{
-						//  Reloaded BETA 1.007-200514
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].eleprof.conerange=t.a_f;
-					}
-					if (  t.versionnumberload >= 305 ) 
-					{
-						//  Reloaded BETA 1.0085
-						t.a_f = c_ReadFloat ( 1 ); 
-						if ( t.a_f > 1e8 ) t.a_f = 0;
-						t.entityelement[t.e].scalex=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); 
-						if ( t.a_f > 1e8 ) t.a_f = 0;
-						t.entityelement[t.e].scaley=t.a_f;
-						t.a_f = c_ReadFloat ( 1 ); 
-						if ( t.a_f > 1e8 ) t.a_f = 0;
-						t.entityelement[t.e].scalez=t.a_f;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.range=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.dropoff=t.a;
-					}
-					if (  t.versionnumberload >= 306 ) 
-					{
-						//  GameGuru 1.00.010
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.isviolent=t.a;
-					}
-					if (  t.versionnumberload >= 307 ) 
-					{
-						//  GameGuru 1.00.020
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.explodeheight =t.a;
-					}
-					if (  t.versionnumberload >= 308 ) 
-					{
-						//  GameGuru 1.01.001
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.usespotlighting=t.a;
-					}
-					if (  t.versionnumberload >= 309 ) 
-					{
-						//  GameGuru 1.01.002
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.lodmodifier=t.a;
-					}
-					if (  t.versionnumberload >= 310 ) 
-					{
-						//  GameGuru 1.133
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.isocluder=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.isocludee=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.colondeath=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.parententityindex=t.a;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.parentlimbindex=t.a;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.soundset2_s=t.a_s;
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.soundset3_s=t.a_s;
-						t.a_s = c_ReadStringIncl0xA( 1 ); t.entityelement[t.e].eleprof.soundset4_s=t.a_s;
-					}
-					if (  t.versionnumberload >= 311 ) 
-					{
-						//  GameGuru 1.133B
-						t.a_f = c_ReadFloat ( 1 ); t.entityelement[t.e].eleprof.lootpercentage = t.a_f; // was specularperc
-					}
-					if (  t.versionnumberload >= 312 ) 
-					{
-						//  GameGuru 1.14 EBE
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].iHasParentIndex = t.a;
-					}
-					if (  t.versionnumberload >= 313 ) 
-					{
-						// VRQ V3
-						t.a_s = c_ReadString ( 1 ); t.entityelement[t.e].eleprof.voiceset_s=t.a_s;
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.voicerate = t.a;
-					}
-					if (t.versionnumberload >= 314)
-					{
-						//PE: we need to copy t.entityprofile[t.ttentid].WEMaterial before customizing.
-						int tmaster = t.entityelement[t.e].bankindex;
-						if (tmaster < t.entityprofile.size())
-						{
-							t.entityelement[t.e].eleprof.WEMaterial = t.entityprofile[tmaster].WEMaterial;
-						}
-
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.bCustomWickedMaterialActive = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.MaterialActive = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bCastShadows[0] = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bDoubleSided[0] = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bPlanerReflection[0] = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bTransparency[0] = t.a;
-
-						unsigned long ulValue = 0;
-						t.a_s = c_ReadString(1);
-						sscanf(t.a_s.Get(), "%lu", &ulValue);
-						t.entityelement[t.e].eleprof.WEMaterial.dwBaseColor[0] = ulValue;
-
-						t.a_s = c_ReadString(1);
-						sscanf(t.a_s.Get(), "%lu", &ulValue);
-						t.entityelement[t.e].eleprof.WEMaterial.dwEmmisiveColor[0] = ulValue;
-
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fReflectance[0] = t.a_f;
-
-						// LB: in previous builds, only one mesh material details where stored, we can retain this for single material objects in slot 0
-						t.a = c_ReadLong(1);
-						int iFrameAndWEMaterialSlotIndex = 0;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.baseColorMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.normalMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.surfaceMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.displacementMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.emissiveMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-						t.a_s = c_ReadString(1);
-						#ifndef DISABLEOCCLUSIONMAP
-						t.entityelement[t.e].eleprof.WEMaterial.occlusionMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-						#endif
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fNormal[iFrameAndWEMaterialSlotIndex] = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fRoughness[iFrameAndWEMaterialSlotIndex] = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fMetallness[iFrameAndWEMaterialSlotIndex] = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fEmissive[iFrameAndWEMaterialSlotIndex] = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fAlphaRef[iFrameAndWEMaterialSlotIndex] = t.a_f;
-					}
-					if (t.versionnumberload >= 315)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.light.fLightHasProbe = t.a;
-					}
-					if (t.versionnumberload >= 316)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iObjectLinkID = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iCharAlliance = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iCharFaction = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iObjectReserved1 = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iObjectReserved2 = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iObjectReserved3 = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iCharPatrolMode = t.a;
-						t.a = c_ReadFloat(1); t.entityelement[t.e].eleprof.fCharRange[0] = t.a;
-						t.a = c_ReadFloat(1); t.entityelement[t.e].eleprof.fCharRange[1] = t.a;
-						for (int i = 0;i < 10;i++)
-						{
-							t.a = c_ReadFloat(1); t.entityelement[t.e].eleprof.fObjectDataReserved[i] = t.a;
-							t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iObjectRelationships[i] = t.a;
-							t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iObjectRelationshipsType[i] = t.a;
-							t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iObjectRelationshipsData[i] = t.a;
-						}
-					}
-					if (t.versionnumberload >= 317)
-					{
-						for (int i = 1; i < MAXMESHMATERIALS; i++)
-						{
-							t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bCastShadows[i] = t.a;
-							t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bDoubleSided[i] = t.a;
-							t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bPlanerReflection[i] = t.a;
-							t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.bTransparency[i] = t.a;
-
-							unsigned long ulValue = 0;
-							t.a_s = c_ReadString(1);
-							sscanf(t.a_s.Get(), "%lu", &ulValue);
-							t.entityelement[t.e].eleprof.WEMaterial.dwBaseColor[i] = ulValue;
-
-							t.a_s = c_ReadString(1);
-							sscanf(t.a_s.Get(), "%lu", &ulValue);
-							t.entityelement[t.e].eleprof.WEMaterial.dwEmmisiveColor[i] = ulValue;
-
-							t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fReflectance[i] = t.a_f;
-
-							int iFrameAndWEMaterialSlotIndex = i;
-							t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.baseColorMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-							t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.normalMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-							t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.surfaceMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-							t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.displacementMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-							t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.emissiveMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-							t.a_s = c_ReadString(1);
-							#ifndef DISABLEOCCLUSIONMAP
-							t.entityelement[t.e].eleprof.WEMaterial.occlusionMapName[iFrameAndWEMaterialSlotIndex] = t.a_s;
-							#endif
-							t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fNormal[iFrameAndWEMaterialSlotIndex] = t.a_f;
-							t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fRoughness[iFrameAndWEMaterialSlotIndex] = t.a_f;
-							t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fMetallness[iFrameAndWEMaterialSlotIndex] = t.a_f;
-							t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fEmissive[iFrameAndWEMaterialSlotIndex] = t.a_f;
-							t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fAlphaRef[iFrameAndWEMaterialSlotIndex] = t.a_f;
-						}
-					}
-					if (t.versionnumberload >= 318)
-					{
-						t.a = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fRenderOrderBias[0] = t.a;
-						for (int i = 1; i < MAXMESHMATERIALS; i++)
-						{
-							t.a = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.fRenderOrderBias[i] = t.a;
-						}
-					}
-					if (t.versionnumberload >= 319)
-					{
-						//PE: The same group data is stored under ALL t.e and get reset each time.
-						//PE: So level with 1000 objects , WILL setup groups and load ALL group images 1000 times ?
-						//PE: We cant change old level now, so use this hack.
-						//PE: Also this was leaking mem , not sure where. anyway this hack fix it. New maps will only save it under t.e == 1
-						extern int g_iUniqueGroupID;
-						t.a = c_ReadLong(1); 
-						if (t.a > 0) g_iUniqueGroupID = t.a; // strange bug that resets this t.a to zero, the writer dumped in zeros!!
-						int iNumberOfGroups = 0;
-						t.a = c_ReadLong(1); iNumberOfGroups = t.a;
-						for (int gi = 0; gi < iNumberOfGroups; gi++)
-						{
-							if (bFirstTimeOnlyToGrabGroupDataOops == true) vEntityGroupList[gi].clear();
-							int iItemsInThisGroup = 0;
-							t.a = c_ReadLong(1); iItemsInThisGroup = t.a;
-							for (int i = 0; i < iItemsInThisGroup; i++)
-							{
-								sRubberBandType item;
-								t.a = c_ReadLong(1); item.iGroupID = t.a;
-								t.a = c_ReadLong(1); item.iParentGroupID = t.a;
-								t.a = c_ReadLong(1); item.e = t.a;
-								t.a = c_ReadFloat(1); item.x = t.a;
-								t.a = c_ReadFloat(1); item.y = t.a;
-								t.a = c_ReadFloat(1); item.z = t.a;
-								t.a = c_ReadFloat(1); item.quatAngle.x = t.a;
-								t.a = c_ReadFloat(1); item.quatAngle.y = t.a;
-								t.a = c_ReadFloat(1); item.quatAngle.z = t.a;
-								t.a = c_ReadFloat(1); item.quatAngle.w = t.a;
-								if (bFirstTimeOnlyToGrabGroupDataOops == true) vEntityGroupList[gi].push_back(item);
-							}
-						}
-						// and load in group thumb images, and load them into the iEntityGroupListImage image list (so can see them in groups tab)
-						extern int iEntityGroupListImage[MAXGROUPSLISTS];
-						for (int gi = 0; gi < iNumberOfGroups; gi++)
-						{
-							if (bFirstTimeOnlyToGrabGroupDataOops==true) iEntityGroupListImage[gi] = 0;
-							t.a = c_ReadLong(1); int iHasImage = t.a;
-							if (iHasImage == 1 && bFirstTimeOnlyToGrabGroupDataOops == true)
-							{
-								char pGroupImgFilename[MAX_PATH];
-								sprintf(pGroupImgFilename, "%sgroupimg%d.png", g.mysystem.levelBankTestMap_s.Get(), gi);
-								if (FileExist(pGroupImgFilename) == 1)
-								{
-									//Find free image id.
-									int iImageID = 0;
-									for (int i = 0; i < MAXGROUPSLISTS; i++)
-									{
-										bool bAlreadyUsed = false;
-										int iNewImageID = (110000 + 9000) + i;// (g.perentitypromptimageoffset + 9000) + i;
-										for (int l = MAXGROUPSLISTS; l > 0; l--)
-										{
-											if (iEntityGroupListImage[l] == iNewImageID)
-											{
-												bAlreadyUsed = true;
-												break;
-											}
-										}
-										if (!bAlreadyUsed)
-										{
-											iImageID = iNewImageID;
-											break;
-										}
-									}
-									if (iImageID != 0)
-									{
-										image_setlegacyimageloading(true);
-										LoadImage(pGroupImgFilename, iImageID);
-										image_setlegacyimageloading(false);
-										iEntityGroupListImage[gi] = iImageID;
-									}
-								}
-							}
-						}
-
-						// subsequent entities will just read the data but do nothing with vEntityGroupList!
-						bFirstTimeOnlyToGrabGroupDataOops = false;
-					}
-
-					if (t.versionnumberload >= 320)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.newparticle.bParticle_Preview = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.newparticle.bParticle_Show_At_Start = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.newparticle.bParticle_Looping_Animation = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.newparticle.bParticle_Full_Screen = t.a;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.newparticle.fParticle_Fullscreen_Duration = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.newparticle.fParticle_Fullscreen_Fadein = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.newparticle.fParticle_Fullscreen_Fadeout = t.a_f;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.newparticle.Particle_Fullscreen_Transition = t.a_s;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.newparticle.fParticle_Speed = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.newparticle.fParticle_Opacity = t.a_f;
-					}
-					if (t.versionnumberload >= 321)
-					{
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.newparticle.emittername= t.a_s;
-					}
-					if (t.versionnumberload >= 322)
-					{
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].fDecalSpeed = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].fDecalOpacity = t.a_f;
-					}
-					if (t.versionnumberload >= 323)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iOverrideCollisionMode = t.a;
-					}
-					if (t.versionnumberload >= 324)
-					{
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.weapondamagemultiplier = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.meleedamagemultiplier = t.a_f;
-					}
-					if (t.versionnumberload >= 325)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iAffectedByGravity = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iMoveSpeed = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iTurnSpeed = t.a;
-					}
-
-					if (t.versionnumberload >= 326)
-					{
-						t.a = c_ReadLong ( 1 ); t.entityelement[t.e].eleprof.light.offsetup =t.a; //Store spot radius.
-					}
-					if (t.versionnumberload >= 327)
-					{
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.soundset5_s = t.a_s;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.soundset6_s = t.a_s;
-					}
-					if (t.versionnumberload >= 328)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iUseSoundVariants = t.a;
-					}
-					if (t.versionnumberload >= 329)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].quatmode = t.a;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].quatx = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].quaty = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].quatz = t.a_f;
-						t.a_f = c_ReadFloat(1); t.entityelement[t.e].quatw = t.a_f;
-					}
-					if (t.versionnumberload >= 330)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.bAutoFlatten = t.a;
-					}
-					if (t.versionnumberload >= 331)
-					{
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.overrideanimset_s = t.a_s;
-					}
-					if (t.versionnumberload >= 332)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iscollectable = t.a;
-					}
-					if (t.versionnumberload >= 333)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iSwimSpeed = t.a;
-					}
-					if (t.versionnumberload >= 334)
-					{
-						extern cstr sEntityGroupListName[MAXGROUPSLISTS];
-						int iNumberOfGroups = c_ReadLong(1);
-						for (int gi = 0; gi < iNumberOfGroups; gi++)
-						{
-							t.a_s = c_ReadString(1);
-							sEntityGroupListName[gi] = t.a_s;
-						}
-					}
-					if (t.versionnumberload >= 335)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].creationOfGroupID = t.a;
-					}
-					if (t.versionnumberload >= 336)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.light.fLightHasProbeX = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.light.fLightHasProbeY = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.light.fLightHasProbeZ = t.a;
-					}
-					if (t.versionnumberload >= 337)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].iCanGoUnderwater = t.a;
-					}
-					if (t.versionnumberload >= 338)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.clipcapacity = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.weaponpropres1 = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.weaponpropres2 = t.a;
-					}
-					if (t.versionnumberload >= 339)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderID = t.a;
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderParam1 = t.a_f;
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderParam2 = t.a_f;
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderParam3 = t.a_f;
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderParam4 = t.a_f;
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderParam5 = t.a_f;
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderParam6 = t.a_f;
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.WEMaterial.customShaderParam7 = t.a_f;
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.explodable_decalname = t.a_s;
-					}
-					if (t.versionnumberload >= 340)
-					{
-						//PE: For next version add: used_old_particle_effect. bindtoMeshID.
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.WEMaterial.WPEffect = t.a_s;
-						//PE: Add some fillers we can use later.
-						float fFiller;
-						int iFiller;
-						cstr sFiller;
-						
-						t.a = t.a_f = c_ReadFloat(1); t.entityelement[t.e].eleprof.light.fProbeBrightness = t.a_f;
-
-						t.a = c_ReadLong(1); t.entityelement[t.e].iAllowBuletHole = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.iMaterialSoundIndex = t.a;
-						
-						t.a = t.a_f = c_ReadFloat(1); fFiller = t.a_f;
-						t.a = t.a_f = c_ReadFloat(1); fFiller = t.a_f;
-						t.a = c_ReadLong(1);
-						t.entityelement[t.e].eleprof.systemwide_lua = t.a;
-						if (t.entityelement[t.e].eleprof.systemwide_lua > 1)
-							t.entityelement[t.e].eleprof.systemwide_lua = 0;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.isobjective_alwaysactive = t.a;
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.isProjectGlobal = t.a;
-						t.a_s = c_ReadString(1); sFiller = t.a_s;
-						t.a_s = c_ReadString(1); sFiller = t.a_s;
-						t.a_s = c_ReadString(1); sFiller = t.a_s;
-					}
-					if (t.versionnumberload >= 341)
-					{
-						t.a = c_ReadLong(1); t.entityelement[t.e].eleprof.bUseFPESettings = t.a;
-					}
-					if (t.versionnumberload >= 342)
-					{
-						t.a_s = c_ReadString(1); t.entityelement[t.e].eleprof.soundset4a_s = t.a_s;
-					}
+					// Clear identity before loading a new entity record for GUID
+					t.entityelement[t.e].persistentGUID = GUID{};
+                    EntityELERecordReader reader;
+                    ReadEntityELERecord(reader, t.entityelement[t.e], t.versionnumberload,
+                        g_iAddEntityElementsMode, bFirstTimeOnlyToGrabGroupDataOops,
+                        t.a, t.a_f, t.a_s, t.dw);
 
 					// get the index of the entity profile
 					t.ttentid=t.entityelement[t.e].bankindex;
@@ -5597,31 +5817,40 @@ void c_entity_loadelementsdata ( void )
 						continue;
 					}
 
-					// if added element already exists with same parent in list, we do not need to add it
-					if (g_iAddEntityElementsMode == 1 && t.entityelement[t.e].bankindex > 0 )
+                    // Observe decoded current-format templates before duplicate rejection.
+                    // Older formats require migrations below; do not seed incomplete profiles.
+                    if (g_iAddEntityElementsMode == 1 && t.versionnumberload == 342)
+                        rpg_shadow_capture_loaded(t.e);
+
+                    // Discard only the same definition, never another title using the same model.
+                    if (g_iAddEntityElementsMode == 1)
+                    {
+                        bool discard = t.entityelement[t.e].maintype == 0 || t.ttentid <= 0;
+                        for (int finde = 1; !discard && finde <= g.entityelementlist; ++finde)
+                        {
+                            if (finde != t.e && CollectionEntityMatches(finde, t.ttentid,
+                                t.entityelement[t.e].eleprof.name_s.Get()))
+                                discard = true;
+                        }
+                        if (discard)
+                        {
+                            t.ttentid = 0;
+                            t.entityelement[t.e].maintype = 0;
+                            t.entityelement[t.e].bankindex = 0;
+                            t.entityelement[t.e].specialentityloadflag = 0;
+                            if (bIncreasedListSize) --g.entityelementlist;
+                            continue;
+                        }
+                    }
+
+					// Assign identity to legacy entities and additive imports for GUID
+					if (t.entityelement[t.e].bankindex > 0 &&
+						IsEqualGUID(t.entityelement[t.e].persistentGUID, GUID{}))
 					{
-						bool bElementExists = false;
-						for (int finde = 1; finde <= g.entityelementlist; finde++)
+						if (!GenerateEntityGUID(t.entityelement[t.e].persistentGUID))
 						{
-							if (finde != t.e && t.entityelement[finde].bankindex == t.entityelement[t.e].bankindex)
-							{
-								bElementExists = true;
-								break;
-							}
-						}
-						if (bElementExists == true)
-						{
-							// we do not keep this element!
-							t.ttentid = 0;
-							t.entityelement[t.e].bankindex = 0;
-							t.entityelement[t.e].specialentityloadflag = 0;
-							// and step back so this list size does not run away from us
-							if (bIncreasedListSize == true)
-							{
-								g.entityelementlist--;
-							}
-							// go to next element in ELE sequence
-							continue;
+							OutputDebugStringA(
+								"ELE: Failed to generate persistent entity GUID\n");
 						}
 					}
 
@@ -5922,6 +6151,9 @@ void c_entity_loadelementsdata ( void )
 
 void entity_loadelementsdata(void)
 {
+	// An extracted cursor identity must never cross a map load.
+	editor_discard_entity_identity();
+	DumpEntityIntegritySnapshot("Load.BeforeMapELE");
 	// fast loading of ELE file
 	char pLoadEntityData[MAX_PATH];
 	sprintf(pLoadEntityData, "c_entity_loadelementsdata: %s", t.elementsfilename_s.Get());
@@ -5930,6 +6162,7 @@ void entity_loadelementsdata(void)
 	sprintf(pLoadEntityDataBefore, "c_entity_loadelementsdata before: %d", g.entityelementmax);
 	timestampactivity(0, pLoadEntityDataBefore);
 	c_entity_loadelementsdata();
+	DumpEntityIntegritySnapshot("Load.AfterMapELE");
 
 	extern bool bKeepWindowsResponding;
 	void EmptyMessages(void);
@@ -6187,7 +6420,7 @@ void entity_loadelementsdata(void)
 
 					// add if not exist in bank
 					int iFoundMatchEntID = 0;
-					for (int entid = 1; entid <= g.entidmaster - 1; entid++)
+					for (int entid = 1; entid <= g.entidmaster; entid++)
 					{
 						if (stricmp(t.entitybank_s[entid].Get(), entProfileToAdd_s.Get()) == NULL)
 						{
@@ -6223,7 +6456,9 @@ void entity_loadelementsdata(void)
 			t.elementsfilename_s = collectionELEfilename;
 			extern int g_iAddEntityElementsMode;
 			g_iAddEntityElementsMode = 1;
+            rpg_shadow_begin_load(collectionELEfilename);
 			c_entity_loadelementsdata();
+            rpg_shadow_end_load(t.failedtoload == 0);
 
 			if (bKeepWindowsResponding)
 				EmptyMessages();
@@ -6231,111 +6466,55 @@ void entity_loadelementsdata(void)
 			t.elementsfilename_s = storeoldELEfile;
 			g_iAddEntityElementsMode = 0;
 
-			// associate new entity elements with collection entry
-			for (int e = 1; e <= g.entityelementlist; e++)
-			{
-				if (t.entityelement[e].specialentityloadflag == 123)
-				{
-					// if already exists, do NOT add, just wipe out
-					t.entityelement[e].specialentityloadflag = 0;
-					bool bAlreadyExistsSoSkip = false;
-					for (int eee = 1; eee <= g.entityelementmax; eee++)
-					{
-						if (eee != e)
-						{
-							if (t.entityelement[eee].bankindex > 0)
-							{
-								LPSTR pEntityElementName1 = t.entityelement[e].eleprof.name_s.Get();
-								LPSTR pEntityElementName2 = t.entityelement[eee].eleprof.name_s.Get();
-								if (stricmp(pEntityElementName1, pEntityElementName2) == NULL)
-								{
-									t.entityelement[e].maintype = 0;
-									t.entityelement[e].bankindex = 0;
-									bAlreadyExistsSoSkip = true;
-									break;
-								}
-							}
-						}
-					}
-					int iCollectionIndexFound = -1;
-					if (bAlreadyExistsSoSkip == false)
-					{
-						LPSTR pEntityElementName = t.entityelement[e].eleprof.name_s.Get();
-						for (int n = 0; n < g_collectionList.size(); n++)
-						{
-							if (g_collectionList[n].collectionFields.size() > 1)
-							{
-								LPSTR pCollectionItemTitle = g_collectionList[n].collectionFields[0].Get();
-								if (stricmp(pCollectionItemTitle, pEntityElementName) == NULL)
-								{
-									// the newly loaded element will be used for this collection item
-									g_collectionList[n].iEntityElementE = e;
-
-									// now hide it away in the level
-									t.entityelement[e].bankindex = g_collectionList[n].iEntityID;
-									t.entityelement[e].x = -99999;
-									t.entityelement[e].y = -99999;
-									t.entityelement[e].z = -99999;
-									t.entityelement[e].eleprof.spawnatstart = 1;
-
-									// found, so can quit
-									iCollectionIndexFound = n;
-									break;
-								}
-							}
-						}
-					}
-
-					// now scan all entities in common with this collection item entity just loaded from the ELE file
-					// and clone all details to them (there should only be one collectale entity element/eleprof identity)
-					int iDeletingThisElementSoUseFoundE = 0;
-					bool bDeleteThisNewElementNotNeeded = false;
-					LPSTR pMasterEntityName = t.entityelement[e].eleprof.name_s.Get();
-					for (int ee = 1; ee <= g.entityelementmax; ee++)
-					{
-						if (ee != e)
-						{
-							int masterid = t.entityelement[ee].bankindex;
-							if (masterid > 0)
-							{
-								if (stricmp (t.entityelement[ee].eleprof.name_s.Get(), pMasterEntityName) == NULL)
-								{
-									t.entityelement[ee].eleprof = t.entityelement[e].eleprof;
-									iDeletingThisElementSoUseFoundE = ee;
-									bDeleteThisNewElementNotNeeded = true;
-								}
-							}
-						}
-					}
-					if (bDeleteThisNewElementNotNeeded == true)
-					{
-						// delete element, not needed for this level
-						t.entityelement[e].bankindex = 0;
-
-						// and reassign collection item E to the existing one
-						if (iCollectionIndexFound != -1)
-						{
-							g_collectionList[iCollectionIndexFound].iEntityElementE = iDeletingThisElementSoUseFoundE;
-						}
-					}
-				}
-			}
+			DumpEntityIntegritySnapshot("Load.AfterCollectionELE");
+            // The additive loader has already discarded exact matches. Bind only the
+            // remaining, uniquely resolved templates; never clone into another definition.
+            for (int e = 1; e <= g.entityelementlist; ++e)
+            {
+                if (t.entityelement[e].specialentityloadflag != 123) continue;
+                t.entityelement[e].specialentityloadflag = 0;
+                int row = CollectionDefinitionForTemplate(t.entityelement[e].eleprof.name_s.Get());
+                if (row < 0 || !CollectionEntityMatches(e, g_collectionList[row].iEntityID,
+                    g_collectionList[row].collectionFields[0].Get()))
+                {
+                    t.entityelement[e].maintype = 0;
+                    t.entityelement[e].bankindex = 0;
+                    OutputDebugStringA("IG COLLECTION: rejected unbound appended template\n");
+                    continue;
+                }
+                g_collectionList[row].iEntityElementE = e;
+                t.entityelement[e].x = -99999;
+                t.entityelement[e].y = -99999;
+                t.entityelement[e].z = -99999;
+                t.entityelement[e].eleprof.spawnatstart = 1;
+                OutputDebugStringA("IG COLLECTION: bound appended definition template\n");
+            }
 
 			// and now if any 'iEntityElementE' are zero, we need to create an element off-level 
 			// as an instance that can be cloned down the road
 			bool bSaveUpdatedELEFile = false;
 			for (int n = 0; n < g_collectionList.size(); n++)
 			{
-				if (g_collectionList[n].iEntityID > 0 && g_collectionList[n].iEntityElementE == 0)
+				if (g_collectionList[n].collectionFields.size() > 1 &&
+                    g_collectionList[n].iEntityID > 0 &&
+                    g_collectionList[n].iEntityID <= g.entidmaster &&
+                    !CollectionEntityMatches(g_collectionList[n].iEntityElementE,
+                        g_collectionList[n].iEntityID, g_collectionList[n].collectionFields[0].Get()))
 				{
 					// before make an instance, check if it already exists as a valid entity
 					int entid = g_collectionList[n].iEntityID;
+                    g_collectionList[n].iEntityElementE = 0;
+                    if (CollectionDefinitionForTemplate(g_collectionList[n].collectionFields[0].Get()) != n)
+                    {
+                        OutputDebugStringA("IG COLLECTION: ambiguous definition title; skipped binding\n");
+                        continue;
+                    }
 					for (int ee = 1; ee <= g.entityelementmax; ee++)
 					{
 						int masterid = t.entityelement[ee].bankindex;
 						if (masterid > 0)
 						{
-							if (masterid == entid)
+							if (CollectionEntityMatches(ee, entid, g_collectionList[n].collectionFields[0].Get()))
 							{
 								g_collectionList[n].iEntityElementE = ee;
 								break;
@@ -6366,6 +6545,8 @@ void entity_loadelementsdata(void)
 						t.gridentityscaley_f = 100;
 						t.gridentityscalez_f = 100;
 						t.entid = entid; entity_fillgrideleproffromprofile();
+                        t.grideleprof.name_s = g_collectionList[n].collectionFields[0];
+                        t.grideleprof.trigger.waypointzoneindex = 0;
 						entity_addentitytomap ();
 
 						if (bKeepWindowsResponding)
@@ -6379,6 +6560,7 @@ void entity_loadelementsdata(void)
 						t.entityelement[t.e].lua.firsttime = 0;
 						t.entityelement[t.e].active = 0;
 						g_collectionList[n].iEntityElementE = t.e;
+                        OutputDebugStringA("IG COLLECTION: created named fallback proxy from asset defaults\n");
 						t.gridentity = 0;
 					}
 					bSaveUpdatedELEFile = true;
@@ -6389,12 +6571,14 @@ void entity_loadelementsdata(void)
 			{
 				if (g_collectionList[n].iEntityID == 0)
 				{
-					if (g_collectionList[n].collectionFields.size() > 1)
+					if (g_collectionList[n].collectionFields.size() > 1 &&
+                        CollectionDefinitionForTemplate(g_collectionList[n].collectionFields[0].Get()) == n &&
+                        stricmp(g_collectionList[n].collectionFields[1].Get(), "none") == 0)
 					{
 						LPSTR pCollectionItemTitle = g_collectionList[n].collectionFields[0].Get();
-						for (int eee = 1; eee <= g.entityelementmax; eee++)
+						for (int eee = 1; eee <= g.entityelementlist && eee < t.entityelement.size(); eee++)
 						{
-							if (t.entityelement[eee].bankindex > 0)
+							if (t.entityelement[eee].maintype != 0 && t.entityelement[eee].bankindex > 0)
 							{
 								LPSTR pEntityElementName = t.entityelement[eee].eleprof.name_s.Get();
 								if (stricmp(pCollectionItemTitle, pEntityElementName) == NULL)
@@ -6431,7 +6615,8 @@ void entity_loadelementsdata(void)
 						{
 							if (t.entityelement[e].bankindex > 0)
 							{
-								if (t.entityelement[e].bankindex == t.entityelement[eee].bankindex)
+								if (t.entityelement[e].bankindex == t.entityelement[eee].bankindex &&
+                                    stricmp(t.entityelement[e].eleprof.name_s.Get(), t.entityelement[eee].eleprof.name_s.Get()) == 0)
 								{
 									if (t.entityelement[e].x == -99999 && t.entityelement[e].y == -99999 && t.entityelement[e].z == -99999)
 									{
@@ -6441,7 +6626,10 @@ void entity_loadelementsdata(void)
 											int iPreferredElementE = 0;
 											for (int n = 0; n < g_collectionList.size(); n++)
 											{
-												if (g_collectionList[n].iEntityID == t.entityelement[e].bankindex)
+												if (g_collectionList[n].collectionFields.size() > 1 &&
+                                                    CollectionEntityMatches(g_collectionList[n].iEntityElementE,
+                                                        t.entityelement[e].bankindex, t.entityelement[e].eleprof.name_s.Get()) &&
+                                                    stricmp(g_collectionList[n].collectionFields[0].Get(), t.entityelement[e].eleprof.name_s.Get()) == 0)
 												{
 													if (g_collectionList[n].iEntityElementE > 0)
 													{
@@ -6469,13 +6657,17 @@ void entity_loadelementsdata(void)
 			}
 
 			// and a full pass to convert any parent objects into collectables if the collection list has them
+			DumpEntityIntegritySnapshot("Load.BeforeParentRefresh");
 			refresh_rpg_parents_of_items();
+			DumpEntityIntegritySnapshot("Load.AfterParentRefresh");
 			if (bKeepWindowsResponding)
 				EmptyMessages();
 
 		}
 	}
 
+	DumpEntityIntegritySnapshot("Load.AfterReconciliation");
+    rpg_shadow_compare_live(Storyboard.gamename);
 	// so it seems vEntityGroupList can be saved in elements data, but reference entities that no longer exist
 	// suggesting too a deeper issue relating to group data becoming corrupt, but cannot allow group datra to proceed
 	// that points to entities that do not exist, so must delete those rogue groups
@@ -6610,8 +6802,28 @@ public:
 
 };
 
-void entity_saveelementsdata (bool bForCollectionELE)
+// The collection writer uses an already resolved staging path and reports I/O
+// failures. Ordinary map and system-wide Lua saves retain their existing path.
+static bool WriteCollectionELEBuffer(const char* path, EntityWriter& writer)
 {
+    HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    const DWORD expected = writer.GetDataSize();
+    DWORD written = 0;
+    bool ok = expected >= 2 * sizeof(int) &&
+        WriteFile(file, writer.GetData(), expected, &written, NULL) != FALSE &&
+        written == expected;
+    if (ok && !FlushFileBuffers(file)) ok = false;
+    if (!CloseHandle(file)) ok = false;
+    return ok;
+}
+
+static bool entity_saveelementsdata_internal(bool bForCollectionELE,
+    const char* checkedCollectionPath)
+{
+	DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.BeforeELE" : "Save.Map.BeforeELE");
 	//  Uses elementfilename$
 	if ( t.elementsfilename_s == ""  )  t.elementsfilename_s = g.mysystem.levelBankTestMap_s+"map.ele";
 
@@ -6625,6 +6837,27 @@ void entity_saveelementsdata (bool bForCollectionELE)
 
 	//  Save entity element list
 	t.versionnumbersave = 342;
+
+	// Ensure all valid map entities have persistent identities
+	// before entering the two-pass serialization process.
+	// It's important to have a safety net :)
+	if (!bForCollectionELE)
+	{
+		for (int ent = 1; ent <= g.entityelementlist; ent++)
+		{
+			if (t.entityelement[ent].bankindex > 0 &&
+				IsEqualGUID(
+					t.entityelement[ent].persistentGUID, GUID{}))
+			{
+				if (!GenerateEntityGUID(
+					t.entityelement[ent].persistentGUID))
+				{
+					OutputDebugStringA(
+						"ELE: Failed to generate GUID before save\n");
+				}
+			}
+		}
+	}
 
 	EntityWriter writer;
 
@@ -7001,7 +7234,7 @@ void entity_saveelementsdata (bool bForCollectionELE)
 				{
 					//PE: No relation between ent and all groups information, so only store it under ent = 1
 					extern int g_iUniqueGroupID;
-					if (ent > 1)
+					if (bForCollectionELE || ent > 1)
 					{
 						writer.WriteLong( 0 );
 						writer.WriteLong( 0 ); //PE: zero groups on other ent entrys.
@@ -7134,12 +7367,10 @@ void entity_saveelementsdata (bool bForCollectionELE)
 				if (t.versionnumbersave >= 334)
 				{
 					extern cstr sEntityGroupListName[MAXGROUPSLISTS];
-					int iNumberOfGroups = MAXGROUPSLISTS;
+					int iNumberOfGroups = bForCollectionELE ? 0 : MAXGROUPSLISTS;
 					writer.WriteLong(iNumberOfGroups);
 					for (int gi = 0; gi < iNumberOfGroups; gi++)
-					{
 						writer.WriteString(sEntityGroupListName[gi].Get());
-					}
 				}
 				if (t.versionnumbersave >= 335)
 				{
@@ -7191,8 +7422,23 @@ void entity_saveelementsdata (bool bForCollectionELE)
 					writer.WriteLong(t.entityelement[ent].eleprof.systemwide_lua);
 					writer.WriteLong(t.entityelement[ent].eleprof.isobjective_alwaysactive);
 					writer.WriteLong(t.entityelement[ent].eleprof.isProjectGlobal);
-					writer.WriteString("");
-					writer.WriteString("");
+
+					// Store instance identity, but never in collection templates - GUID related
+					std::string guidString;
+
+					if (!bForCollectionELE &&
+						t.entityelement[ent].bankindex > 0)
+					{
+						guidString = SerializeEntityGUID(
+							t.entityelement[ent].persistentGUID);
+					}
+
+					writer.WriteString((char*)guidString.c_str());
+					// Placement policy uses the second reserved v340 string; keep ELE v342.
+					char respawnEnabled[] = "RESPAWN_ON_LEVEL_LOAD:1";
+					char respawnDisabled[] = "";
+					writer.WriteString(!bForCollectionELE && t.entityelement[ent].bankindex > 0 &&
+						t.entityelement[ent].eleprof.respawnOnLevelLoad == 1 ? respawnEnabled : respawnDisabled);
 					writer.WriteString("");
 				}
 				if (t.versionnumbersave >= 341)
@@ -7208,17 +7454,81 @@ void entity_saveelementsdata (bool bForCollectionELE)
 		if ( pass == 0 ) writer.AllocateDataForWrite();
 	} // pass loop
 
-	// write data buffer to file, EntityWriter will clean itself up
-	if ( FileExist(t.elementsfilename_s.Get()) == 1  )  DeleteAFile ( t.elementsfilename_s.Get() );
-	OpenToWrite ( 1, t.elementsfilename_s.Get() );
-	WriteData( 1, writer.GetData(), writer.GetDataSize() );
-	CloseFile ( 1 );
+    // Write the same ELE format, using a checked file operation only for the
+    // staged collection save. The existing map writer is deliberately unchanged.
+    bool ok = true;
+    if (checkedCollectionPath)
+        ok = WriteCollectionELEBuffer(checkedCollectionPath, writer);
+    else
+    {
+        if (FileExist(t.elementsfilename_s.Get()) == 1) DeleteAFile(t.elementsfilename_s.Get());
+        OpenToWrite(1, t.elementsfilename_s.Get());
+        WriteData(1, writer.GetData(), writer.GetDataSize());
+        CloseFile(1);
+    }
+    DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.AfterELE" : "Save.Map.AfterELE");
+    return ok;
+}
+
+void entity_saveelementsdata(bool bForCollectionELE)
+{
+    entity_saveelementsdata_internal(bForCollectionELE, nullptr);
+}
+
+// Swap storage, not individual live slots. No live entity is overwritten, and
+// the original storage, capacity, counts and filename are restored on return.
+// The legacy serializer and its audit checkpoints still see a normal 1-based array.
+class ScopedCollectionELEView
+{
+    std::vector<entitytype>& records;
+    cstr oldFilename;
+    int oldCount, oldMax, oldVersion;
+public:
+    ScopedCollectionELEView(std::vector<entitytype>& source, const char* path)
+        : records(source), oldFilename(t.elementsfilename_s),
+          oldCount(g.entityelementlist), oldMax(g.entityelementmax),
+          oldVersion(t.versionnumbersave)
+    {
+        t.elementsfilename_s = (char*)path;
+        t.entityelement.swap(records);
+        g.entityelementlist = g.entityelementmax = (int)t.entityelement.size() - 1;
+    }
+    ~ScopedCollectionELEView()
+    {
+        t.entityelement.swap(records);
+        g.entityelementlist = oldCount;
+        g.entityelementmax = oldMax;
+        t.versionnumbersave = oldVersion;
+        t.elementsfilename_s = oldFilename;
+    }
+    ScopedCollectionELEView(const ScopedCollectionELEView&) = delete;
+    ScopedCollectionELEView& operator=(const ScopedCollectionELEView&) = delete;
+};
+
+bool entity_writecollectionelementsdata(const char* stagingPath,
+    std::vector<entitytype>& records)
+{
+    if (!stagingPath || !*stagingPath || records.empty()) return false;
+    DumpEntityIntegritySnapshot("Save.Collection.BeforeSwap");
+    bool ok;
+    {
+        ScopedCollectionELEView view(records, stagingPath);
+        ok = entity_saveelementsdata_internal(true, stagingPath);
+    }
+    DumpEntityIntegritySnapshot("Save.Collection.AfterRestore");
+    return ok;
 }
 
 void entity_savebank ( void )
 {
+	// Deletion snapshots hold bank slots. Compacting the bank while either history
+	// contains one can make a later undo reconstruct an entirely different model.
+	// Defer only cleanup; the map.ent write below must still run normally.
+	const bool preserveUndoBank = undosys_object_has_deletion_snapshots();
+	if (preserveUndoBank && g.gcompilestandaloneexe == 0 && g.gpretestsavemode == 0)
+		OutputDebugStringA("IG UNDO: deferred asset bank compaction for live deletion snapshots\n");
 	//  Scan entire entityelement, delete all entitybank entries not used
-	if (  g.gcompilestandaloneexe == 0 && g.gpretestsavemode == 0 ) 
+	if (  g.gcompilestandaloneexe == 0 && g.gpretestsavemode == 0 && !preserveUndoBank ) 
 	{
 		if (  g.entidmaster>0 ) 
 		{
@@ -7811,6 +8121,7 @@ void entity_deletebank ( void )
 
 void entity_deleteelementsdata ( void )
 {
+	editor_discard_entity_identity();
 	//  Free any old elements
 	entity_deleteelements ( );
 
@@ -7847,7 +8158,7 @@ void entity_assignentityparticletodecalelement ( void )
 	}
 }
 
-void entity_addentitytomap_core ( void )
+static void entity_addentitytomap_core_withidentity(const GUID& identity)
 {
 	// called from _entity_addentitytomap and also _game_masterroot
 	if ( t.gridentityoverwritemode == 0 )
@@ -7856,7 +8167,8 @@ void entity_addentitytomap_core ( void )
 		t.tokay = 0;
 		if (t.gridentitypreferelementindex > 0)
 		{
-			if (t.entityelement[t.gridentitypreferelementindex].maintype == 0)
+			if (t.gridentitypreferelementindex < (int)t.entityelement.size() &&
+				t.entityelement[t.gridentitypreferelementindex].maintype == 0)
 			{
 				t.tokay = t.gridentitypreferelementindex;
 			}
@@ -7911,6 +8223,16 @@ void entity_addentitytomap_core ( void )
 		t.e = t.gridentityoverwritemode;
 	}
 
+	// Saving trims empty trailing entity slots from the active list, but does
+	// not release their allocation. An undo (or preferred-slot reinsert) can
+	// therefore legitimately restore a slot beyond the current list boundary.
+	// Publish that slot before any object update, scan or serialization.
+	if (t.e > g.entityelementlist)
+	{
+		g.entityelementlist = t.e;
+		OutputDebugStringA("IG UNDO: extended active entity list for restored slot\n");
+	}
+
 	//PE: Any newly added object should be unlocked.
 	if (t.gridentityoverwritemode == 0)
 	{
@@ -7942,6 +8264,12 @@ void entity_addentitytomap_core ( void )
 
 	// noticed newly created can have old garbage in them, clear to be safe
 	t.entityelement[t.e].collected = 0;
+
+	// Only an explicit editor reconstruction may carry an existing identity.
+	if (!IsEqualGUID(identity, GUID{}))
+		t.entityelement[t.e].persistentGUID = identity;
+	else
+		GenerateEntityGUID(t.entityelement[t.e].persistentGUID);
 
 	//  Fill entity element details
 	t.entityelement[t.e].editorfixed=t.gridentityeditorfixed;
@@ -7991,12 +8319,22 @@ void entity_addentitytomap_core ( void )
 	t.entityelement[t.e].lua.outofrangefreeze = 0;
 }
 
+void entity_addentitytomap_core ( void )
+{
+	entity_addentitytomap_core_withidentity(GUID{});
+}
+
 void entity_addentitytomap ( void )
+{
+	entity_addentitytomap_withidentity(GUID{});
+}
+
+void entity_addentitytomap_withidentity(const GUID& identity)
 {
 	// Entity To Add
 	t.entitymaintype=1;
 	t.entitybankindex=t.gridentity;
-	entity_addentitytomap_core ( );
+	entity_addentitytomap_core_withidentity(identity);
 
 	// transfer waypoint zone index to entityelement
 	if (t.grideleprof.trigger.waypointzoneindex > 0)
@@ -8158,6 +8496,122 @@ void entity_addentitytomap ( void )
 		g_bUpdateCollectionList = true;
 	}
 }
+// IG-C3d2: create a new item from a detached, already validated definition.
+// Do not use the editor placement path: it can propagate gun properties to
+// unrelated live entities and copy editor cursor state. Append past the stored
+// map boundary so the ordinary runtime cleanup path can safely delete this item.
+static int entity_materialize_committed_collection(entitytype& record, float x, float y, float z,
+    float rx, float ry, float rz, const GUID* existingIdentity)
+{
+    const int bank = record.bankindex;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+        !std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz) ||
+        bank <= 0 || bank > g.entidmaster || bank >= t.entityprofile.size() ||
+        !ObjectExist(g.entitybankoffset + bank) || t.lightmapper.onlyloadstaticentitiesduringlightmapper == 1)
+        return -1;
+    GUID identity = {};
+    if (existingIdentity)
+    {
+        identity = *existingIdentity;
+        if (IsEqualGUID(identity, GUID{})) return -1;
+        // A restore is a representation of an existing identity, not another
+        // instance. Do not allow a second live element for the same GUID.
+        for (int i = 1; i < t.entityelement.size(); ++i)
+            if (t.entityelement[i].bankindex > 0 && IsEqualGUID(t.entityelement[i].persistentGUID, identity))
+                return -1;
+    }
+    else if (!GenerateEntityGUID(identity)) return -1;
+    const int oldList = g.entityelementlist;
+    const int next = (oldList > t.storedentityelementlist ? oldList : t.storedentityelementlist) + 1;
+    if (next <= 0 || (next < t.entityelement.size() &&
+        (t.entityelement[next].bankindex > 0 || (t.entityelement[next].obj > 0 && ObjectExist(t.entityelement[next].obj)))))
+        return -1;
+    // The decoded record starts with a fresh entitytype, with no live handles.
+    record.persistentGUID = identity;
+    record.maintype = 1; record.staticflag = 0; record.editorfixed = 0;
+    record.x = x; record.y = y; record.z = z;
+    record.rx = rx; record.ry = ry; record.rz = rz;
+    record.quatmode = 0; record.quatx = record.quaty = record.quatz = 0; record.quatw = 1;
+    record.eleprof.spawnatstart = 1;
+    record.health = record.eleprof.strength > 0 ? record.eleprof.strength : 1;
+    record.active = 0; record.lua.firsttime = 0; record.lua.flagschanged = 123;
+    record.beenmoved = 1; record.iWasSpawnedInGame = 0; // no source instance
+    // Dim is the engine's normal vector-sizing convention. Preserve existing
+    // element and shader values; unlike the old clone allocator, do not wipe
+    // the shader array on growth.
+    if (next > g.entityelementmax || next >= t.entityelement.size())
+    {
+        const int capacity = next + 10;
+        if (t.entityelement.size() < capacity + 1) t.entityelement.resize(capacity + 1);
+        if (t.entityshadervar.size() < capacity + 1) t.entityshadervar.resize(capacity + 1);
+        if (t.entitydebug_s.size() < capacity + 1) t.entitydebug_s.resize(capacity + 1);
+        for (int i = g.entityelementmax + 1; i <= capacity; ++i)
+            if (t.entityshadervar[i].size() < g.globalselectedshadermax + 1)
+                t.entityshadervar[i].resize(g.globalselectedshadermax + 1);
+        g.entityelementmax = capacity;
+    }
+    if (t.entityshadervar.size() <= next) t.entityshadervar.resize(next + 1);
+    if (t.entitydebug_s.size() <= next) t.entitydebug_s.resize(next + 1);
+    t.entityshadervar[next].assign(g.globalselectedshadermax + 1, 0);
+    t.entitydebug_s[next] = "";
+    t.entityelement[next] = record;
+    g.entityelementlist = next;
+    extern bool bNextObjectMustBeClone;
+    extern bool g_bSpawningThisOneNow;
+    const int savedE = t.e, savedEntid = t.entid, savedGrid = t.gridentity, savedUpdate = t.tupdatee;
+    const bool savedSpawn = t.bSpawnCalledFromLua, savedClone = bNextObjectMustBeClone,
+        savedPhysicsSpawn = g_bSpawningThisOneNow;
+    t.bSpawnCalledFromLua = true; bNextObjectMustBeClone = true;
+    t.e = next; t.entid = bank; t.gridentity = bank; t.tupdatee = next;
+    entity_updateentityobj();
+    bNextObjectMustBeClone = savedClone;
+    bool created = t.entityelement[next].obj > 0 && ObjectExist(t.entityelement[next].obj);
+    if (created)
+    {
+        t.e = next; t.entid = bank;
+        g_bSpawningThisOneNow = true;
+        physics_prepareentityforphysics();
+        g_bSpawningThisOneNow = savedPhysicsSpawn;
+        // Load independent audio handles, never share source instance handles.
+        auto& e = t.entityelement[next];
+        auto loadSound = [](cstr& name) -> int {
+            return name.Len() && name.Len() < MAX_PATH ? loadinternalsoundcore(name.Get(),1) : 0;
+        };
+        e.soundset = loadSound(e.eleprof.soundset_s);
+        e.soundset1 = loadSound(e.eleprof.soundset1_s);
+        e.soundset2 = loadSound(e.eleprof.soundset2_s);
+        e.soundset3 = loadSound(e.eleprof.soundset3_s);
+        e.soundset4 = loadSound(e.eleprof.soundset4a_s);
+        e.soundset5 = loadSound(e.eleprof.soundset5_s);
+        e.soundset6 = loadSound(e.eleprof.soundset6_s);
+        entity_updateparticleemitter(next);
+        t.entityelement[next].active = 0;
+        t.entityelement[next].lua.firsttime = 0;
+        t.entityelement[next].lua.flagschanged = 123;
+    }
+    else
+    {
+        t.entityelement[next] = entitytype{};
+        g.entityelementlist = oldList;
+    }
+    t.e = savedE; t.entid = savedEntid; t.gridentity = savedGrid; t.tupdatee = savedUpdate;
+    t.bSpawnCalledFromLua = savedSpawn;
+    return created ? next : -1;
+}
+
+// New definitions and crafting continue to mint a new instance identity.
+int entity_spawn_committed_collection(entitytype& record, float x, float y, float z)
+{
+    return entity_materialize_committed_collection(record,x,y,z,0,0,0,nullptr);
+}
+
+// Only call after checking the existing registry record and its ownership.
+int entity_restore_committed_collection(entitytype& record, const GUID& identity,
+    float x, float y, float z, float rx, float ry, float rz)
+{
+    return entity_materialize_committed_collection(record,x,y,z,rx,ry,rz,&identity);
+}
+
 bool bUpdateObjectList = false;
 void entity_deleteentityfrommap ( void )
 {
@@ -8286,6 +8740,7 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 		}
 		case eUndoSys_Object_Delete:
 		{
+			editor_discard_entity_identity();
 			sUndoSysEventObjectDelete* pEvent = (sUndoSysEventObjectDelete*)pEventData;
 			int store = t.e;
 			t.e = pEvent->e;
@@ -8294,8 +8749,12 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 			t.entid = pEvent->entitybankindex;
 			t.gridentity = t.entid;
 
-			//PE: Before adding to map , make sure to fillout all informations from master to t.grideleprof.
-			entity_fillgrideleproffromprofile();
+			// Undo restores the original instance profile, including Lua property values.
+			// Do not refill from the asset bank or parse the script as a new placement.
+			t.grideleprof = pEvent->instanceProfile;
+			// Deletion also removes reciprocal links from other entities. Until the
+			// undo system captures those records, do not restore one-sided links.
+			entity_cleargrideleprofrelationshipdata();
 
 			t.grideleprof.trigger.waypointzoneindex = pEvent->grideleprof_trigger_waypointzoneindex;
 			t.entitybankindex = t.entid;
@@ -8319,7 +8778,9 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 			t.gridentityscaley_f = pEvent->gridentityscaley_f + 100;
 			t.gridentityscalez_f = pEvent->gridentityscalez_f + 100;
 			t.gridentityoverwritemode = t.e;
-			entity_addentitytomap ();
+			entity_addentitytomap_withidentity(pEvent->persistentGUID);
+			OutputDebugStringA("IG UNDO: reconstructed entity from captured instance profile\n");
+
 			t.gridentityoverwritemode = 0;
 			t.gridentity = 0;
 			t.e = store;
@@ -8375,7 +8836,7 @@ void entity_performtheundoaction (eUndoEventType eventtype, void* pEventData)
 		}
 
 		// and delete the event data (the action consumes the memory created to store the event data)
-		delete pEventData;
+		undosys_object_freeevent(eventtype, pEventData);
 		pEventData = NULL;
 	}
 }
@@ -10147,6 +10608,8 @@ void entity_calculateeuleryfromquat (int e)
 		// otherwise we already have the euler values
 	}
 }
+
+
 
 #ifndef GGMAXEPIC
 #include "M-Workshop.h"
