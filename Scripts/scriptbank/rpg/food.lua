@@ -136,11 +136,10 @@ function food_main(e)
 		end
 	end
 	local tusedvalue = GetEntityUsed(e)
-	if tusedvalue > 0 then
+	if tusedvalue > 0 and SetEntityUsed(e,tusedvalue*-1) ~= false then
 		-- if this is a resource, it will deplete qty and set used to zero
 		if food[e].prompt_display == 1 then PromptLocal(e,food[e].useage_text) end
 		if food[e].prompt_display == 2 then Prompt(food[e].useage_text) end
-		SetEntityUsed(e,tusedvalue*-1)
 		use_item_now[e] = 1
 	end
 

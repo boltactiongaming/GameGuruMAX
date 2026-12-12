@@ -136,9 +136,8 @@ function health_main(e)
 	end
 
 	local tusedvalue = GetEntityUsed(e)
-	if tusedvalue > 0 then
+	if tusedvalue > 0 and SetEntityUsed(e,tusedvalue*-1) ~= false then
 		-- if this is a resource, it will deplete qty and set used to zero
-		SetEntityUsed(e,tusedvalue*-1)
 		if health[e].prompt_display == 1 then PromptLocal(e,health[e].useage_text) end
 		if health[e].prompt_display == 2 then Prompt(health[e].useage_text) end		
 		use_item_now = 1

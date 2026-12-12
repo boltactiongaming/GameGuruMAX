@@ -36,6 +36,8 @@ extern GUID g_currentLevelGUID; // needed for persistence
 extern bool g_bPersistentTransitionLegacyRestore;
 extern int g_persistentTransitionAuthoredLimit;
 extern int PersistentGameSlotStatus();
+// Session-local allowances for newly registered authored resources.
+std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> g_persistentFreshResourceQuantities;
 
 // This guard is active ONLY inside the legacy transition stats callback.
 static bool RejectLegacyTransitionItemWrite()
@@ -2583,6 +2585,8 @@ static int LUA_GETTOP(lua_State* L)
 			}
 		}
 	}
+    if (!bForceMode && iCollectState > 0 && iEntityIndex > 0 && bItemHandled)
+        g_persistentFreshResourceQuantities.erase(t.entityelement[iEntityIndex].persistentGUID);
 	return result(iReturnSlot, bRemoveEntityFromGame || bItemHandled || unparked);
  }
  int SetEntityCollected(lua_State* L)
@@ -2593,55 +2597,34 @@ static int LUA_GETTOP(lua_State* L)
  {
 	 return SetEntityCollectedEx(L, true);
  }
- static void SyncPersistentItemQuantity(
-	 int e,
-	 int previousQuantity,
-	 int newQuantity);
+ // The registry must accept a resource mutation before runtime state changes.
+ static bool SyncPersistentItemQuantity(int e, int previousQuantity,
+     int newQuantity, bool initialize, bool consume);
  int SetEntityUsed(lua_State* L)
  {
-	 lua = L;
-	 int n = LUA_GETTOP(L);
-	 if (n < 2) return 0;
-
-	 int iEntityIndex = lua_tonumber(L, 1);
-
-	 if (iEntityIndex > 0 &&
-		 iEntityIndex < t.entityelement.size())
-	 {
-		 int iUsedState = lua_tonumber(L, 2);
-
-		 if (iUsedState < 0 &&
-			 t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
-		 {
-			 const int previousQuantity =
-				 t.entityelement[iEntityIndex].eleprof.quantity;
-
-			 // Prevent repeated consumption of a depleted resource.
-			 const int qty =
-				 previousQuantity > 0 ? previousQuantity - 1 : 0;
-
-			 if (qty > 0)
-			 {
-				 iUsedState = 0;
-			 }
-
-			 t.entityelement[iEntityIndex].eleprof.quantity = qty;
-
-			 // Synchronize partial consumption.
-			 // Final depletion is handled by the destruction hook.
-			 if (qty > 0 && qty != previousQuantity)
-			 {
-				 SyncPersistentItemQuantity(
-					 iEntityIndex,
-					 previousQuantity,
-					 qty);
-			 }
-		 }
-
-		 t.entityelement[iEntityIndex].consumed = iUsedState;
-	 }
-
-	 return 0;
+     lua = L;
+     const auto result = [L](bool accepted) { lua_pushboolean(L, accepted); return 1; };
+     if (LUA_GETTOP(L) < 2 || lua_type(L, 1) != LUA_TNUMBER || lua_type(L, 2) != LUA_TNUMBER)
+         return result(false);
+     const lua_Number rawEntity = lua_tonumber(L, 1), rawState = lua_tonumber(L, 2);
+     if (!std::isfinite(rawEntity) || rawEntity < 1 || rawEntity > 2147483647.0 ||
+         std::floor(rawEntity) != rawEntity || !std::isfinite(rawState) ||
+         rawState < -2147483647.0 || rawState > 2147483647.0 || std::floor(rawState) != rawState)
+         return result(false);
+     const int e = static_cast<int>(rawEntity);
+     if (e >= t.entityelement.size() || t.entityelement[e].bankindex <= 0) return result(false);
+     auto& entity = t.entityelement[e];
+     int state = static_cast<int>(rawState);
+     if (state < 0 && entity.eleprof.iscollectable == 2)
+     {
+         const int previous = entity.eleprof.quantity;
+         if (previous <= 0 || !SyncPersistentItemQuantity(e, previous, previous - 1, false, true))
+             return result(false);
+         entity.eleprof.quantity = previous - 1;
+         if (previous > 1) state = 0;
+     }
+     entity.consumed = state;
+     return result(true);
  }
 
  int SetEntityExplodable(lua_State* L)
@@ -2827,89 +2810,59 @@ static int LUA_GETTOP(lua_State* L)
 	 return 1;
  }
 
- static void SyncPersistentItemQuantity(
-	 int e,
-	 int previousQuantity,
-	 int newQuantity)
+ // Forward declaration of the shared exact-owner validator.
+ static bool ValidatePersistentResourceOwner(int e, const PersistentItemInstance& record);
+ static bool SyncPersistentItemQuantity(int e, int previousQuantity,
+     int newQuantity, bool initialize, bool consume)
  {
-	 if (e <= 0 || e >= t.entityelement.size())
-		 return;
-
-	 const auto& entity = t.entityelement[e];
-
-	 // Only synchronize resource items.
-	 if (entity.bankindex <= 0 ||
-		 entity.eleprof.iscollectable != 2)
-	 {
-		 return;
-	 }
-
-	 const GUID itemGUID = entity.persistentGUID;
-
-	 if (IsPersistentGUIDEmpty(itemGUID))
-		 return;
-
-	 const auto* current =
-		 g_persistentItemRegistry.Find(itemGUID);
-
-	 if (!current)
-	 {
-		 OutputDebugStringA(
-			 ("PERSISTENT QUANTITY: Deferred: unregistered item"
-				 " | GUID=" +
-				 PersistentGUIDToString(itemGUID) +
-				 "\n").c_str());
-
-		 return;
-	 }
-
-	 // Zero quantities require transaction context.
-	 // Do not automatically destroy the logical item.
-	 if (newQuantity <= 0)
-	 {
-		 OutputDebugStringA(
-			 ("PERSISTENT QUANTITY: Deferred: non-positive quantity"
-				 " | GUID=" +
-				 PersistentGUIDToString(itemGUID) +
-				 " | Requested=" +
-				 std::to_string(newQuantity) +
-				 "\n").c_str());
-
-		 return;
-	 }
-
-	 const int registryQuantity = current->quantity;
-
-	 // Nothing to synchronize.
-	 if (registryQuantity == newQuantity)
-		 return;
-
-	 if (!g_persistentItemRegistry.SetQuantity(
-		 itemGUID, newQuantity))
-	 {
-		 OutputDebugStringA(
-			 ("PERSISTENT QUANTITY: Rejected: registry mutation failed"
-				 " | GUID=" +
-				 PersistentGUIDToString(itemGUID) +
-				 "\n").c_str());
-
-		 return;
-	 }
-
-	 if (kPersistentVerboseDiagnostics)
-	 {
-		 const std::string message =
-			 std::string("PERSISTENT QUANTITY: Update") +
-			 " | Entity=" + std::to_string(e) +
-			 " | GUID=" + PersistentGUIDToString(itemGUID) +
-			 " | Engine=" + std::to_string(previousQuantity) +
-			 "->" + std::to_string(newQuantity) +
-			 " | Registry=" + std::to_string(registryQuantity) +
-			 "->" + std::to_string(newQuantity) +
-			 "\n";
-
-		 OutputDebugStringA(message.c_str());
-	 }
+     const auto& entity = t.entityelement[e];
+     if (entity.eleprof.iscollectable != 2) return !initialize;
+     const GUID guid = entity.persistentGUID;
+     const auto* current = g_persistentItemRegistry.Find(guid);
+     // Unregistered templates, staged creations and legacy quantities retain their
+     // existing setup path. They do not gain persistent ownership here.
+     if (!current) return true;
+     const auto reject = []() {
+         OutputDebugStringA("PERSISTENT QUANTITY: Rejected mutation or invalid ownership\n");
+         return false;
+     };
+     if (g_bPersistentTransitionLegacyRestore || PersistentGameSlotStatus() != 0 ||
+         g_persistentItemRegistry.IsIntegrityBlocked()) return reject();
+     const bool fresh = g_persistentFreshResourceQuantities.count(guid) != 0;
+     if (current->location.type == ItemLocationType::Destroyed || current->quantity <= 0 ||
+         (current->quantity != previousQuantity && !(initialize && fresh &&
+             previousQuantity <= 0 && current->quantity == 1))) return reject();
+     if (current->location.type == ItemLocationType::Container)
+     {
+         if (initialize || !ValidatePersistentResourceOwner(e, *current)) return reject();
+     }
+     else if (current->location.type == ItemLocationType::World)
+     {
+         if (!IsEqualGUID(current->location.levelGUID, g_currentLevelGUID) ||
+             entity.collected != 0 || (entity.consumed != 0 && !(consume && entity.consumed > 0))) return reject();
+         for (int c = 0; c < t.inventoryContainers.size(); ++c)
+             for (const auto& entry : t.inventoryContainer[c])
+                 if (entry.e == e || IsEqualGUID(entry.persistentGUID, guid)) return reject();
+     }
+     else return reject();
+     if (newQuantity <= 0 && (!consume || newQuantity != 0)) return reject();
+     if (newQuantity == 0)
+     {
+         // Retire the last unit before exposing depletion to Lua. Remove its
+         // validated inventory entry now; the existing Destroy message handles
+         // the parked physical representation and is idempotent in the registry.
+         if (!g_persistentItemRegistry.Destroy(guid)) return reject();
+         for (int c = 0; c < t.inventoryContainers.size(); ++c)
+         {
+             auto& entries = t.inventoryContainer[c];
+             entries.erase(std::remove_if(entries.begin(), entries.end(),
+                 [e](const inventoryContainerType& entry) { return entry.e == e; }), entries.end());
+         }
+     }
+     else if (current->quantity != newQuantity && !g_persistentItemRegistry.SetQuantity(guid, newQuantity))
+         return reject();
+     g_persistentFreshResourceQuantities.erase(guid);
+     return true;
  }
 
 
@@ -3004,32 +2957,28 @@ static int TransferPersistentResourceQuantity(lua_State* L)
 
  int SetEntityQuantity(lua_State* L)
  {
-	 lua = L;
-
-	 int n = LUA_GETTOP(L);
-	 if (n < 2) return 0;
-
-	 int iEntityIndex = lua_tonumber(L, 1);
-
-	 if (iEntityIndex > 0 &&
-		 iEntityIndex < t.entityelement.size())
-	 {
-		 int iQty = lua_tonumber(L, 2);
-
-		 const int previousQuantity =
-			 t.entityelement[iEntityIndex].eleprof.quantity;
-
-		 // Preserve existing engine behavior.
-		 t.entityelement[iEntityIndex].eleprof.quantity = iQty;
-
-		 // Synchronize the persistent registry.
-		 SyncPersistentItemQuantity(
-			 iEntityIndex,
-			 previousQuantity,
-			 iQty);
-	 }
-
-	 return 0;
+     lua = L;
+     const auto result = [L](bool accepted) { lua_pushboolean(L, accepted); return 1; };
+     if (LUA_GETTOP(L) < 2 || lua_type(L, 1) != LUA_TNUMBER || lua_type(L, 2) != LUA_TNUMBER)
+         return result(false);
+     const lua_Number rawEntity = lua_tonumber(L, 1), rawQuantity = lua_tonumber(L, 2);
+     if (!std::isfinite(rawEntity) || rawEntity < 1 || rawEntity > 2147483647.0 ||
+         std::floor(rawEntity) != rawEntity || !std::isfinite(rawQuantity) ||
+         rawQuantity < -2147483647.0 || rawQuantity > 2147483647.0 || std::floor(rawQuantity) != rawQuantity)
+         return result(false);
+     const int e = static_cast<int>(rawEntity), quantity = static_cast<int>(rawQuantity);
+     if (e >= t.entityelement.size() || t.entityelement[e].bankindex <= 0) return result(false);
+     auto& entity = t.entityelement[e];
+     const bool initialize = LUA_GETTOP(L) >= 3 && lua_toboolean(L, 3) != 0;
+     if (initialize && (entity.eleprof.iscollectable != 2 || quantity <= 0)) return result(false);
+     // The optional third argument permits only one fresh authored initialization.
+     // Existing registered instances are not reset, including dynamic creations.
+     if (initialize && g_persistentItemRegistry.Find(entity.persistentGUID) &&
+         !g_persistentFreshResourceQuantities.count(entity.persistentGUID)) return result(true);
+     if (!SyncPersistentItemQuantity(e, entity.eleprof.quantity, quantity, initialize, false))
+         return result(false);
+     entity.eleprof.quantity = quantity;
+     return result(true);
  }
 
  int GetEntityQuantity(lua_State* L)

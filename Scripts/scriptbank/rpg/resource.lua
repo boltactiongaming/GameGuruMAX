@@ -25,6 +25,7 @@ local item_highlight = {}
 local highlight_icon = {}
 
 local status = {}
+local quantity_initialized = {}
 local tEnt = {}
 local selectobj = {}
 local hl_icon = {}
@@ -40,6 +41,7 @@ function resource_properties(e, pickup_text, collected_text, quantity, pickup_ra
 	resource[e].prompt_display = prompt_display
 	resource[e].item_highlight = item_highlight
 	resource[e].highlight_icon = highlight_icon_imagefile
+	quantity_initialized[e] = SetEntityQuantity(e,resource[e].quantity,true) ~= false
 end
 
 function resource_init(e)
@@ -53,7 +55,7 @@ function resource_init(e)
 	resource[e].item_highlight = 0
 	resource[e].highlight_icon = "imagebank\\icons\\pickup.png"
 	
-	SetEntityQuantity(e,resource[e].quantity)
+	quantity_initialized[e] = false
 	g_tEnt = 0
 	tEnt[e] = 0
 	selectobj[e] = 0
@@ -66,6 +68,10 @@ end
 function resource_main(e)
 
 	if status[e] == "init" then
+		if not quantity_initialized[e] then
+			if SetEntityQuantity(e,resource[e].quantity,true) == false then return end
+			quantity_initialized[e] = true
+		end
 		if resource[e].item_highlight == 3 and resource[e].highlight_icon ~= "" then
 			hl_icon[e] = CreateSprite(LoadImage(resource[e].highlight_icon))
 			hl_imgwidth[e] = GetImageWidth(LoadImage(resource[e].highlight_icon))
@@ -83,11 +89,12 @@ function resource_main(e)
 	if resource[e].pickup_style == 1 and PlayerDist < resource[e].pickup_range then
 		if GetEntityCollectable(e) == 2 then
 			if GetEntityCollected(e) == 0 then
-				Prompt(resource[e].collected_text)
-				PerformLogicConnections(e)
-				PlaySound(e,0)
-				SetEntityQuantity(e,resource[e].quantity)
-				SetEntityCollected(e,1,-1)
+				local _, accepted = SetEntityCollected(e,1,-1)
+				if accepted ~= false then
+					Prompt(resource[e].collected_text)
+					PerformLogicConnections(e)
+					PlaySound(e,0)
+				end
 			end
 		end
 	end
@@ -104,11 +111,12 @@ function resource_main(e)
 					if resource[e].prompt_display == 1 then PromptLocal(e,resource[e].pickup_text) end
 					if resource[e].prompt_display == 2 then Prompt(resource[e].pickup_text) end
 					if g_KeyPressE == 1 then
-						Prompt(resource[e].collected_text)
-						PerformLogicConnections(e)
-						PlaySound(e,0)
-						SetEntityQuantity(e,resource[e].quantity)
-						SetEntityCollected(e,1,-1)
+						local _, accepted = SetEntityCollected(e,1,-1)
+						if accepted ~= false then
+							Prompt(resource[e].collected_text)
+							PerformLogicConnections(e)
+							PlaySound(e,0)
+						end
 					end
 				end
 			end

@@ -128,10 +128,9 @@ function stamina_main(e)
 		end
 	end
 	local tusedvalue = GetEntityUsed(e)
-	if tusedvalue > 0 then
+	if tusedvalue > 0 and SetEntityUsed(e,tusedvalue*-1) ~= false then
 		-- if this is a resource, it will deplete qty and set used to zero
 		PromptDuration(stamina[e].usage_text,2000)
-		SetEntityUsed(e,tusedvalue*-1)
 		use_item_now[e] = 1
 	end
 	local addquantity = 0

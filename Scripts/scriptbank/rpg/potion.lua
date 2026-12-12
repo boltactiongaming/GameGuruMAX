@@ -123,11 +123,10 @@ function potion_main(e)
 		end
 	end
 	local tusedvalue = GetEntityUsed(e)
-	if tusedvalue > 0 then
+	if tusedvalue > 0 and SetEntityUsed(e,tusedvalue*-1) ~= false then
 		-- if this is a resource, it will deplete qty and set used to zero
 		if potion[e].prompt_display == 1 then PromptLocal(e,potion[e].useage_text) end
 		if potion[e].prompt_display == 2 then Prompt(potion[e].useage_text) end
-		SetEntityUsed(e,tusedvalue*-1)
 		use_item_now[e] = 1
 	end
 

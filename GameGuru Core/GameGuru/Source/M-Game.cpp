@@ -122,6 +122,7 @@ static bool AuditRenewableItemInstances()
 // N3B: ordinary authored world deaths. No item records and no per-frame polling.
 // Both policies record death at departure; the authored policy decides on arrival.
 extern GUID g_currentLevelGUID;
+extern std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> g_persistentFreshResourceQuantities;
 using WorldDeathSet = std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual>;
 using WorldDeathMap = PersistentSaveSlot::WorldDeathMap;
 static WorldDeathMap g_worldDeaths;
@@ -3325,6 +3326,7 @@ bool game_masterroot_levelloop_initcode(int iUseVRTest)
 	g_bPersistentInitialLevelSetup = true; //See header for details
 	// Initialize persistent item state for a new game session.
 	g_persistentItemRegistry.Clear();
+    g_persistentFreshResourceQuantities.clear();
 	ClearPersistentSessionIntegrity();
 	ClearRuntimeInventoryContainerBindings();
 	g_persistentContainerRegistry.Clear();
@@ -3890,6 +3892,7 @@ float GetWAVtoLIPProgress(void);
 // renewable authored representation to its latest physical generation.
 static void RegisterLevelPersistentItems()
 {
+    g_persistentFreshResourceQuantities.clear();
     if (g_persistentItemRegistry.IsIntegrityBlocked()) return;
     try
     {
@@ -3899,6 +3902,7 @@ static void RegisterLevelPersistentItems()
         if (!g_persistentItemRegistry.AuditIntegrity()) { RejectPersistentLevel("registry audit failed before level registration"); return; }
         if (!AuditRenewableItemInstances()) { RejectPersistentLevel("N3C renewable association audit failed"); return; }
         std::vector<PersistentItemInstance> pending;
+        std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> freshResources;
         std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> seen;
         // Stage the association changes and rebinds until the world batch succeeds.
         const bool renewOnArrival=g_persistentSlotPhase==0 && g_persistentRevisit &&
@@ -4069,6 +4073,7 @@ static void RegisterLevelPersistentItems()
     		item.location.rz = entity.rz;
 
             pending.push_back(item);
+            if (entity.eleprof.iscollectable == 2) freshResources.insert(instance);
         }
         // Unresolved legacy items may still participate in legacy gameplay. Do not
         // represent a partially registered level as safe for authoritative saving.
@@ -4092,6 +4097,7 @@ static void RegisterLevelPersistentItems()
         // All potentially allocating association operations occurred before the
         // registry batch. Swap and POD identity assignment commit the rebinds.
         g_renewableItemInstances.swap(nextRenewables);
+        g_persistentFreshResourceQuantities.swap(freshResources);
         for(const auto& row:rebinds)t.entityelement[row.e].persistentGUID=row.current;
         if (kPersistentVerboseDiagnostics)
         {
@@ -5053,6 +5059,7 @@ void game_freegame ( void )
 	g_bPersistentInitialLevelSetup = false; //See header for details
 	// Release persistent item state at game-session termination.
 	g_persistentItemRegistry.Clear();
+    g_persistentFreshResourceQuantities.clear();
 	ClearPersistentSessionIntegrity();
 	ClearRuntimeInventoryContainerBindings();
 	g_persistentContainerRegistry.Clear();

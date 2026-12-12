@@ -130,10 +130,9 @@ function armour_main(e)
 	end
 
 	local tusedvalue = GetEntityUsed(e)
-	if tusedvalue > 0 then
+	if tusedvalue > 0 and SetEntityUsed(e,tusedvalue*-1) ~= false then
 		-- if this is a resource, it will deplete qty and set used to zero
 		PromptDuration(armour[e].useage_text,2000)
-		SetEntityUsed(e,tusedvalue*-1)
 		use_item_now[e] = 1
 	end
 	local addquantity = 0
