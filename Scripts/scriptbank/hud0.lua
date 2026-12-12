@@ -76,6 +76,96 @@ hud0_quest_image = {}
 
 hud0_buttonPressed = 0
 
+-- Phase 4C.5e.2a: read-only crafting plan. No inventory mutations.
+local function craftPlan()
+    local function trim(s) return (s:match("^%s*(.-)%s*$")) end
+    local function reject(reason) return nil, reason end
+    local recipes = "inventory:craft"
+    if GetInventoryQuantity(recipes) ~= 1 then return reject("Select exactly one recipe") end
+    local recipe = GetInventoryItem(recipes, 1)
+    if recipe <= 0 then return reject("Invalid recipe") end
+    local style = GetCollectionItemAttribute(recipe, "style")
+    if style:sub(1,6) ~= "recipe" then return reject("Not a recipe") end
+    local class = style:sub(8)
+    if g_CraftingClass ~= "" and class ~= "" and class ~= g_CraftingClass then return reject("Wrong crafting class") end
+    local name = GetCollectionItemAttribute(recipe, "description")
+    local output = 0
+    for ee = 1, g_EntityElementMax do
+        if g_Entity[ee] ~= nil and GetEntityName(ee) == name and (GetEntityCollectable(ee) == 1 or GetEntityCollectable(ee) == 2) then
+            output = ee
+            break
+        end
+    end
+    if output == 0 then return reject("Missing output template: " .. name) end
+    if type(g_UserGlobalContainer) ~= "string" or g_UserGlobalContainer == "" then return reject("Invalid ingredient container") end
+    local container = "inventory:" .. g_UserGlobalContainer
+    if container:lower() == recipes or container:lower() == "inventory:player" then return reject("Invalid ingredient container") end
+    local required, order = {}, {}
+    local raw = GetCollectionItemAttribute(recipe, "ingredients")
+    for token in (raw .. ","):gmatch("(.-),") do
+        local key = trim(token):lower()
+        if key == "" then return reject("Empty ingredient") end
+        if required[key] == nil then required[key] = 0; order[#order+1] = key end
+        required[key] = required[key] + 1
+    end
+    local plan = {container=container, output=output, name=name, rows={}}
+    local remaining, seen, guids = {}, {}, {}
+    for _, key in ipairs(order) do remaining[key] = required[key] end
+    for i = 1, GetInventoryQuantity(container) do
+        local collection = GetInventoryItem(container, i)
+        if collection > 0 then
+            local key = trim(GetCollectionItemAttribute(collection, "title")):lower()
+            if remaining[key] and remaining[key] > 0 then
+                local entity = GetInventoryItemID(container, i)
+                if entity <= 0 or seen[entity] then return reject("Invalid or duplicate ingredient entity") end
+                local kind = GetEntityCollectable(entity)
+                if kind ~= 1 and kind ~= 2 then return reject("Invalid ingredient type") end
+                local qty = kind == 2 and GetEntityQuantity(entity) or 1
+                local guid = GetEntityGUID(entity)
+                if not guid or guid == "00000000-0000-0000-0000-000000000000" or guids[guid] then return reject("Invalid or duplicate ingredient GUID") end
+                if qty < 1 or qty > 2147483647 or qty % 1 ~= 0 then return reject("Invalid ingredient quantity") end
+                local slot = GetInventoryItemSlot(container,i)
+                if slot < 0 or slot > 2147483647 or slot % 1 ~= 0 then return reject("Invalid ingredient slot") end
+                seen[entity], guids[guid] = true, true
+                local take = math.min(qty, remaining[key])
+                remaining[key] = remaining[key] - take
+                plan.rows[#plan.rows+1] = {entity=entity, guid=guid, quantity=qty, consume=take, slot=slot}
+            end
+        end
+    end
+    for _, key in ipairs(order) do
+        if remaining[key] > 0 then return reject("Insufficient "..key.." | Required="..required[key].." Available="..(required[key]-remaining[key])) end
+    end
+    return plan
+end
+
+local function reportCraftPlan()
+    if type(CommitPersistentCraft) ~= "function" or type(GetEntityGUID) ~= "function" then
+        PromptDuration("Crafting transaction API unavailable", 5000)
+        return
+    end
+    local plan, reason = craftPlan()
+    if not plan then
+        if type(PersistentCraftDiagnostic) == "function" then PersistentCraftDiagnostic("Rejected: " .. reason) end
+        PromptDuration(reason, 5000)
+        return
+    end
+    local args = {plan.container, plan.output}
+    for _, row in ipairs(plan.rows) do
+        args[#args+1] = row.entity
+        args[#args+1] = row.guid
+        args[#args+1] = row.quantity
+        args[#args+1] = row.consume
+        args[#args+1] = row.slot
+    end
+    if CommitPersistentCraft((table.unpack or unpack)(args)) == true then
+        g_UserGlobalContainerRefresh = 1
+        PromptDuration("Crafted: " .. plan.name, 3000)
+    else
+        PromptDuration("Crafting transaction rejected", 5000)
+    end
+end
+
 function hud0.init()
  -- initialise all globals
  InitScreen("HUD0")
@@ -1317,110 +1407,7 @@ function hud0.main()
 				end
 				
 				if actionOnScreen == 103 then
-					-- CRAFT recipe from inventory:craft
-					local inventorycontainer = "inventory:craft"
-					local tinventoryindex = GetInventoryQuantity(inventorycontainer)
-					if tinventoryindex == 1 then
-						-- determine if can craft 'nameofitemtomake'
-						local tcollectionindex = GetInventoryItem(inventorycontainer,tinventoryindex)
-						local nameofitemtomake = GetCollectionItemAttribute(tcollectionindex,"description")						
-						local anyee = 0
-						for ee = 1, g_EntityElementMax, 1 do
-							if e ~= ee then
-								if g_Entity[ee] ~= nil then
-									if GetEntityName(ee) == nameofitemtomake then
-										anyee = ee
-										break
-									end
-								end
-							end
-						end
-						if anyee > 0 then
-							-- check then eat ingredients
-							local listofitems = {}
-							local listofitemscount = 0							
-							local haveallingredients = 0
-							for twopasses = 1, 2, 1 do
-								haveallingredients = 1
-								local ingredientsneeded = GetCollectionItemAttribute(tcollectionindex,"ingredients")
-								while string.len(ingredientsneeded) > 0 do
-									i, j = string.find(ingredientsneeded,",")
-									if i ~= nil then
-										nextingredient = string.sub(ingredientsneeded,1,i-1)
-										ingredientsneeded = string.sub(ingredientsneeded,i+1,-1)
-									else
-										nextingredient = ingredientsneeded
-										ingredientsneeded = ""
-									end
-									if string.len(nextingredient) > 0 then
-										local inventorycontainer = "inventory:"..g_UserGlobalContainer
-										local tinventoryqty = GetInventoryQuantity(inventorycontainer)
-										local wehavethisone = 0
-										for tinventoryindex = 1, tinventoryqty, 1 do
-											local dowehavethisitem = GetInventoryItem(inventorycontainer,tinventoryindex)
-											local nameofingredientitem = GetCollectionItemAttribute(dowehavethisitem,"title")
-											local tstring1 = string.upper(nextingredient)
-											local tstring2 = string.upper(nameofingredientitem)
-											if tstring1 == tstring2 then
-												wehavethisone = 1
-												if twopasses == 2 then
-													-- mark for consumption
-													local entityindex = GetInventoryItemID(inventorycontainer,tinventoryindex)
-													if entityindex > 0 then
-														listofitemscount=listofitemscount+1
-														listofitems[listofitemscount] = entityindex
-													end
-												end
-											end
-										end
-										if wehavethisone == 0 then
-											haveallingredients = 0
-											break
-										end
-									end
-								end
-								if twopasses == 1 and haveallingredients == 0 then
-									break
-								end
-							end
-							if haveallingredients == 1 then
-								-- consume used items
-								local inventorycontainer = "inventory:"..g_UserGlobalContainer
-								local cycleuntilnomoretransfers = 1
-								while cycleuntilnomoretransfers == 1 do
-									cycleuntilnomoretransfers = 0 
-									local tinventoryqty = GetInventoryQuantity(inventorycontainer)
-									for tinventoryindex = 1, tinventoryqty, 1 do
-										local entityindex = GetInventoryItemID(inventorycontainer,tinventoryindex)
-										for tlistindex = 1, listofitemscount, 1 do
-											if listofitems[tlistindex] == entityindex then
-												local tcollectionindex = GetInventoryItem(inventorycontainer,tinventoryindex)
-												local tqty = 1
-												if GetEntityCollectable(entityindex) == 2 then
-													tqty = GetEntityQuantity(entityindex)
-												end
-												tqty = tqty - 1
-												if tqty <= 0 then
-													SetEntityCollected(entityindex,0,0)
-													SetEntityActive(entityindex,1)
-													Destroy(entityindex)
-													cycleuntilnomoretransfers = 1
-													break
-												else
-													if GetEntityCollectable(entityindex) == 2 then
-														SetEntityQuantity(entityindex,tqty)
-													end
-												end
-											end
-										end
-									end
-								end
-								-- create new item
-								local newe = SpawnNewEntity(anyee)
-								SetEntityCollected(newe,1,-1)
-							end
-						end
-					end
+					reportCraftPlan()
 				end
 				if actionOnScreen == 104 then
 					-- ACCEPT on QUEST screen
