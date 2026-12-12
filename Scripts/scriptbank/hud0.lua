@@ -257,6 +257,7 @@ function hud0.refreshHUD()
 					if hud0_itemindexmaxslotused > itemcount then itemcount = hud0_itemindexmaxslotused end
 				end
 				if panelname == "inventory:hotkeys" then playercontainer = 2 end
+				if panelname == "inventory:craft" then playercontainer = 4 end -- refresh recipe slots from native inventory
 				if panelname == "inventory:container" then playercontainer = 3 inventorycontainer = "inventory:"..g_UserGlobalContainer end
 				if playercontainer > 0 then
 					if playercontainer == 3 and g_UserGlobalContainer ~= g_UserGlobalContainerLast then
@@ -771,12 +772,20 @@ function hud0.main()
 												local inventorycontainerTo = panelnameTo
 												if inventorycontainerFrom == "inventory:container" then inventorycontainerFrom = "inventory:"..g_UserGlobalContainer end
 												if inventorycontainerTo == "inventory:container" then inventorycontainerTo = "inventory:"..g_UserGlobalContainer end
+												local moved = false
 												if entityindex ~= nil and entityindex > 0 then
-													MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex)
-												else
-													MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,collectionindex,0,placedatitemindex)
+													moved = MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex,hud0_gridSelectedIndex)
+												elseif entityindex == 0 and collectionindex ~= nil then
+													moved = MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,collectionindex,0,placedatitemindex,hud0_gridSelectedIndex)
 												end
-												g_UserGlobalContainerRefresh = 1
+												if moved then
+													g_UserGlobalContainerRefresh = 1
+													-- Rebuild from native slots, including resource merges.
+													hud0_gridSelected = 0
+													hud0_gridSelectedIndex = -1
+												else
+													PromptDuration("Item transfer failed",2000)
+												end
 											else
 												-- add to new location as we removed it above
 												local suggestedslotvalid = -1
@@ -793,15 +802,17 @@ function hud0.main()
 													g_UserGlobalContainerRefresh = 1
 												end
 											end
-											-- finish movement																		
-											hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-											hud0_playercontainer_img[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_img[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-											hud0_playercontainer_e[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-											hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = nil
-											hud0_playercontainer_img[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = nil
-											hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = 0
-											hud0_gridSelected = gridi
-											hud0_gridSelectedIndex = placedatitemindex
+											if entityindex ~= 0 then
+												-- finish movement
+												hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
+												hud0_playercontainer_img[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_img[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
+												hud0_playercontainer_e[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
+												hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = nil
+												hud0_playercontainer_img[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = nil
+												hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = 0
+												hud0_gridSelected = gridi
+												hud0_gridSelectedIndex = placedatitemindex
+											end
 										end
 									end
 								end
@@ -1208,7 +1219,8 @@ function hud0.main()
 							for tinventoryindex = 1, tinventoryqty, 1 do
 								local tcollectionindex = GetInventoryItem(inventorycontainer,tinventoryindex)
 								local tcollectionslot = GetInventoryItemSlot(inventorycontainer,tinventoryindex)
-								if tcollectionindex == selecteditemcontainerID and tcollectionslot == hud0_gridSelectedIndex then
+								if tcollectionindex == selecteditemcontainerID and tcollectionslot == hud0_gridSelectedIndex
+									and GetInventoryItemID(inventorycontainer,tinventoryindex) == hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] then
 									if actionOnObject == 1 then
 										-- DROP
 										local entityindex = GetInventoryItemID(inventorycontainer,tinventoryindex)
@@ -1324,37 +1336,17 @@ function hud0.main()
 														tradeSucceeded = TransferPersistentResourceQuantity(source,target,1)
 													end
 												elseif validTarget and qty == 1 then
-													-- MoveInventoryItem returns no status; verify the actual result.
-													MoveInventoryItem(tinventorysource,tinventorydest,-1,source,-1)
-													local sourceHasItem, destinationHasItem, destinationHasTarget = false,false,false
-													for n = 1, GetInventoryQuantity(tinventorysource) do
-														if GetInventoryItemID(tinventorysource,n) == source then sourceHasItem = true end
-													end
-													for n = 1, GetInventoryQuantity(tinventorydest) do
-														if GetInventoryItem(tinventorydest,n) == tcollectionindex then
-															local candidate = GetInventoryItemID(tinventorydest,n)
-															if candidate == source then destinationHasItem = true end
-															if candidate == target then destinationHasTarget = true end
-														end
-													end
-													if target == 0 then
-														tradeSucceeded = not sourceHasItem and destinationHasItem and GetEntityQuantity(source) == 1
-													else
-														tradeSucceeded = not sourceHasItem and not destinationHasItem and destinationHasTarget
-															and GetEntityQuantity(source) == 0 and GetEntityQuantity(target) == targetQty + 1
-													end
+													-- Native returns true only after committing the exact move.
+													tradeSucceeded = MoveInventoryItem(tinventorysource,tinventorydest,-1,source,-1,GetInventoryItemSlot(tinventorysource,tinventoryindex))
 												end
 											elseif source >= 0 then
-												-- Preserve the stock whole-item trade; do not charge for a no-op.
-												local beforeSource = GetInventoryQuantity(tinventorysource)
-												local beforeDest = GetInventoryQuantity(tinventorydest)
+												-- Exact source slot prevents selecting another collection-only row.
+												local sourceSlot = GetInventoryItemSlot(tinventorysource,tinventoryindex)
 												if source > 0 then
-													MoveInventoryItem(tinventorysource,tinventorydest,-1,source,-1)
+													tradeSucceeded = MoveInventoryItem(tinventorysource,tinventorydest,-1,source,-1,sourceSlot)
 												else
-													MoveInventoryItem(tinventorysource,tinventorydest,tcollectionindex,0,-1)
+													tradeSucceeded = MoveInventoryItem(tinventorysource,tinventorydest,tcollectionindex,0,-1,sourceSlot)
 												end
-												tradeSucceeded = GetInventoryQuantity(tinventorysource) == beforeSource - 1
-													and GetInventoryQuantity(tinventorydest) == beforeDest + 1
 											end
 											g_UserGlobalContainerRefresh = 1
 											if tradeSucceeded then
@@ -1394,9 +1386,9 @@ function hud0.main()
 							for n = 1, before do
 								local entity = GetInventoryItemID(inventorycontainer,n)
 								if entity > 0 then
-									MoveInventoryItem(inventorycontainer,"inventory:player",-1,entity,-1)
+									MoveInventoryItem(inventorycontainer,"inventory:player",-1,entity,-1,GetInventoryItemSlot(inventorycontainer,n))
 								elseif entity == 0 then
-									MoveInventoryItem(inventorycontainer,"inventory:player",GetInventoryItem(inventorycontainer,n),0,-1)
+									MoveInventoryItem(inventorycontainer,"inventory:player",GetInventoryItem(inventorycontainer,n),0,-1,GetInventoryItemSlot(inventorycontainer,n))
 								end
 								if GetInventoryQuantity(inventorycontainer) < before then break end
 							end

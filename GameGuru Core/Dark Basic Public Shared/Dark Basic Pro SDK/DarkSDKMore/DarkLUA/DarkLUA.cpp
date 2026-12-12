@@ -11223,237 +11223,142 @@ void darklua_refreshhaskeystatefor(LPSTR keyobjectname)
 }
 int MoveInventoryItem (lua_State* L)
 {
-	lua = L;
-	int n = LUA_GETTOP(L);
-	if (n < 5) return 0;
-	char pNameOfInventoryFrom[512];
-	strcpy(pNameOfInventoryFrom, lua_tostring(L, 1));
-	int collectionindex = lua_tonumber(L, 3);
-	int entityindex = lua_tonumber(L, 4);
-	int bothplayercontainersfrom = FindInventoryIndex(pNameOfInventoryFrom);
-	if (bothplayercontainersfrom >= 0)
-	{
-		bool bNeedToRecreateContainerFrom = false;
-		char pNameOfInventoryTo[512];
-		strcpy(pNameOfInventoryTo, lua_tostring(L, 2));
-		int bothplayercontainersto = FindInventoryIndex(pNameOfInventoryTo);
-		if (bothplayercontainersto >= 0)
-		{
-			int slotindex = lua_tonumber(L, 5);
-			if (bothplayercontainersfrom == bothplayercontainersto)
-			{
-				// moved within same container
-				int iListSize = t.inventoryContainer[bothplayercontainersfrom].size();
-				for (int n = 0; n < iListSize; n++)
-				{
-					if (slotindex != -1)
-					{
-						if (collectionindex == -1)
-						{
-							if (t.inventoryContainer[bothplayercontainersfrom][n].e == entityindex)
-							{
-								auto& item =
-									t.inventoryContainer[bothplayercontainersfrom][n];
+    lua = L;
+    const auto result = [L](bool ok) { lua_pushboolean(L, ok); return 1; };
+    const int argc = LUA_GETTOP(L);
+    if (argc != 5 && argc != 6) return result(false);
+    if (RejectLegacyTransitionItemWrite() || PersistentGameSlotStatus() != 0 ||
+        g_persistentItemRegistry.IsIntegrityBlocked()) return result(false);
 
-								item.slot = slotindex;
+    // Sixth argument: exact original slot, in addition to entity/definition.
+    // Five-argument callers may still select an unambiguous item by identity.
+    const bool exact = argc == 6;
+    char fromName[512], toName[512];
+    for (int i = 1; i <= 2; ++i)
+    {
+        size_t len = 0;
+        const char* name = lua_tolstring(L, i, &len);
+        if (!name || len >= 512 || strlen(name) != len) return result(false);
+        strcpy(i == 1 ? fromName : toName, name);
+    }
+    for (int i = 3; i <= argc; ++i)
+    {
+        const lua_Number value = lua_tonumber(L, i);
+        if (lua_type(L, i) != LUA_TNUMBER || !std::isfinite(value) ||
+            value < -1 || value > 2147483647.0 || std::floor(value) != value)
+            return result(false);
+    }
+    const int collection = lua_tonumber(L, 3), entity = lua_tonumber(L, 4);
+    const int destinationSlot = lua_tonumber(L, 5);
+    const int sourceSlot = exact ? lua_tonumber(L, 6) : -1;
+    if ((collection == -1 && entity <= 0) || (collection != -1 && collection <= 0) ||
+        (exact && (sourceSlot < 0 || (collection != -1 && entity != 0)))) return result(false);
+    const int from = FindInventoryIndex(fromName), to = FindInventoryIndex(toName);
+    if (from < 0) return result(false);
+    auto& source = t.inventoryContainer[from];
+    int index = -1;
+    for (int i = 0; i < source.size(); ++i)
+    {
+        const auto& entry = source[i];
+        if (entry.e < 0 || (exact && entry.slot != sourceSlot)) continue;
+        const bool matches = collection == -1 ? entry.e == entity :
+            entry.collectionID == collection && (!exact || entry.e == 0);
+        if (!matches) continue;
+        if (index != -1) return result(false); // never guess between duplicate matches
+        index = i;
+    }
+    if (index < 0) return result(false);
+    inventoryContainerType item = source[index];
+    if (item.slot < 0 || item.collectionID <= 0 || item.collectionID > g_collectionList.size())
+        return result(false);
 
-								if (item.e > 0 &&
-									item.e < t.entityelement.size())
-								{
-									SyncPersistentInventoryLocation(
-										"Reposition", bothplayercontainersfrom, item);
-								}
-								break;
-							}
-						}
-						else
-						{
-							if (t.inventoryContainer[bothplayercontainersfrom][n].collectionID == collectionindex)
-							{
-								auto& item =
-									t.inventoryContainer[bothplayercontainersfrom][n];
+    const PersistentItemInstance* record = nullptr;
+    if (item.e > 0)
+    {
+        if (item.e >= t.entityelement.size()) return result(false);
+        const auto& physical = t.entityelement[item.e];
+        if (physical.bankindex <= 0 || IsPersistentGUIDEmpty(item.persistentGUID) ||
+            !IsEqualGUID(item.persistentGUID, physical.persistentGUID)) return result(false);
+        record = g_persistentItemRegistry.Find(item.persistentGUID);
+        if (!record) return result(false);
+    }
+    else if (!IsPersistentGUIDEmpty(item.persistentGUID)) return result(false);
 
-								item.slot = slotindex;
+    // Legacy explicit limbo removal is only safe for an already retired stack.
+    // Unknown nonempty container names must never remove inventory entries.
+    if (to < 0)
+    {
+        if (exact || toName[0] != '\0' || !record ||
+            record->location.type != ItemLocationType::Destroyed ||
+            t.entityelement[item.e].eleprof.iscollectable != 2 ||
+            t.entityelement[item.e].eleprof.quantity != 0) return result(false);
+        source.erase(source.begin() + index);
+        return result(true);
+    }
+    if (record)
+    {
+        const auto& physical = t.entityelement[item.e];
+        if (!ValidatePersistentResourceOwner(item.e, *record) ||
+            (physical.eleprof.iscollectable == 2 ?
+                physical.eleprof.quantity <= 0 || physical.eleprof.quantity != record->quantity :
+                record->quantity != 1)) return result(false);
+    }
+    auto& destination = t.inventoryContainer[to];
+    if (from == to && destinationSlot < 0) return result(false);
+    item.slot = destinationSlot;
+    if (item.slot == -1)
+    {
+        item.slot = 0;
+        while (std::any_of(destination.begin(), destination.end(),
+            [&item](const inventoryContainerType& entry) { return entry.slot == item.slot; })) ++item.slot;
+    }
+    for (int i = 0; i < destination.size(); ++i)
+        if (destination[i].slot == item.slot && (from != to || i != index)) return result(false);
 
-								if (item.e > 0 &&
-									item.e < t.entityelement.size())
-								{
-									SyncPersistentInventoryLocation(
-										"Reposition", bothplayercontainersfrom, item);
-								}
-								break;
-							}
-						}
-					}
-				}
-			}
-			else
-			{
-				// different containers
-				int iListSize = t.inventoryContainer[bothplayercontainersfrom].size();
-				for (int n = 0; n < iListSize; n++)
-				{
-					bool bMatch = false;
-					if (collectionindex == -1)
-					{
-						if (t.inventoryContainer[bothplayercontainersfrom][n].e == entityindex)
-							bMatch = true;
-					}
-					else
-					{
-						if (t.inventoryContainer[bothplayercontainersfrom][n].collectionID == collectionindex)
-							bMatch = true;
-					}
-					if (bMatch==true)
-					{
-						// create item (DEPRECIATED)
-						/*inventoryContainerType item;
-						item.e = t.inventoryContainer[bothplayercontainersfrom][n].e;
-						item.collectionID = t.inventoryContainer[bothplayercontainersfrom][n].collectionID;
-						item.slot = slotindex;*/
+    if (from == to)
+    {
+        if (record && !SyncPersistentInventoryLocation("Reposition", from, item)) return result(false);
+        source[index].slot = item.slot;
+        return result(true);
+    }
 
-						// Copy the existing item, preserving its persistent identity.
-						inventoryContainerType item =
-							t.inventoryContainer[bothplayercontainersfrom][n];
-
-						item.slot = slotindex;
-						if (item.slot == -1)
-						{
-							item.slot = 0;
-							while (1)
-							{
-								bool bCanIUseThisSlot = true;
-								for (int nn = 0; nn < t.inventoryContainer[bothplayercontainersto].size(); nn++)
-								{
-									if (t.inventoryContainer[bothplayercontainersto][nn].slot == item.slot)
-									{
-										bCanIUseThisSlot = false;
-										break;
-									}
-								}
-								if (bCanIUseThisSlot == false)
-									item.slot++;
-								else
-									break;
-							}
-						}
-						// add new item or increase resource quantity
-						bool bWeAddedToQuantityOfAnother = false;
-						if ( item.e > 0 && t.entityelement[item.e].eleprof.iscollectable == 2)
-						{
-							int iListToSize = t.inventoryContainer[bothplayercontainersto].size();
-							for (int n = 0; n < iListToSize; n++)
-							{
-								if (t.inventoryContainer[bothplayercontainersto][n].collectionID == item.collectionID)
-								{
-									// can add to resource, no need to create new item in dest
-									int ee = t.inventoryContainer[bothplayercontainersto][n].e;
-									if (ee > 0)
-									{
-										int iQtyToAdd = t.entityelement[item.e].eleprof.quantity;
-										if (iQtyToAdd < 1) iQtyToAdd = 1;
-
-										// Synchronize the resource merge before modifying
-										// the physical entity quantities.
-										if (!SyncPersistentResourceMerge(
-											"Transfer",
-											bothplayercontainersto,
-											t.inventoryContainer[bothplayercontainersto][n],
-											item.e,
-											item.persistentGUID,
-											iQtyToAdd))
-											return 0;
-
-										t.entityelement[ee].eleprof.quantity += iQtyToAdd;
-										t.entityelement[item.e].eleprof.quantity = 0;
-										bWeAddedToQuantityOfAnother = true;
-										break;
-									}
-								}
-							}
-						}
-						if (bWeAddedToQuantityOfAnother == false)
-						{
-							// add new item to dest
-							t.inventoryContainer[bothplayercontainersto].push_back(item);
-
-							DebugPersistentInventoryItem(
-								"Transfer", bothplayercontainersto, item);
-
-							if (item.e > 0 &&
-								item.e < t.entityelement.size())
-							{
-								SyncPersistentInventoryLocation(
-									"Transfer", bothplayercontainersto, item);
-							}
-						}
-						// Remove the source only after the destination operation completes.
-						t.inventoryContainer[bothplayercontainersfrom][n].e = -2;
-						bNeedToRecreateContainerFrom = true;
-						// ensure activate and deactivate entity as it passes from player/hotkeys to shop/chest/etc
-						if (item.e > 0)
-						{
-							if (bothplayercontainersto == 0 || bothplayercontainersto == 1)
-							{
-								if (bothplayercontainersto == 0) t.entityelement[item.e].collected = 1;
-								if (bothplayercontainersto == 1) t.entityelement[item.e].collected = 2;
-								darklua_refreshhaskeystatefor(t.entityelement[item.e].eleprof.name_s.Get());
-								t.entityelement[item.e].active = 1;
-							}
-							else
-							{
-								t.entityelement[item.e].active = 0;
-								t.entityelement[item.e].collected = 0;
-								darklua_refreshhaskeystatefor(t.entityelement[item.e].eleprof.name_s.Get());
-							}
-						}
-						break;
-					}
-				}
-			}
-		}
-		else
-		{
-			// moving item to limbo (for resources that hit zero quantity)
-			int iListSize = t.inventoryContainer[bothplayercontainersfrom].size();
-			for (int n = 0; n < iListSize; n++)
-			{
-				bool bMatch = false;
-				if (collectionindex == -1)
-				{
-					if (t.inventoryContainer[bothplayercontainersfrom][n].e == entityindex)
-						bMatch = true;
-				}
-				else
-				{
-					if (t.inventoryContainer[bothplayercontainersfrom][n].collectionID == collectionindex)
-						bMatch = true;
-				}
-				if (bMatch == true)
-				{
-					// remove (below)
-					t.inventoryContainer[bothplayercontainersfrom][n].e = -2;
-					bNeedToRecreateContainerFrom = true;
-					break;
-				}
-			}
-		}
-		if ( bNeedToRecreateContainerFrom == true)
-		{
-			std::vector <inventoryContainerType> inventoryContainerTemp;
-			inventoryContainerTemp.clear();
-			int iListSize = t.inventoryContainer[bothplayercontainersfrom].size();
-			for (int n = 0; n < iListSize; n++)
-			{
-				if (t.inventoryContainer[bothplayercontainersfrom][n].e != -2)
-				{
-					inventoryContainerTemp.push_back(t.inventoryContainer[bothplayercontainersfrom][n]);
-				}
-			}
-			t.inventoryContainer[bothplayercontainersfrom] = inventoryContainerTemp;
-		}
-	}
-	return 0;
+    // Resource merges already have an atomic registry operation. Verify both
+    // runtime owners, and commit before modifying either physical quantity.
+    bool merged = false;
+    if (record && t.entityelement[item.e].eleprof.iscollectable == 2)
+    {
+        for (const auto& target : destination)
+        {
+            if (target.collectionID != item.collectionID || target.e <= 0) continue;
+            if (target.e >= t.entityelement.size()) return result(false);
+            const auto* targetRecord = g_persistentItemRegistry.Find(target.persistentGUID);
+            if (!targetRecord || !ValidatePersistentResourceOwner(target.e, *targetRecord)) return result(false);
+            const int quantity = t.entityelement[item.e].eleprof.quantity;
+            if (!SyncPersistentResourceMerge("Transfer", to, target, item.e, item.persistentGUID, quantity))
+                return result(false);
+            t.entityelement[target.e].eleprof.quantity += quantity;
+            t.entityelement[item.e].eleprof.quantity = 0;
+            merged = true;
+            break;
+        }
+    }
+    if (!merged)
+    {
+        // Reserve before committing so the destination insert needs no allocation.
+        destination.reserve(destination.size() + 1);
+        if (record && !SyncPersistentInventoryLocation("Transfer", to, item)) return result(false);
+        destination.push_back(item);
+        DebugPersistentInventoryItem("Transfer", to, item);
+    }
+    source.erase(source.begin() + index);
+    if (item.e > 0)
+    {
+        auto& physical = t.entityelement[item.e];
+        physical.collected = to == 0 ? 1 : (to == 1 ? 2 : 0);
+        physical.active = (to == 0 || to == 1) ? 1 : 0;
+        darklua_refreshhaskeystatefor(physical.eleprof.name_s.Get());
+    }
+    return result(true);
 }
 int DeleteAllInventoryContainers (lua_State* L)
 {
