@@ -112,10 +112,14 @@ function hot_key_main(e)
 	
 	if status[e] == "hotkey" then
 		--Check for Resource --
+		if tobeused[e] > 0 and (GetEntityCollected(tobeused[e]) ~= 1 or GetEntityUsed(tobeused[e]) ~= 0 or
+			(GetEntityCollectable(tobeused[e]) == 2 and GetEntityQuantity(tobeused[e]) <= 0)) then
+			tobeused[e] = 0
+		end
 		if hotkey[e].resource_name > "" and tobeused[e] == 0 then
 			for ee = 1, g_EntityElementMax do
 				if ee ~= nil and g_Entity[ee] ~= nil then
-					if string.lower(GetEntityName(ee)) == hotkey[e].resource_name and GetEntityCollected(ee) == 1 and GetEntityUsed(ee) ~= -1 then
+					if string.lower(GetEntityName(ee)) == hotkey[e].resource_name and GetEntityCollected(ee) == 1 and GetEntityUsed(ee) == 0 and (GetEntityCollectable(ee) ~= 2 or GetEntityQuantity(ee) > 0) then
 						tobeused[e] = ee						
 						break
 					end
@@ -134,10 +138,11 @@ function hot_key_main(e)
 		end
 		
 		if tobeused[e] > 0 then
-			local sptextx = (hotkey[e].screen_scale/sp_aspect1[e])/2
+			local sptextx = (hotkey[e].screen_scale/(sp_aspect1[e] or 1))/2
 			local sptexty = hotkey[e].screen_scale*1.2
 			TextCenterOnX(hotkey[e].screen_position_x+sptextx,hotkey[e].screen_position_y+sptexty,1, hotkey[e].activation_prompt)
-			if g_InKey == string.lower(hotkey[e].activation_key) or g_InKey == tostring(hotkey[e].activation_key) and keypressed[e] == 0 then
+			if (g_InKey == string.lower(hotkey[e].activation_key) or g_InKey == tostring(hotkey[e].activation_key)) and keypressed[e] == 0 and doonce[e] == 0 then
+				if SetEntityUsed(tobeused[e],-1,true) ~= true then return end
 				icontimer[e] = g_Time + 1000
 				keypressed[e] = 1
 				PlayNon3DSound(e,0)
@@ -157,14 +162,15 @@ function hot_key_main(e)
 							doonce[e] = 1
 						end						
 					end
-					SetEntityUsed(tobeused[e],1*-1)
-					SetEntityCollected(tobeused[e],0)
-					Destroy(tobeused[e])					
+					if GetEntityCollectable(tobeused[e]) ~= 2 or GetEntityQuantity(tobeused[e]) == 0 then
+						Destroy(tobeused[e])
+					end
+					g_UserGlobalContainerRefresh = 1
 					tobeused[e] = 0
 				end
 			end
 		end	
-		if g_Time < icontimer[e] then PasteSpritePosition(sp_hsicon2[e],hotkey[e].screen_position_x,hotkey[e].screen_position_y) end
+		if g_Time < icontimer[e] and sp_hsicon2[e] ~= nil then PasteSpritePosition(sp_hsicon2[e],hotkey[e].screen_position_x,hotkey[e].screen_position_y) end
 		if g_Time > icontimer[e] then
 			doonce[e] = 0
 			keypressed[e] = 0

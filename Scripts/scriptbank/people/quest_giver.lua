@@ -281,21 +281,24 @@ function quest_giver_main(e)
 						end
 					end					
 					if GetEntityCollected(quest_objno[e]) == 1 then
-						Hide(quest_objno[e])
-						GravityOff(quest_objno[e])
-						CollisionOff(quest_objno[e])
-						ResetPosition(quest_objno[e],g_PlayerPosX,g_PlayerPosY+100,g_PlayerPosZ)
-						if GetDistance(quest_objno[e],quest_recno[e]) <= 200 then
+						-- Measure from the carried-item position without moving its parked representation.
+						local receiver = g_Entity[quest_recno[e]]
+						if receiver and (receiver.x-g_PlayerPosX)^2 + (receiver.y-g_PlayerPosY-100)^2 + (receiver.z-g_PlayerPosZ)^2 <= 200^2 then
 							PromptDuration("Press Q to complete quest",1000)
 							if g_KeyPressQ == 1 then																
 								local ox,oy,oz = U.Rotate3D(0,0,30,math.rad(g_PlayerAngX),math.rad(g_PlayerAngY),math.rad(g_PlayerAngZ))
 								local forwardposx, forwardposy, forwardposz = g_PlayerPosX + ox, g_PlayerPosY + oy, g_PlayerPosZ + oz								
-								GravityOn(quest_objno[e])
-								ResetPosition(quest_objno[e],forwardposx, forwardposy, forwardposz)
-								CollisionOn(quest_objno[e])
-								Show(quest_objno[e])								
-								tquestcomplete = 1
-								SetEntityCollected(quest_objno[e],0)
+								if CommitPersistentItemDrop(quest_objno[e],forwardposx,forwardposy,forwardposz,true) then
+									GravityOn(quest_objno[e])
+									ResetPosition(quest_objno[e],forwardposx,forwardposy,forwardposz)
+									CollisionOn(quest_objno[e])
+									Show(quest_objno[e])
+									SetEntityActive(quest_objno[e],1)
+									g_UserGlobalContainerRefresh = 1
+									tquestcomplete = 1
+								else
+									PromptDuration("Unable to deliver quest item",2000)
+								end
 							end
 						end
 					end

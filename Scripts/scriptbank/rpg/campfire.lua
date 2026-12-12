@@ -166,7 +166,15 @@ function campfire_main(e)
 		fire_z[e] = g_PlayerPosZ + (math.cos(new_y) * 70)
 		if campfire[e].is_deployed == 0 then
 			campfire_deployed[e] = 0
-			if GetEntityCollectable(e) == 1 and GetEntityCollected(e) == 0 then SetEntityCollected(e,1,0) end
+			if GetEntityCollectable(e) == 1 and GetEntityCollected(e) == 0 then
+				local _, accepted = SetEntityCollected(e,1,0)
+				if not accepted then
+					campfire_deployed[e] = 1
+					campfire_state[e] = "deployed"
+				else
+					g_UserGlobalContainerRefresh = 1
+				end
+			end
 		end
 		if campfire[e].is_deployed == 1 then
 			campfire_deployed[e] = 1
@@ -200,11 +208,29 @@ function campfire_main(e)
 		status[e] = "endinit"
 	end		
 	
+	-- A HUD transfer or drop may have changed ownership since the last frame.
+	if GetEntityCollectable(e) == 1 then
+		local collected = GetEntityCollected(e)
+		if collected == 1 then
+			campfire_deployed[e] = 0
+			campfire_state[e] = "out"
+		elseif collected == 0 and campfire_deployed[e] == 0 then
+			campfire_deployed[e] = 1
+			campfire_state[e] = "deployed"
+		elseif collected ~= 0 then
+			return
+		end
+	end
+
 	--Check Resource Items --
+	if tobeused[e] > 0 and (GetEntityCollected(tobeused[e]) ~= 1 or GetEntityUsed(tobeused[e]) ~= 0 or
+		(GetEntityCollectable(tobeused[e]) == 2 and GetEntityQuantity(tobeused[e]) <= 0)) then
+		tobeused[e] = 0
+	end
 	if campfire[e].resource_required > "" and tobeused[e] == 0 then			
 		for ee = 1, g_EntityElementMax do
 			if ee ~= nil and g_Entity[ee] ~= nil then
-				if string.lower(GetEntityName(ee)) == campfire[e].resource_required and GetEntityCollected(ee) == 1 and GetEntityUsed(ee) ~= -1 then
+				if string.lower(GetEntityName(ee)) == campfire[e].resource_required and GetEntityCollected(ee) == 1 and GetEntityUsed(ee) == 0 and (GetEntityCollectable(ee) ~= 2 or GetEntityQuantity(ee) > 0) then
 					tobeused[e] = ee						
 					break
 				end
@@ -244,6 +270,11 @@ function campfire_main(e)
 					if campfire[e].prompt_display == 2 then Prompt("Put-out campfire before pickup") end
 				end					
 				if g_Scancode == 201 and campfire_onoff[e] == "off" then --Pickup
+					if GetEntityCollectable(e) == 1 and GetEntityCollected(e) == 0 then
+						local _, accepted = SetEntityCollected(e,1,0)
+						if not accepted then return end
+						g_UserGlobalContainerRefresh = 1
+					end
 					StopSound(e,2)
 					PlaySound(e,0)
 					campfire_state[e] = "out"
@@ -251,7 +282,6 @@ function campfire_main(e)
 					PromptLocal(e,"")
 					if campfire[e].prompt_display == 1 then PromptDuration(campfire[e].deploy_text,2000) end
 					if campfire[e].prompt_display == 2 then PromptDuration(campfire[e].deploy_text,2000) end
-					if GetEntityCollectable(e) == 1 and GetEntityCollected(e) == 0 then SetEntityCollected(e,1,0) end
 					Hide(campfire[e].particle_number)					
 					SetLightRange(campfire[e].light_number,0)
 					keypressed[e] = 0
@@ -263,12 +293,12 @@ function campfire_main(e)
 	if campfire_deployed[e] == 0 then		
 		new_y = math.rad(g_PlayerAngY)
 		fire_x[e] = g_PlayerPosX + (math.sin(new_y) * 70)
-		fire_y[e] = g_Entity[e]['y']
+		fire_y[e] = GetEntityCollectable(e) == 1 and g_PlayerPosY or g_Entity[e]['y']
 		fire_z[e] = g_PlayerPosZ + (math.cos(new_y) * 70)		
 		Hide(e)
 		CollisionOff(e)
 		SetEntityEmissiveStrength(e,0)
-		ResetPosition(e,fire_x[e],fire_y[e],fire_z[e])
+		if GetEntityCollectable(e) ~= 1 then ResetPosition(e,fire_x[e],fire_y[e],fire_z[e]) end
 		Hide(campfire[e].particle_number)		
 		SetLightRange(campfire[e].light_number,0)
 		terrainheight[e] = GetTerrainHeight(fire_x[e],fire_z[e])
@@ -279,10 +309,17 @@ function campfire_main(e)
 			else
 				newposy[e] = terrainheight[e]
 			end
-			if GetEntityCollectable(e) == 1 and GetEntityCollected(e) == 1 then SetEntityCollected(e,0,0) end
+			if GetEntityCollectable(e) == 1 then
+				if GetEntityCollected(e) ~= 1 or not CommitPersistentItemDrop(e,fire_x[e],newposy[e],fire_z[e],true) then
+					PromptDuration("Unable to deploy campfire",2000)
+					return
+				end
+				g_UserGlobalContainerRefresh = 1
+			end
 			ResetPosition(e,fire_x[e],newposy[e],fire_z[e])
 			PlaySound(e,1)
 			Show(e)
+			SetEntityActive(e,1)
 			campfire_deployed[e] = 1
 			StartTimer(e)
 			campfire_state[e] = "deployed"			
@@ -306,9 +343,13 @@ function campfire_main(e)
 				if tobeused[e] == 0 then
 					keypressed[e] = 0
 				end
-				if tobeused[e] > 0 then
+				if tobeused[e] > 0 and SetEntityUsed(tobeused[e],-1,true) == true then
 					keypressed[e] = 1
-					SetEntityUsed(tobeused[e],1*-1)
+					if GetEntityCollectable(tobeused[e]) ~= 2 or GetEntityQuantity(tobeused[e]) == 0 then
+						Destroy(tobeused[e])
+					end
+					g_UserGlobalContainerRefresh = 1
+					tobeused[e] = 0
 					campfire_onoff[e] = "on"
 					burntime[e] = g_Time + campfire[e].burn_life*1000
 				end
@@ -376,9 +417,6 @@ function campfire_main(e)
 			SetEntityEmissiveStrength(e,0)
 			SetLightRange(campfire[e].light_number,0)
 			keypressed[e] = 0
-			SetEntityCollected(tobeused[e],0)
-			Destroy(tobeused[e])
-			tobeused[e] = 0
 			campfire_onoff[e] = "off"
 			campfire_state[e] = "deployed"
 		end

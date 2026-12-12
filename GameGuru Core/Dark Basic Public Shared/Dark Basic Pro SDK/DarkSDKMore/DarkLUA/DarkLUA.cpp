@@ -1691,8 +1691,9 @@ static int LUA_GETTOP(lua_State* L)
              !IsEqualGUID(current->location.containerGUID, GetRuntimeInventoryContainerGUID(owner)) ||
              !ValidatePersistentResourceOwner(e, *current) || entity.consumed != 0 ||
              (entity.eleprof.iscollectable != 1 && entity.eleprof.iscollectable != 2) ||
-             current->quantity != 1 ||
-             (entity.eleprof.iscollectable == 2 && entity.eleprof.quantity != 1) ||
+             current->quantity <= 0 ||
+             (entity.eleprof.iscollectable == 1 && current->quantity != 1) ||
+             (entity.eleprof.iscollectable == 2 && entity.eleprof.quantity != current->quantity) ||
              entity.obj <= 0 || !ObjectExist(entity.obj))
          {
              OutputDebugStringA("PERSISTENT OWNERSHIP: Drop | Rejected: invalid full-drop owner or representation\n");
@@ -2623,6 +2624,14 @@ static int LUA_GETTOP(lua_State* L)
          entity.eleprof.quantity = previous - 1;
          if (previous > 1) state = 0;
      }
+     // Explicit single-item consumption for external inventory callers. Other
+     // two-argument non-resource usage retains its legacy semantics.
+     else if (state < 0 && entity.eleprof.iscollectable == 1 &&
+         LUA_GETTOP(L) >= 3 && lua_type(L, 3) == LUA_TBOOLEAN && lua_toboolean(L, 3))
+     {
+         if (entity.collected != 1 || entity.consumed != 0 ||
+             !SyncPersistentItemQuantity(e, 1, 0, false, true)) return result(false);
+     }
      entity.consumed = state;
      return result(true);
  }
@@ -2816,7 +2825,8 @@ static int LUA_GETTOP(lua_State* L)
      int newQuantity, bool initialize, bool consume)
  {
      const auto& entity = t.entityelement[e];
-     if (entity.eleprof.iscollectable != 2) return !initialize;
+     if (entity.eleprof.iscollectable != 2 &&
+         !(consume && entity.eleprof.iscollectable == 1)) return !initialize;
      const GUID guid = entity.persistentGUID;
      const auto* current = g_persistentItemRegistry.Find(guid);
      // Unregistered templates, staged creations and legacy quantities retain their
