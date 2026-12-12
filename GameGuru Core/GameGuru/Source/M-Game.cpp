@@ -122,7 +122,8 @@ static bool AuditRenewableItemInstances()
 // Both policies record death at departure; the authored policy decides on arrival.
 extern GUID g_currentLevelGUID;
 using WorldDeathSet = std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual>;
-static std::unordered_map<GUID, WorldDeathSet, PersistentGUIDHash, PersistentGUIDEqual> g_worldDeaths;
+using WorldDeathMap = PersistentSaveSlot::WorldDeathMap;
+static WorldDeathMap g_worldDeaths;
 struct WorldDeathCandidate { int e; GUID guid; bool respawn; bool diedOnPreviousVisit; };
 static std::vector<WorldDeathCandidate> g_worldDeathCandidates;
 
@@ -163,6 +164,10 @@ static bool PreparePersistentWorldDeaths()
             const bool died=previous!=g_worldDeaths.end() && previous->second.count(ent.persistentGUID)!=0;
             g_worldDeathCandidates.push_back({e,ent.persistentGUID,ent.eleprof.respawnOnLevelLoad==1,died});
         }
+        // Saved deaths must still refer to an eligible authored entity on the
+        // loaded map. Do not silently drop a death after an incompatible edit.
+        if(previous!=g_worldDeaths.end())
+            for(const auto& id:previous->second)if(!seen.count(id))return false;
         return true;
     }catch(...){return false;}
 }
@@ -175,7 +180,7 @@ static bool WorldDeathCandidateMatches(const WorldDeathCandidate& c)
         !(t.playercontrol.thirdperson.enabled==1 && t.playercontrol.thirdperson.charactere==c.e);
 }
 
-static bool CapturePersistentWorldDeaths()
+static bool CapturePersistentWorldDeathsInto(WorldDeathMap& target)
 {
     try
     {
@@ -188,19 +193,24 @@ static bool CapturePersistentWorldDeaths()
             if(ent.health<=0 || ent.destroyme==1)next.insert(c.guid);
         }
         const auto count=next.size();
-        if(next.empty())g_worldDeaths.erase(g_currentLevelGUID);
-        else g_worldDeaths[g_currentLevelGUID].swap(next);
+        if(next.empty())target.erase(g_currentLevelGUID);
+        else target[g_currentLevelGUID].swap(next);
         char msg[192];snprintf(msg,sizeof(msg),"N3B: captured level=%s deaths=%zu\n",PersistentGUIDToString(g_currentLevelGUID).c_str(),count);
         OutputDebugStringA(msg);
         return true;
     }catch(...){return false;}
 }
 
-// Used only by the ordinary transition Lua restore, not manual save slots.
+static bool CapturePersistentWorldDeaths()
+{
+    return CapturePersistentWorldDeathsInto(g_worldDeaths);
+}
+
+// The native world state owns dead entities during travel and manual loading.
 // Candidate vector is in ascending entity-index order; no scan per saved field.
 bool PersistentWorldDeathOwnsEntity(int e)
 {
-    if(!g_bPersistentTransitionLegacyRestore || g_persistentSlotPhase!=0 || e<=0)return false;
+    if(e<=0 || !(g_persistentSlotPhase==2 || (g_bPersistentTransitionLegacyRestore && g_persistentSlotPhase==0)))return false;
     const auto it=std::lower_bound(g_worldDeathCandidates.begin(),g_worldDeathCandidates.end(),e,
         [](const WorldDeathCandidate& c,int index){return c.e<index;});
     return it!=g_worldDeathCandidates.end() && it->e==e && it->diedOnPreviousVisit && WorldDeathCandidateMatches(*it);
@@ -208,14 +218,15 @@ bool PersistentWorldDeathOwnsEntity(int e)
 
 static void ApplyPersistentWorldDeaths()
 {
-    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase!=0)return;
+    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase>1)return;
+    const bool exactLoad=g_persistentSlotPhase==1;
     const int oldE=t.e,oldObj=t.obj,oldTObj=t.tobj,oldEntid=t.entid,oldChar=t.tcharanimindex;
     const auto oldCharState=t.charanimstate;
     for(const auto& c:g_worldDeathCandidates)
     {
         if(!c.diedOnPreviousVisit || !WorldDeathCandidateMatches(c))continue;
         auto& ent=t.entityelement[c.e];
-        if(!c.respawn)
+        if(exactLoad || !c.respawn)
         {
             // Restore absence, not a second death event. No damage, XP, loot,
             // explosion, ragdoll or inventory transaction is replayed.
@@ -232,7 +243,7 @@ static void ApplyPersistentWorldDeaths()
             ent.eleprof.phyalways=0;ent.eleprof.aimain=0;ent.eleprof.lootpercentage=0;
             ent.eleprof.cantakeweapon=0;ent.lua.flagschanged=0;
         }
-        OutputDebugStringA((std::string("N3B: ")+(c.respawn?"respawned":"kept destroyed")+
+        OutputDebugStringA((std::string("N3B: ")+(exactLoad?"restored saved death":c.respawn?"respawned":"kept destroyed")+
             " | Entity="+std::to_string(c.e)+" | GUID="+PersistentGUIDToString(c.guid)+"\n").c_str());
     }
     t.e=oldE;t.obj=oldObj;t.tobj=oldTObj;t.entid=oldEntid;t.tcharanimindex=oldChar;t.charanimstate=oldCharState;
@@ -242,12 +253,13 @@ static void PublishPersistentWorldDeathsToLua()
 {
     // Permanent deaths skipped their Init; publish their native state once
     // after GameLoopInit has initialized g_Entity. Fresh respawns keep Init's state.
-    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase!=0)return;
+    if(g_persistentItemRegistry.IsIntegrityBlocked() || g_persistentSlotPhase>1)return;
+    const bool exactLoad=g_persistentSlotPhase==1;
     const int oldE=t.e,oldObj=t.tobj,oldFrame=t.tfrm;
     extern void lua_ensureentityglobalarrayisinitialised(void);
     for(const auto& c:g_worldDeathCandidates)
     {
-        if(c.respawn || !c.diedOnPreviousVisit || !WorldDeathCandidateMatches(c))continue;
+        if((c.respawn && !exactLoad) || !c.diedOnPreviousVisit || !WorldDeathCandidateMatches(c))continue;
         t.e=c.e;t.tobj=t.entityelement[c.e].obj;t.tfrm=0;
         t.entityelement[c.e].lua.firsttime=0;
         lua_ensureentityglobalarrayisinitialised();
@@ -4280,14 +4292,16 @@ bool SavePersistentGameSlot(int slot,const std::string& legacy)
 {
     try {
         if(!PersistentGameSlotEnabled()||g_persistentSlotPhase!=0)return false;
-        // Until N3D the numbered-slot format cannot encode these associations.
-        // Reject before opening or staging a file, never silently lose a generation.
-        if(!g_renewableItemInstances.empty())return PersistentSlotRejected("N3C renewable generations require N3D save support");
-        const auto path=PersistentSlotPath(slot,true);if(path.empty())return false;
         PersistentSaveSlot::Data d;PersistentSnapshot::GuidSet defs;
         d.project=Storyboard.gamename;d.legacy=legacy;
         if(!PersistentSaveSlot::Header(legacy,d.target))return PersistentSlotRejected("invalid legacy save header or incomplete body");
         if(!CapturePersistentSessionSnapshot(d.session,defs)||!CapturePersistentTransitionInventory())return PersistentSlotRejected("snapshot or inventory audit failed");
+        // Snapshot live deaths on the active map without publishing a change
+        // to the running session. Off-map records were captured at departure.
+        d.worldDeaths=g_worldDeaths;d.renewables=g_renewableItemInstances;
+        if(!CapturePersistentWorldDeathsInto(d.worldDeaths))return PersistentSlotRejected("N3D active world death capture failed");
+        if(!PersistentSaveSlot::ValidateTimeline(d))return PersistentSlotRejected("N3D timeline audit failed");
+        const auto path=PersistentSlotPath(slot,true);if(path.empty())return false;
         GetPersistentSlotHotkeys(d.hotkeys);std::string text;
         // The stock directory can be shared by test projects. Never overwrite
         // another project's slot (or an unrecognized legacy/corrupt slot).
@@ -4296,7 +4310,7 @@ bool SavePersistentGameSlot(int slot,const std::string& legacy)
         {
             std::string previous;PersistentSaveSlot::Data old;std::string resolved;
             if((attributes&FILE_ATTRIBUTE_DIRECTORY)||!ReadPersistentSlotText(path.c_str(),previous)||
-                !PersistentSaveSlot::Decode(previous,defs,d.project,old))return PersistentSlotRejected("existing slot is corrupt, foreign or pre-5C; choose an empty slot");
+                !PersistentSaveSlot::Decode(previous,defs,d.project,old))return PersistentSlotRejected("existing slot is corrupt, foreign or pre-N3D; choose an empty slot");
             auto oldTarget=PersistentSaveSlot::Lower(old.target);if(oldTarget.compare(0,8,"mapbank\\")!=0)oldTarget="mapbank\\"+oldTarget;
             if(!PersistentLevelPathKeyFor(oldTarget.c_str(),resolved)||old.session.levels.at(old.session.level)!=resolved)return PersistentSlotRejected("existing slot belongs to another map root");
         }
@@ -4308,6 +4322,8 @@ bool SavePersistentGameSlot(int slot,const std::string& legacy)
         if(!PersistentSaveSlot::Encode(d,defs,text))return PersistentSlotRejected("slot encoding failed after validation");
         OutputDebugStringA((std::string("PHASE5C: slot encoded bytes=")+std::to_string(text.size())+"\n").c_str());
         if(!PublishPersistentSlot(path,text,defs,d.project))return PersistentSlotRejected("verified file publication failed; see stage above");
+        OutputDebugStringA((std::string("N3D: saved death maps=")+std::to_string(d.worldDeaths.size())+
+            " renewable associations="+std::to_string(d.renewables.size())+"\n").c_str());
         OutputDebugStringA((std::string("PHASE5C: slot saved slot=")+std::to_string(slot)+" items="+std::to_string(d.session.items.Count())+" level="+PersistentGUIDToString(d.session.level)+"\n").c_str());return true;
     }catch(...){return false;}
 }
@@ -4320,7 +4336,7 @@ bool BeginPersistentGameSlotLoad(int slot)
         auto next=std::make_unique<PersistentSaveSlot::Data>();PersistentSnapshot::GuidSet defs;std::string text;
         if(!PersistentSlotDefinitions(defs))return PersistentSlotRejected("ambiguous definition identity");
         if(!ReadPersistentSlotText(path.c_str(),text))return PersistentSlotRejected("slot missing or unreadable");
-        if(!PersistentSaveSlot::Decode(text,defs,Storyboard.gamename,*next))return PersistentSlotRejected("slot checksum, project, definition or format mismatch");
+        if(!PersistentSaveSlot::Decode(text,defs,Storyboard.gamename,*next))return PersistentSlotRejected("slot checksum, project, definition or format mismatch (N3D v2 required)");
         // Match a real storyboard map, not an arbitrary relative filename.
         auto target=PersistentSaveSlot::Lower(next->target);if(target.compare(0,8,"mapbank\\")!=0)target="mapbank\\"+target;
         int matches=0,node=-1;for(int i=0;i<STORYBOARD_MAXNODES;++i)if(Storyboard.Nodes[i].used)
@@ -4354,10 +4370,13 @@ static bool ImportPendingPersistentSlot()
         g_persistentPlayerGUID=s.player;g_persistentProjectGUID=s.project;
         g_persistentItemRegistry=std::move(s.items);g_persistentContainerRegistry=std::move(s.containers);
         g_persistentLevelPaths.swap(s.levels);g_persistentAuthoredOrigins.swap(s.origins);
-        // N3D will serialize world deaths and renewable generations. Never leak
-        // associations from the abandoned timeline into an older numbered slot.
-        g_renewableItemInstances.clear();
-        ClearPersistentWorldDeaths();
+        // Replace, never merge, the abandoned timeline. Fresh authored
+        // candidates are constructed after import, before script Init.
+        g_renewableItemInstances.swap(d.renewables);
+        g_worldDeaths.swap(d.worldDeaths);
+        g_worldDeathCandidates.clear();
+        OutputDebugStringA((std::string("N3D: imported death maps=")+std::to_string(g_worldDeaths.size())+
+            " renewable associations="+std::to_string(g_renewableItemInstances.size())+"\n").c_str());
         g_Storyboard_Current_Level=g_persistentSlotTargetNode;
         strcpy(g_Storyboard_Current_fpm,Storyboard.Nodes[g_Storyboard_Current_Level].level_name);
         g_persistentSlotTimeline=true;g_persistentSlotWrittenNodes.clear();g_persistentTransitionCaptured=true;
