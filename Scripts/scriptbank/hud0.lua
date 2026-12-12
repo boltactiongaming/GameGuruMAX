@@ -1251,19 +1251,19 @@ function hud0.main()
 													PromptDuration("Unable to drop resource",2000)
 												end
 											else
-												if panelname == "inventory:hotkeys" and hud0_gridSelectedIndex >= 0 and hud0_gridSelectedIndex <= 9 then
-													RemovePlayerWeapon(1+hud0_gridSelectedIndex)
-												end
-												SetEntityCollected(entityindex,0,0)
-												ResetPosition(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
-												Show(entityindex)
-												SetEntityActive(entityindex,1)
-												if CommitPersistentItemDrop ~= nil then
-													if not CommitPersistentItemDrop(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ) then
-														PromptDuration("Unable to record persistent item drop",2000)
+												-- Native commit validates and removes the unique inventory owner.
+												if type(CommitPersistentItemDrop) == "function"
+													and CommitPersistentItemDrop(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ,true) then
+													if panelname == "inventory:hotkeys" and hud0_gridSelectedIndex >= 0 and hud0_gridSelectedIndex <= 9 then
+														RemovePlayerWeapon(1+hud0_gridSelectedIndex)
 													end
+													ResetPosition(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
+													Show(entityindex)
+													SetEntityActive(entityindex,1)
+													g_UserGlobalContainerRefresh = 1
+												else
+													PromptDuration("Unable to drop item",2000)
 												end
-												g_UserGlobalContainerRefresh = 1
 											end
 										end
 									end

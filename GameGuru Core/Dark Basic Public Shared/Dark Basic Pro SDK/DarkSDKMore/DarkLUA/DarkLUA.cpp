@@ -1595,18 +1595,44 @@ static int LUA_GETTOP(lua_State* L)
 
 	 return true;
  }
- // Synchronize an explicitly completed world drop.
-// Shadow mode: never create a new item identity
-// or interfere with legacy gameplay.
+ // The four-argument form records a legacy completed drop.
+ // The optional true fifth argument commits ownership before uncollecting.
+ static bool ValidatePersistentResourceOwner(int e, const PersistentItemInstance& record);
+ int SetEntityCollectedEx(lua_State* L, bool bForceMode);
  static int CommitPersistentItemDrop(lua_State* L)
  {
 	 lua = L;
 
-	 if (LUA_GETTOP(L) != 4)
+	 const int argc = LUA_GETTOP(L);
+	 const bool atomic = argc == 5 && lua_type(L, 5) == LUA_TBOOLEAN && lua_toboolean(L, 5);
+	 if (argc != 4 && !atomic)
 	 {
 		 lua_pushboolean(L, false);
 		 return 1;
 	 }
+
+	 if (atomic)
+     {
+         if (g_bPersistentTransitionLegacyRestore || PersistentGameSlotStatus() != 0 ||
+             g_persistentItemRegistry.IsIntegrityBlocked())
+         {
+             lua_pushboolean(L, false);
+             return 1;
+         }
+         for (int i = 1; i <= 4; ++i)
+             if (lua_type(L, i) != LUA_TNUMBER || !std::isfinite(lua_tonumber(L, i)))
+             {
+                 lua_pushboolean(L, false);
+                 return 1;
+             }
+         const lua_Number raw = lua_tonumber(L, 1);
+         if (!(raw >= 1 && raw < t.entityelement.size() && raw <= 2147483647.0) ||
+             std::floor(raw) != raw)
+         {
+             lua_pushboolean(L, false);
+             return 1;
+         }
+     }
 
 	 const int e = lua_tonumber(L, 1);
 
@@ -1619,7 +1645,8 @@ static int LUA_GETTOP(lua_State* L)
 	 const auto& entity = t.entityelement[e];
 
 	 if (entity.bankindex <= 0 ||
-		 entity.collected != 0 ||
+		 (!atomic && entity.collected != 0) ||
+         (atomic && entity.collected != 1 && entity.collected != 2) ||
 		 entity.eleprof.iscollectable <= 0)
 	 {
 		 lua_pushboolean(L, false);
@@ -1653,25 +1680,47 @@ static int LUA_GETTOP(lua_State* L)
 		 return 1;
 	 }
 
-	 // Confirm that legacy inventory no longer owns
-	 // this physical entity or persistent identity.
-	 for (int c = 0;
-		 c < t.inventoryContainers.size(); c++)
-	 {
-		 for (const auto& item : t.inventoryContainer[c])
-		 {
-			 if (item.e == e ||
-				 IsEqualGUID(item.persistentGUID, itemGUID))
-			 {
-				 OutputDebugStringA(
-					 "PERSISTENT OWNERSHIP: Drop"
-					 " | Rejected: item still in inventory\n");
+     if (atomic)
+     {
+         // Reuse the existing exact entity/GUID/definition/slot owner check.
+         // Only a player or hotkey item can enter this HUD transaction.
+         const int owner = entity.collected - 1;
+         if (owner >= t.inventoryContainers.size() ||
+             !IsEqualGUID(current->location.containerGUID, GetRuntimeInventoryContainerGUID(owner)) ||
+             !ValidatePersistentResourceOwner(e, *current) || entity.consumed != 0 ||
+             (entity.eleprof.iscollectable != 1 && entity.eleprof.iscollectable != 2) ||
+             current->quantity != 1 ||
+             (entity.eleprof.iscollectable == 2 && entity.eleprof.quantity != 1) ||
+             entity.obj <= 0 || !ObjectExist(entity.obj))
+         {
+             OutputDebugStringA("PERSISTENT OWNERSHIP: Drop | Rejected: invalid full-drop owner or representation\n");
+             lua_pushboolean(L, false);
+             return 1;
+         }
+     }
+     else
+     {
+         // Confirm that legacy inventory no longer owns
+         // this physical entity or persistent identity.
+         for (int c = 0;
+             c < t.inventoryContainers.size(); c++)
+         {
+             for (const auto& item : t.inventoryContainer[c])
+             {
+                 if (item.e == e ||
+                     IsEqualGUID(item.persistentGUID, itemGUID))
+                 {
+                     OutputDebugStringA(
+                         "PERSISTENT OWNERSHIP: Drop"
+                         " | Rejected: item still in inventory\n");
 
-				 lua_pushboolean(L, false);
-				 return 1;
-			 }
-		 }
-	 }
+                     lua_pushboolean(L, false);
+                     return 1;
+                 }
+             }
+         }
+
+     }
 
 	 const ItemLocation previous = current->location;
 
@@ -1682,6 +1731,14 @@ static int LUA_GETTOP(lua_State* L)
 	 const float rx = entity.rx;
 	 const float ry = entity.ry;
 	 const float rz = entity.rz;
+
+     if (atomic && (IsPersistentGUIDEmpty(g_currentLevelGUID) ||
+         !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) ||
+         !std::isfinite(rx) || !std::isfinite(ry) || !std::isfinite(rz)))
+     {
+         lua_pushboolean(L, false);
+         return 1;
+     }
 
 	 if (!g_persistentItemRegistry.MoveToWorld(
 		 itemGUID,
@@ -1696,6 +1753,18 @@ static int LUA_GETTOP(lua_State* L)
 		 lua_pushboolean(L, false);
 		 return 1;
 	 }
+
+     if (atomic)
+     {
+         // The validated owner is unique. Remove it using the existing
+         // uncollect path only after the registry accepts the transaction.
+         lua_settop(L, 0);
+         lua_pushinteger(L, e);
+         lua_pushinteger(L, 0);
+         lua_pushinteger(L, 0);
+         SetEntityCollectedEx(L, false);
+         lua_settop(L, 0);
+     }
 
 	 if (kPersistentVerboseDiagnostics)
 	 {
