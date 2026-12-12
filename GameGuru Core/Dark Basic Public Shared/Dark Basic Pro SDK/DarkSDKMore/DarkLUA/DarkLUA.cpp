@@ -2206,21 +2206,81 @@ static int LUA_GETTOP(lua_State* L)
  }
  int SetEntityCollectedEx(lua_State *L, bool bForceMode)
  {
+    lua = L;
+    const auto result = [L](int slot, bool accepted) {
+        lua_pushinteger(L, slot);
+        lua_pushboolean(L, accepted);
+        return 2;
+    };
     if(g_bPersistentTransitionLegacyRestore || PersistentGameSlotStatus()==2)
     {
-        const int e=LUA_GETTOP(L)>=1 ? static_cast<int>(lua_tonumber(L,1)):0;
+        const lua_Number raw = LUA_GETTOP(L)>=1 ? lua_tonumber(L,1):0;
+        const int e = raw > 0 && raw <= 2147483647.0 ? static_cast<int>(raw) : 0;
         if(bForceMode || (e>0 && e<t.entityelement.size() && g_persistentItemRegistry.Contains(t.entityelement[e].persistentGUID)))
-        {RejectLegacyTransitionItemWrite();lua_pushinteger(L,-1);return 1;}
+        {RejectLegacyTransitionItemWrite();return result(-1, false);}
     }
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
 	lua = L;
 	int n = LUA_GETTOP(L);
-	if ( n < 2 || n > 6 ) return 0;
+	if ( n < 2 || n > 6 ) return result(-1, false);
+    // Validate numeric arguments before converting them to native indices.
+    for (int i = 1; i <= n; ++i)
+    {
+        if (i == 4) continue; // optional named container
+        const lua_Number value = lua_tonumber(L, i);
+        if (lua_type(L, i) != LUA_TNUMBER || !std::isfinite(value) ||
+            value < -2147483647.0 || value > 2147483647.0 || std::floor(value) != value)
+            return result(-1, false);
+    }
 	int iReturnSlot = -1;
 	bool bItemHandled = false;
 	bool bRemoveEntityFromGame = false;
+    bool unparked = false;
 	int iEntityIndex = lua_tonumber(L, 1);
 	int iCollectState = lua_tonumber(L, 2);
+    if (iEntityIndex < 0 || (iEntityIndex > 0 &&
+        (iEntityIndex >= t.entityelement.size() || t.entityelement[iEntityIndex].bankindex <= 0)) ||
+        iCollectState > 3 || (iCollectState < 0 && iEntityIndex == 0))
+        return result(-1, false);
+
+    // Ordinary pickup is not an ownership transfer from another inventory.
+    // Unregistered creation and forced restoration retain their existing paths.
+    const PersistentItemInstance* pickupRecord = nullptr;
+    int existingOwner = -1, existingSlot = -1;
+    if (!bForceMode && iCollectState > 0 && iEntityIndex > 0)
+    {
+        const auto& physical = t.entityelement[iEntityIndex];
+        pickupRecord = g_persistentItemRegistry.Find(physical.persistentGUID);
+        if (pickupRecord && (PersistentGameSlotStatus() != 0 ||
+            g_persistentItemRegistry.IsIntegrityBlocked())) return result(-1, false);
+        for (int c = 0; c < t.inventoryContainers.size(); ++c)
+        {
+            for (const auto& entry : t.inventoryContainer[c])
+            {
+                const bool sameGUID = !IsPersistentGUIDEmpty(physical.persistentGUID) &&
+                    IsEqualGUID(entry.persistentGUID, physical.persistentGUID);
+                if (entry.e != iEntityIndex && !sameGUID) continue;
+                if (existingOwner != -1 || entry.e != iEntityIndex || !sameGUID)
+                    return result(-1, false);
+                existingOwner = c;
+                existingSlot = entry.slot;
+            }
+        }
+        if (pickupRecord)
+        {
+            if (existingOwner >= 0)
+            {
+                if (!ValidatePersistentResourceOwner(iEntityIndex, *pickupRecord))
+                    return result(-1, false);
+            }
+            else if (pickupRecord->location.type != ItemLocationType::World ||
+                !IsEqualGUID(pickupRecord->location.levelGUID, g_currentLevelGUID) ||
+                physical.collected != 0 || physical.consumed != 0 || pickupRecord->quantity <= 0 ||
+                (physical.eleprof.iscollectable == 2 &&
+                    physical.eleprof.quantity != pickupRecord->quantity))
+                return result(-1, false);
+        }
+    }
 	if (iCollectState < 0)
 	{
 		bRemoveEntityFromGame = true;
@@ -2235,6 +2295,9 @@ static int LUA_GETTOP(lua_State* L)
 		if (n >= 5) iOptionalCollectionID = lua_tonumber(L, 5);
 		int iQty = 1;
 		if (n >= 6) iQty = lua_tonumber(L, 6);
+        if (iCollectState > 0 && (iSlotIndex < -1 || !pSpecifiedContainer ||
+            (iCollectState == 3 && pSpecifiedContainer[0] == '\0')))
+            return result(-1, false);
 		for (int containerindex = 0; containerindex < t.inventoryContainers.size(); containerindex++)
 		{
 			if (iCollectState > 0)
@@ -2242,10 +2305,15 @@ static int LUA_GETTOP(lua_State* L)
 				bool bAllowInHere = false;
 				if (iCollectState == 1 && containerindex == 0) bAllowInHere = true; // main inventrory
 				if (iCollectState == 2 && containerindex == 1) bAllowInHere = true; // hotkeys inventory
-				if (iCollectState == 3 && stricmp(pSpecifiedContainer, t.inventoryContainers[containerindex].Get()) == NULL) bAllowInHere = true; // specified container
+				if (iCollectState == 3 && stricmp(pSpecifiedContainer, t.inventoryContainers[containerindex].Get()) == 0) bAllowInHere = true; // specified container
 				if (bAllowInHere == true && bItemHandled == false)
 				{
-					// if not already collected
+					// Idempotent collection only in the same owner/slot; use MoveInventoryItem otherwise.
+                    if (existingOwner >= 0)
+                        return existingOwner == containerindex &&
+                            (iSlotIndex == -1 || iSlotIndex == existingSlot) ?
+                            result(existingSlot, true) : result(-1, false);
+                    // if not already collected
 					int n = 0;
 					if (iEntityIndex > 0 || bForceMode == false)
 					{
@@ -2260,22 +2328,22 @@ static int LUA_GETTOP(lua_State* L)
 					}
 
 					// hotkeys only permits one of each type (so duplicate weapons are deflected to main inv)
-					if (iCollectState == 2 && iEntityIndex > 0)
+					if (iCollectState == 2 && iEntityIndex > 0 && n >= t.inventoryContainer[containerindex].size())
 					{
 						int entid = t.entityelement[iEntityIndex].bankindex;
 						if (t.entityprofile[entid].isweapon > 0)
 						{
-							int itemCollectionID = find_rpg_collectionindex(t.entityelement[iEntityIndex].eleprof.name_s.Get());
+							const int gunID = t.entityprofile[entid].isweapon;
 							for (n = 0; n < t.inventoryContainer[containerindex].size(); n++)
 							{
 								int ee = t.inventoryContainer[containerindex][n].e;
-								if (ee != iEntityIndex)
+								if (ee > 0 && ee < t.entityelement.size() && ee != iEntityIndex)
 								{
-									int eeCollectionID = find_rpg_collectionindex(t.entityelement[ee].eleprof.name_s.Get());
-									if (itemCollectionID == eeCollectionID)
+									const int otherBank = t.entityelement[ee].bankindex;
+                                    if (otherBank > 0 && t.entityprofile[otherBank].isweapon == gunID)
 									{
-										// already one here, so do NOT add
-										break;
+										// already one here, so do NOT add or park the rejected pickup
+                                        return result(-1, false);
 									}
 								}
 							}
@@ -2323,7 +2391,10 @@ static int LUA_GETTOP(lua_State* L)
 							}
 						}
 
-						int originalResourceQuantity = 0;
+						if (pickupRecord && (item.collectionID <= 0 || item.collectionID > g_collectionList.size() ||
+                            !IsEqualGUID(g_collectionList[item.collectionID - 1].definitionGUID,
+                                pickupRecord->definitionGUID))) return result(-1, false);
+                        int resourceQuantity = 0;
 						// if resource and no slot specified (collected in game), merge with any existing
 						if (iEntityIndex > 0)
 						{
@@ -2331,7 +2402,10 @@ static int LUA_GETTOP(lua_State* L)
 							{
 								for (int n = 0; n < t.inventoryContainer[containerindex].size(); n++)
 								{
-									if (t.inventoryContainer[containerindex][n].collectionID == item.collectionID)
+									if (t.inventoryContainer[containerindex][n].collectionID == item.collectionID &&
+                                        t.inventoryContainer[containerindex][n].e > 0 &&
+                                        t.inventoryContainer[containerindex][n].e < t.entityelement.size() &&
+                                        t.entityelement[t.inventoryContainer[containerindex][n].e].eleprof.iscollectable == 2)
 									{
 										// already have this resource in container
 										iSlotIndex = t.inventoryContainer[containerindex][n].slot;
@@ -2343,10 +2417,9 @@ static int LUA_GETTOP(lua_State* L)
 							if (t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
 							{
 								int iQtyToCheck = t.entityelement[iEntityIndex].eleprof.quantity;
-								originalResourceQuantity = iQtyToCheck;
 								if (bForceMode == true ) iQtyToCheck  = iQty;
 								if (iQtyToCheck < 1) iQtyToCheck = 1;
-								t.entityelement[iEntityIndex].eleprof.quantity = iQtyToCheck;
+								resourceQuantity = iQtyToCheck;
 							}
 						}
 
@@ -2381,29 +2454,29 @@ static int LUA_GETTOP(lua_State* L)
 										{
 											// being used by resource - can merge these
 											int existingee = t.inventoryContainer[containerindex][n].e;
-											if (existingee > 0)
+											if (existingee > 0 && existingee < t.entityelement.size() &&
+                                                t.inventoryContainer[containerindex][n].collectionID == item.collectionID)
 											{
 												if (t.entityelement[existingee].eleprof.iscollectable == 2)
 												{
 													// merge both objects into the present one in the container
-													int iQtyToAdd = t.entityelement[iEntityIndex].eleprof.quantity;
+													int iQtyToAdd = resourceQuantity;
 													if (iQtyToAdd < 1) iQtyToAdd = 1;
 
 													// Synchronize the resource merge before legacy
 													// quantities are modified. Exclude forced restoration.
-													if (!bForceMode && !SyncPersistentResourceMerge(
+													const auto* targetRecord = g_persistentItemRegistry.Find(t.inventoryContainer[containerindex][n].persistentGUID);
+                                                    if (!bForceMode && (!pickupRecord || !targetRecord ||
+                                                        !ValidatePersistentResourceOwner(existingee, *targetRecord) ||
+                                                        !SyncPersistentResourceMerge(
 														"Pickup",
 														containerindex,
 														t.inventoryContainer[containerindex][n],
 														iEntityIndex,
 														t.entityelement[iEntityIndex].persistentGUID,
-														iQtyToAdd))
+														iQtyToAdd)))
 													{
-														// Preserve the legacy slot result; explicitly report rejected merge.
-														t.entityelement[iEntityIndex].eleprof.quantity = originalResourceQuantity;
-														lua_pushinteger(L, -1);
-														lua_pushboolean(L, false);
-														return 2;
+														return result(-1, false);
 													}
 
 													t.entityelement[existingee].eleprof.quantity += iQtyToAdd;
@@ -2431,29 +2504,22 @@ static int LUA_GETTOP(lua_State* L)
 						// finally add to list
 						if (iReturnSlot != -1)
 						{
-							if (item.e > 0)
-							{
-								if (!BindInventoryItemIdentity(item))
-								{
-									OutputDebugStringA(
-										"PERSISTENT INVENTORY: "
-										"Collection identity binding failed\n");
-								}
-							}
-
-							t.inventoryContainer[containerindex].push_back(item);
-							DebugPersistentInventoryItem(
-								"Collect", containerindex, item);
-
-							// Synchronize entity-backed collection.
-							// Forced restoration is handled separately.
-							if (!bForceMode &&
-								item.e > 0 &&
-								item.e < t.entityelement.size())
-							{
-								SyncPersistentInventoryLocation(
-									"Pickup", containerindex, item);
-							}
+                            if (item.e > 0 && !BindInventoryItemIdentity(item))
+                            {
+                                OutputDebugStringA("PERSISTENT INVENTORY: Collection identity binding failed\n");
+                                if (!bForceMode) return result(-1, false);
+                            }
+                            // Allocate first, then commit tracked ownership before runtime insertion.
+                            // Newly created unregistered entities are staged for the explicit
+                            // RegisterPersistentCreatedItem / split / craft transaction.
+                            auto& entries = t.inventoryContainer[containerindex];
+                            entries.reserve(entries.size() + 1);
+                            if (pickupRecord && !SyncPersistentInventoryLocation("Pickup", containerindex, item))
+                                return result(-1, false);
+                            entries.push_back(item);
+                            if (item.e > 0 && resourceQuantity > 0)
+                                t.entityelement[item.e].eleprof.quantity = resourceQuantity;
+                            DebugPersistentInventoryItem("Collect", containerindex, item);
 
 							bRemoveEntityFromGame = true;
 						}
@@ -2463,10 +2529,10 @@ static int LUA_GETTOP(lua_State* L)
 					}
 					else
 					{
-						// this entity was set for collection, but already in inventory, but still 
-						// needs to be removed from the game
-						bRemoveEntityFromGame = true;
-						bItemHandled = true;
+						// Forced legacy restoration retains its previous handling.
+                        if (!bForceMode) return result(-1, false);
+                        bRemoveEntityFromGame = true;
+                        bItemHandled = true;
 					}
 				}
 			}
@@ -2490,6 +2556,7 @@ static int LUA_GETTOP(lua_State* L)
 						if (t.entityelement[iEntityIndex].collected != 0)
 						{
 							t.entityelement[iEntityIndex].collected = 0;
+                            unparked = true;
 							extern void darklua_refreshhaskeystatefor(LPSTR);
 							darklua_refreshhaskeystatefor(t.entityelement[iEntityIndex].eleprof.name_s.Get());
 							t.entityelement[iEntityIndex].x += 999999;
@@ -2516,8 +2583,7 @@ static int LUA_GETTOP(lua_State* L)
 			}
 		}
 	}
-	lua_pushinteger(L, iReturnSlot);
-	return 1;
+	return result(iReturnSlot, bRemoveEntityFromGame || bItemHandled || unparked);
  }
  int SetEntityCollected(lua_State* L)
  {
