@@ -681,7 +681,11 @@ function hud0.main()
 												local inventorycontainerTo = panelnameTo
 												if inventorycontainerFrom == "inventory:container" then inventorycontainerFrom = "inventory:"..g_UserGlobalContainer end
 												if inventorycontainerTo == "inventory:container" then inventorycontainerTo = "inventory:"..g_UserGlobalContainer end
-												MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex)
+												if entityindex ~= nil and entityindex > 0 then
+													MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex)
+												else
+													MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,collectionindex,0,placedatitemindex)
+												end
 												g_UserGlobalContainerRefresh = 1
 											else
 												-- add to new location as we removed it above
@@ -1120,48 +1124,56 @@ function hud0.main()
 										local entityindex = GetInventoryItemID(inventorycontainer,tinventoryindex)
 										if entityindex > 0 then
 											local floorlevelfordrop = RDGetYFromMeshPosition(g_PlayerPosX,g_PlayerPosY,g_PlayerPosZ)
-											local floorlevelhitvalue = IntersectAll(g_PlayerPosX,g_PlayerPosY,g_PlayerPosZ,g_PlayerPosX,floorlevelfordrop-10.0,g_PlayerPosZ,g_Entity[entityindex].obj)
-											if floorlevelhitvalue ~= 0 then 
+											local dropEntity = g_Entity[entityindex]
+											local ignoreObject = dropEntity and dropEntity.obj or 0
+											if IntersectAll(g_PlayerPosX,g_PlayerPosY,g_PlayerPosZ,g_PlayerPosX,floorlevelfordrop-10.0,g_PlayerPosZ,ignoreObject) ~= 0 then
 												floorlevelfordrop = GetIntersectCollisionY()
 											end
-											local tcancelregulardrop = 0
-											if GetEntityCollectable(entityindex) == 2 then
-												local tqty = GetEntityQuantity(entityindex)
-												if tqty > 1 then
-													-- special resource drop
-													local entityResourceParentID = GetEntityParentID(entityindex)
-													local findunusedresourceee = 0
-													for ee = 1, g_EntityElementMax, 1 do
-														if entityindex ~= ee then
-															if g_Entity[ee] ~= nil then
-																if GetEntityParentID(ee) == entityResourceParentID then
-																	if GetEntityCollected(ee) ~= 0 then
-																		findunusedresourceee = ee
-																		break
-																	end
-																end
-															end
+											local tqty = GetEntityQuantity(entityindex)
+											if GetEntityCollectable(entityindex) == 2 and tqty > 1 then
+												-- Only reuse a depleted resource after native identity validation.
+												local parent = GetEntityParentID(entityindex)
+												local recycled = 0
+												for ee = 1, g_EntityElementMax do
+													if ee ~= entityindex and g_Entity[ee] ~= nil
+														and GetEntityParentID(ee) == parent and GetEntityCollected(ee) ~= 0
+														and GetEntityQuantity(ee) == 0 and GetEntityCollectable(ee) == 2 then
+														if CommitPersistentResourceSplit ~= nil
+															and CommitPersistentResourceSplit(entityindex,ee,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ) then
+															recycled = ee
+															break
 														end
 													end
-													if findunusedresourceee > 0 then
-														SetEntityCollected(findunusedresourceee,0,0)
-														ResetPosition(findunusedresourceee,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
-														Show(findunusedresourceee)
-														SetEntityQuantity(entityindex,tqty-1)
-													end
-													tcancelregulardrop = 1
 												end
-											end
-											if tcancelregulardrop == 0 then
-												if panelname == "inventory:hotkeys" then
-													-- remove from hot key location
-													if hud0_gridSelectedIndex >= 0 and hud0_gridSelectedIndex <= 9 then
-														RemovePlayerWeapon(1+hud0_gridSelectedIndex)
-													end
+												if recycled > 0 then
+													SetEntityQuantity(recycled,1)
+													SetEntityCollected(recycled,0,0)
+													ResetPosition(recycled,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
+													Show(recycled)
+													SetEntityActive(recycled,1)
+													SetEntityQuantity(entityindex,tqty-1)
+													g_UserGlobalContainerRefresh = 1
+												elseif SplitPersistentResourceToWorld ~= nil
+													and SplitPersistentResourceToWorld(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ) > 0 then
+													-- Native allocation owns quantity and deferred activation.
+													g_UserGlobalContainerRefresh = 1
+												else
+													PromptDuration("Unable to drop resource",2000)
+												end
+											else
+												if panelname == "inventory:hotkeys" and hud0_gridSelectedIndex >= 0 and hud0_gridSelectedIndex <= 9 then
+													RemovePlayerWeapon(1+hud0_gridSelectedIndex)
 												end
 												SetEntityCollected(entityindex,0,0)
 												ResetPosition(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
 												Show(entityindex)
+												SetEntityActive(entityindex,1)
+												if CommitPersistentItemDrop ~= nil then
+													if not CommitPersistentItemDrop(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ) then
+														PromptDuration("Unable to record persistent item drop",2000)
+													end
+												end
+												g_UserGlobalContainerRefresh = 1
 											end
 										end
 									end
@@ -1192,67 +1204,75 @@ function hud0.main()
 											thisValue = tonumber(GetCollectionItemAttribute(tcollectionindex,"value"))
 										end
 										-- money check
-										local myMoney = 0
-										if _G["g_UserGlobal['".."MyMoney".."']"] ~= nil then myMoney = _G["g_UserGlobal['".."MyMoney".."']"] end
-										if (actionOnObject==3 and thisValue <= myMoney) or actionOnObject == 4 then
-											-- spend or gain money
-											if actionOnObject == 3 then
-												myMoney = myMoney - thisValue
-											end
-											if actionOnObject == 4 then
-												myMoney = myMoney + thisValue
-											end
-											_G["g_UserGlobal['".."MyMoney".."']"] = myMoney
-											-- find destination entity if any
-											local entityindexto = 0
-											local tinventorytoqty = GetInventoryQuantity(tinventorydest)
-											for tinventorytoindex = 1, tinventorytoqty, 1 do
-												local tcollectiontoindex = GetInventoryItem(tinventorydest,tinventorytoindex)
-												if tcollectiontoindex == tcollectionindex then
-													entityindexto = GetInventoryItemID(tinventorydest,tinventorytoindex)
-													if GetEntityCollectable(entityindexto) ~= 2 then
-														entityindexto = 0
+										local moneyKey = "g_UserGlobal['MyMoney']"
+										local myMoney = _G[moneyKey] or 0
+										if tinventorysource ~= "" and tinventorydest ~= "" and tinventorysource ~= tinventorydest
+											and thisValue ~= nil and thisValue >= 0
+											and ((actionOnObject == 3 and thisValue <= myMoney) or actionOnObject == 4) then
+											local source = GetInventoryItemID(tinventorysource,tinventoryindex)
+											local tradeSucceeded = false
+											if source > 0 and GetEntityCollectable(source) == 2 then
+												-- Native MoveInventoryItem merges into the first matching positive entity.
+												local target = 0
+												for n = 1, GetInventoryQuantity(tinventorydest) do
+													if GetInventoryItem(tinventorydest,n) == tcollectionindex then
+														local candidate = GetInventoryItemID(tinventorydest,n)
+														if candidate > 0 then target = candidate break end
 													end
 												end
-											end
-											-- deduct from source
-											local entityindexfrom = GetInventoryItemID(tinventorysource,tinventoryindex)
-											if entityindexfrom > 0 then
-												if GetEntityCollectable(entityindexfrom) == 2 then
-													local tqtyfrom = GetEntityQuantity(entityindexfrom)
-													tqtyfrom = tqtyfrom - 1
-													SetEntityQuantity(entityindexfrom,tqtyfrom)
-													if tqtyfrom == 0 then
-														MoveInventoryItem(tinventorysource,"",-1,entityindexfrom,-1)
-														g_UserGlobalContainerRefresh = 1
+												local qty = GetEntityQuantity(source)
+												local targetQty = 0
+												local validTarget = target == 0
+												if target > 0 and target ~= source and GetEntityCollectable(target) == 2 then
+													targetQty = GetEntityQuantity(target)
+													validTarget = targetQty > 0 and targetQty < 2147483647
+												end
+												if validTarget and qty > 1 then
+													if target == 0 and SplitPersistentResourceToContainer ~= nil then
+														tradeSucceeded = SplitPersistentResourceToContainer(source,tinventorydest,1)
+													elseif target > 0 and TransferPersistentResourceQuantity ~= nil then
+														tradeSucceeded = TransferPersistentResourceQuantity(source,target,1)
 													end
-												else
-													entityindexfrom = 0
+												elseif validTarget and qty == 1 then
+													-- MoveInventoryItem returns no status; verify the actual result.
+													MoveInventoryItem(tinventorysource,tinventorydest,-1,source,-1)
+													local sourceHasItem, destinationHasItem, destinationHasTarget = false,false,false
+													for n = 1, GetInventoryQuantity(tinventorysource) do
+														if GetInventoryItemID(tinventorysource,n) == source then sourceHasItem = true end
+													end
+													for n = 1, GetInventoryQuantity(tinventorydest) do
+														if GetInventoryItem(tinventorydest,n) == tcollectionindex then
+															local candidate = GetInventoryItemID(tinventorydest,n)
+															if candidate == source then destinationHasItem = true end
+															if candidate == target then destinationHasTarget = true end
+														end
+													end
+													if target == 0 then
+														tradeSucceeded = not sourceHasItem and destinationHasItem and GetEntityQuantity(source) == 1
+													else
+														tradeSucceeded = not sourceHasItem and not destinationHasItem and destinationHasTarget
+															and GetEntityQuantity(source) == 0 and GetEntityQuantity(target) == targetQty + 1
+													end
 												end
-											end
-											-- add to dest or move to dest
-											if entityindexfrom > 0 then
-												if entityindexto > 0 then
-													local tqtyto = 1
-													tqtyto = GetEntityQuantity(entityindexto)
-													tqtyto = tqtyto + 1
-													SetEntityQuantity(entityindexto,tqtyto)
-												else
-													-- need to create ONE new resource item in destination (as source still needs its item as not depleted)
-													local newe = SpawnNewEntity(entityindexfrom)
-													SetEntityCollected(newe,3,-1,tinventorydest)
-													SetEntityQuantity(newe,1)
-													SetEntityActive(newe,0)
-													g_UserGlobalContainerRefresh = 1
-												end
-											else
-												local entityindexfrom = GetInventoryItemID(tinventorysource,tinventoryindex)
-												if entityindexfrom > 0 then
-													MoveInventoryItem(tinventorysource,tinventorydest,-1,entityindexfrom,-1)
+											elseif source >= 0 then
+												-- Preserve the stock whole-item trade; do not charge for a no-op.
+												local beforeSource = GetInventoryQuantity(tinventorysource)
+												local beforeDest = GetInventoryQuantity(tinventorydest)
+												if source > 0 then
+													MoveInventoryItem(tinventorysource,tinventorydest,-1,source,-1)
 												else
 													MoveInventoryItem(tinventorysource,tinventorydest,tcollectionindex,0,-1)
 												end
-												g_UserGlobalContainerRefresh = 1
+												tradeSucceeded = GetInventoryQuantity(tinventorysource) == beforeSource - 1
+													and GetInventoryQuantity(tinventorydest) == beforeDest + 1
+											end
+											g_UserGlobalContainerRefresh = 1
+											if tradeSucceeded then
+												if actionOnObject == 3 then myMoney = myMoney - thisValue end
+												if actionOnObject == 4 then myMoney = myMoney + thisValue end
+												_G[moneyKey] = myMoney
+											else
+												PromptDuration("Item transfer failed",2000)
 											end
 										end
 									end
@@ -1276,19 +1296,23 @@ function hud0.main()
 					g_CraftingClass = ""
 				end
 				if actionOnScreen == 102 then
-					-- TAKE ALL Contents
-					local cycleuntilnomoretransfers = 1
-					while cycleuntilnomoretransfers == 1 do
-						cycleuntilnomoretransfers = 0 
-						local inventorycontainer = "inventory:"..g_UserGlobalContainer
-						local tinventoryqty = GetInventoryQuantity(inventorycontainer)
-						for tinventoryindex = 1, tinventoryqty, 1 do
-							local tcollectionindex = GetInventoryItem(inventorycontainer,tinventoryindex)
-							local tentityindex = GetInventoryItemID(inventorycontainer,tinventoryindex)
-							MoveInventoryItem(inventorycontainer,"inventory:player",-1,tentityindex,-1)
-							g_UserGlobalContainerRefresh = 1
-							cycleuntilnomoretransfers = 1
+					-- TAKE ALL Contents. A rejected transfer must not cause an infinite retry.
+					local inventorycontainer = "inventory:"..g_UserGlobalContainer
+					if inventorycontainer ~= "inventory:player" then
+						while GetInventoryQuantity(inventorycontainer) > 0 do
+							local before = GetInventoryQuantity(inventorycontainer)
+							for n = 1, before do
+								local entity = GetInventoryItemID(inventorycontainer,n)
+								if entity > 0 then
+									MoveInventoryItem(inventorycontainer,"inventory:player",-1,entity,-1)
+								elseif entity == 0 then
+									MoveInventoryItem(inventorycontainer,"inventory:player",GetInventoryItem(inventorycontainer,n),0,-1)
+								end
+								if GetInventoryQuantity(inventorycontainer) < before then break end
+							end
+							if GetInventoryQuantity(inventorycontainer) >= before then break end
 						end
+						g_UserGlobalContainerRefresh = 1
 					end
 				end
 				
