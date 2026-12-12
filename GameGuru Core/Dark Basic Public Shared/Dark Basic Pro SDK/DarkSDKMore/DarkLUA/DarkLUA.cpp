@@ -10527,6 +10527,30 @@ int FindInventoryIndex (LPSTR pNameOfInventory)
 }
 
 
+// Resolve stable identities from the current runtime binding.
+extern int PersistentContainerStockState(const GUID&,const GUID&,const GUID*);
+static int PersistentInitialContainerStock(lua_State* L)
+{
+    const int n=LUA_GETTOP(L);
+    size_t len=0;const char* name=lua_tolstring(L,1,&len);
+    const lua_Number index=lua_tonumber(L,2);
+    GUID owner{},definition{},created{};
+    if((n==2||n==3)&&name&&len>0&&len<512&&strlen(name)==len&&
+        index>=1&&index<=g_collectionList.size()&&index<=2147483647.0&&index==static_cast<int>(index)) {
+        char buffer[512];strcpy(buffer,name);
+        const int c=FindInventoryIndex(buffer);
+        if(c>=0)owner=GetRuntimeInventoryContainerGUID(c);
+        definition=g_collectionList[static_cast<int>(index)-1].definitionGUID;
+    }
+    if(n==3) {
+        const lua_Number e=lua_tonumber(L,3);
+        if(e>=1&&e<t.entityelement.size()&&e<=2147483647.0&&e==static_cast<int>(e))
+            created=t.entityelement[static_cast<int>(e)].persistentGUID;
+    }
+    lua_pushinteger(L,PersistentContainerStockState(owner,definition,n==3?&created:nullptr));
+    return 1;
+}
+
 // Partial stack transfer into a container without a matching stack.
 static int SplitPersistentResourceToWorld(lua_State* L)
 {
@@ -17019,6 +17043,7 @@ void addFunctions()
 	lua_register(lua, "GetCollectionQuestQuantity", GetCollectionQuestQuantity);
 	lua_register(lua, "GetCollectionQuestAttribute", GetCollectionQuestAttribute);
 	lua_register(lua, "MakeInventoryContainer", MakeInventoryContainer);
+	lua_register(lua, "PersistentInitialContainerStock", PersistentInitialContainerStock);
 	lua_register(lua, "GetInventoryTotal", GetInventoryTotal);
 	lua_register(lua, "GetInventoryName", GetInventoryName);
 	lua_register(lua, "GetInventoryExist", GetInventoryExist);

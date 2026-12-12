@@ -572,10 +572,11 @@ function hud0.main()
       hud0_populateallcontainers = 0
   else
  if hud0_populateallcontainers == 2 and hud0_populateallcontainersfillshop ~= "" then 
-	-- fill shop items from collection for this level
+	-- Persistent sessions use native, timeline-owned one-time stock markers.
+	local persistentStock = type(PersistentSlotEnabled) == "function" and PersistentSlotEnabled() == 1
 	local tcollectionmax = GetCollectionItemQuantity()
 	for tcollectionindex = 1, tcollectionmax, 1 do
-		if hud0_populateallcontainersfilled[tcollectionindex] == 0 then
+		if persistentStock or hud0_populateallcontainersfilled[tcollectionindex] == 0 then
 			local applyqty = -1
 			local tcontainerfullname = "inventory:shop"
 			local tcontainernameunparsed = GetCollectionItemAttribute(tcollectionindex,"container")
@@ -591,7 +592,9 @@ function hud0.main()
 				tcontainerfullname = "inventory:"
 				tcontainerfullname = tcontainerfullname .. tcontainername
 			end
-			if tcontainerfullname == hud0_populateallcontainersfillshop	then
+			if tcontainerfullname == hud0_populateallcontainersfillshop
+                and (not persistentStock or (type(PersistentInitialContainerStock) == "function"
+                    and PersistentInitialContainerStock(tcontainerfullname,tcollectionindex) == 0)) then
 				local tname = GetCollectionItemAttribute(tcollectionindex,"title")
 				local anyee = 0
 				for ee = 1, g_EntityElementMax, 1 do
@@ -624,8 +627,13 @@ function hud0.main()
 							SetEntityQuantity(newe,applyqty)
 						end
 						if RegisterPersistentCreatedItem ~= nil then
-							RegisterPersistentCreatedItem(newe)
-						end
+                            local registered = RegisterPersistentCreatedItem(newe)
+                            if persistentStock then
+                                PersistentInitialContainerStock(tcontainerfullname,tcollectionindex,registered and newe or -1)
+                            end
+						elseif persistentStock then
+                            PersistentInitialContainerStock(tcontainerfullname,tcollectionindex,-1)
+                        end
 					end
 				end
 				hud0_populateallcontainersfilled[tcollectionindex] = 1

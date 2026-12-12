@@ -86,6 +86,7 @@ static std::unordered_set<int> g_persistentSlotWrittenNodes;
 extern void GetPersistentSlotHotkeys(std::vector<PersistentSaveSlot::Hotkey>&);
 extern void SetPersistentSlotHotkeys(const std::vector<PersistentSaveSlot::Hotkey>&);
 static bool ImportPendingPersistentSlot();
+static PersistentSaveSlot::ContainerStock g_persistentContainerStock;
 
 extern bool CapturePersistentTransitionInventory();
 extern bool ReconcilePersistentLevelRepresentations(int authoredLimit,bool revisit);
@@ -271,6 +272,7 @@ static void ClearPersistentSessionIntegrity()
 {
     g_pendingPersistentSlot.reset();g_persistentSlotPhase=0;g_persistentSlotTargetNode=-1;
     g_persistentSlotTimeline=false;g_persistentSlotWrittenNodes.clear();
+    g_persistentContainerStock.clear();
     g_persistentLevelPaths.clear();
     g_persistentAuthoredOrigins.clear();
     g_renewableItemInstances.clear();
@@ -4227,6 +4229,27 @@ bool PersistentGameSlotEnabled()
 {
     return t.game.gameisexe==1 && t.game.runasmultiplayer==0 && *Storyboard.gamename;
 }
+// N4G: 0 = unstocked, 1 = stocked, -1 = rejected. Never infer from contents.
+int PersistentContainerStockState(const GUID& owner,const GUID& definition,const GUID* created)
+{
+    if(!PersistentGameSlotEnabled()||g_persistentSlotPhase!=0||g_persistentItemRegistry.IsIntegrityBlocked())return -1;
+    auto reject=[&]()->int {
+        if(created)RejectPersistentLevel("N4G initial container stock commit failed; exit session");
+        return -1;
+    };
+    try {
+        if(!g_persistentContainerRegistry.Contains(owner)||IsPersistentGUIDEmpty(definition))return reject();
+        const auto row=g_persistentContainerStock.find(owner);
+        const bool seeded=row!=g_persistentContainerStock.end() && row->second.count(definition)!=0;
+        if(!created)return seeded?1:0;
+        const auto* item=g_persistentItemRegistry.Find(*created);
+        if(seeded||!item||item->quantity<=0||item->location.type!=ItemLocationType::Container||
+            !IsEqualGUID(item->location.containerGUID,owner)||!IsEqualGUID(item->definitionGUID,definition))return reject();
+        g_persistentContainerStock[owner].insert(definition);
+        OutputDebugStringA("N4G: initial container stock committed\n");
+        return 1;
+    }catch(...){return reject();}
+}
 static bool PersistentSlotDefinitions(PersistentSnapshot::GuidSet& defs)
 {
     for(const auto& row:g_collectionList)
@@ -4298,7 +4321,7 @@ bool SavePersistentGameSlot(int slot,const std::string& legacy)
         if(!CapturePersistentSessionSnapshot(d.session,defs)||!CapturePersistentTransitionInventory())return PersistentSlotRejected("snapshot or inventory audit failed");
         // Snapshot live deaths on the active map without publishing a change
         // to the running session. Off-map records were captured at departure.
-        d.worldDeaths=g_worldDeaths;d.renewables=g_renewableItemInstances;
+        d.worldDeaths=g_worldDeaths;d.renewables=g_renewableItemInstances;d.stocked=g_persistentContainerStock;
         if(!CapturePersistentWorldDeathsInto(d.worldDeaths))return PersistentSlotRejected("N3D active world death capture failed");
         if(!PersistentSaveSlot::ValidateTimeline(d))return PersistentSlotRejected("N3D timeline audit failed");
         const auto path=PersistentSlotPath(slot,true);if(path.empty())return false;
@@ -4310,7 +4333,7 @@ bool SavePersistentGameSlot(int slot,const std::string& legacy)
         {
             std::string previous;PersistentSaveSlot::Data old;std::string resolved;
             if((attributes&FILE_ATTRIBUTE_DIRECTORY)||!ReadPersistentSlotText(path.c_str(),previous)||
-                !PersistentSaveSlot::Decode(previous,defs,d.project,old))return PersistentSlotRejected("existing slot is corrupt, foreign or pre-N3D; choose an empty slot");
+                !PersistentSaveSlot::Decode(previous,defs,d.project,old))return PersistentSlotRejected("existing slot is corrupt, foreign or pre-N4G; choose an empty slot");
             auto oldTarget=PersistentSaveSlot::Lower(old.target);if(oldTarget.compare(0,8,"mapbank\\")!=0)oldTarget="mapbank\\"+oldTarget;
             if(!PersistentLevelPathKeyFor(oldTarget.c_str(),resolved)||old.session.levels.at(old.session.level)!=resolved)return PersistentSlotRejected("existing slot belongs to another map root");
         }
@@ -4336,7 +4359,7 @@ bool BeginPersistentGameSlotLoad(int slot)
         auto next=std::make_unique<PersistentSaveSlot::Data>();PersistentSnapshot::GuidSet defs;std::string text;
         if(!PersistentSlotDefinitions(defs))return PersistentSlotRejected("ambiguous definition identity");
         if(!ReadPersistentSlotText(path.c_str(),text))return PersistentSlotRejected("slot missing or unreadable");
-        if(!PersistentSaveSlot::Decode(text,defs,Storyboard.gamename,*next))return PersistentSlotRejected("slot checksum, project, definition or format mismatch (N3D v2 required)");
+        if(!PersistentSaveSlot::Decode(text,defs,Storyboard.gamename,*next))return PersistentSlotRejected("slot checksum, project, definition or format mismatch (N4G v3 required)");
         // Match a real storyboard map, not an arbitrary relative filename.
         auto target=PersistentSaveSlot::Lower(next->target);if(target.compare(0,8,"mapbank\\")!=0)target="mapbank\\"+target;
         int matches=0,node=-1;for(int i=0;i<STORYBOARD_MAXNODES;++i)if(Storyboard.Nodes[i].used)
@@ -4374,6 +4397,7 @@ static bool ImportPendingPersistentSlot()
         // candidates are constructed after import, before script Init.
         g_renewableItemInstances.swap(d.renewables);
         g_worldDeaths.swap(d.worldDeaths);
+        g_persistentContainerStock.swap(d.stocked);
         g_worldDeathCandidates.clear();
         OutputDebugStringA((std::string("N3D: imported death maps=")+std::to_string(g_worldDeaths.size())+
             " renewable associations="+std::to_string(g_renewableItemInstances.size())+"\n").c_str());
