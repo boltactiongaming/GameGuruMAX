@@ -44,15 +44,69 @@ function disarm_zone_main(e)
 				PlaySound(e,0)
 				played[e] = 1
 			end
-			for i = 1, 10 do								
-				local entityindex = GetInventoryItemID("inventory:hotkeys",i)				
-				SetEntityCollected(entityindex,0,0)
-				Show(entityindex)
-				RemovePlayerWeapon(i)
-				if i >=10 then break end
+			local container = "inventory:hotkeys"
+			local bySlot, duplicate, gunCount, hasWeapon = {}, {}, {}, {}
+			for i = 1, GetInventoryQuantity(container) do
+				local entity = GetInventoryItemID(container,i)
+				local slot = GetInventoryItemSlot(container,i)+1
+				if bySlot[slot] ~= nil then duplicate[slot] = true end
+				bySlot[slot] = entity
+				if entity > 0 and GetEntityWeaponID(entity) > 0 then hasWeapon[slot] = true end
 			end
-			Prompt(disarm_zone[e].prompt_text)
-			Destroy(e)
+			for slot = 1, 11 do
+				local gun = GetWeaponSlot(slot)
+				if gun > 0 then gunCount[gun] = (gunCount[gun] or 0)+1 end
+			end
+			local legacyBackpack = {}
+			if GetInventoryExist("inventory:player") == 0 then
+				for i = 1, GetInventoryQuantity("inventory:player") do
+					local entity = GetInventoryItemID("inventory:player",i)
+					local gun = entity > 0 and GetEntityWeaponID(entity) or 0
+					if gun > 0 then legacyBackpack[gun] = true end
+				end
+			end
+			local allAccepted = true
+			for slot = 1, 11 do
+				local gun = GetWeaponSlot(slot)
+				local entity = bySlot[slot]
+				local itemGun = entity and entity > 0 and GetEntityWeaponID(entity) or 0
+				if gun > 0 or itemGun > 0 or hasWeapon[slot] then
+					local accepted = false
+					if not duplicate[slot] and gun > 0 and gunCount[gun] == 1 then
+						if entity == nil then
+							-- Fixed starting weapon without a physical inventory entry.
+							accepted = not legacyBackpack[gun]
+						elseif itemGun == gun and GetEntityCollected(entity) == 2 then
+							-- Match the legacy unpark destination. Restored template
+							-- proxies have no original world position; use the player.
+							local x = GetEntityPositionX(entity)+999999
+							local y = GetEntityPositionY(entity)+999999
+							local z = GetEntityPositionZ(entity)+999999
+							if x == -99999 and y == -99999 and z == -99999 then
+								x,y,z = g_PlayerPosX,g_PlayerPosY,g_PlayerPosZ
+							end
+							accepted = CommitPersistentItemDrop(entity,x,y,z,true,true) == true
+							if accepted then
+								ResetPosition(entity,x,y,z)
+								Show(entity)
+								CollisionOn(entity)
+							end
+						end
+					end
+					if accepted then
+						RemovePlayerWeapon(slot)
+						g_UserGlobalContainerRefresh = 1
+					else
+						allAccepted = false
+					end
+				end
+			end
+			if allAccepted then
+				Prompt(disarm_zone[e].prompt_text)
+				Destroy(e)
+			else
+				Prompt("Unable to remove all weapons")
+			end
 		end
 	end
 end

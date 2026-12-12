@@ -26,6 +26,7 @@
 #include <memory>
 #include <unordered_set>
 #include <algorithm>
+#include <utility>
 // Persistent GUID addons
 #include "M-RPG.h"
 #include "PersistentGUID.h"
@@ -1606,8 +1607,9 @@ static int LUA_GETTOP(lua_State* L)
 	 lua = L;
 
 	 const int argc = LUA_GETTOP(L);
-	 const bool atomic = argc == 5 && lua_type(L, 5) == LUA_TBOOLEAN && lua_toboolean(L, 5);
-	 if (argc != 4 && !atomic)
+	 const bool atomic = (argc == 5 || argc == 6) && lua_type(L, 5) == LUA_TBOOLEAN && lua_toboolean(L, 5);
+     const bool allowLegacy = argc == 6 && lua_type(L, 6) == LUA_TBOOLEAN && lua_toboolean(L, 6);
+	 if ((argc != 4 && !atomic) || (argc == 6 && !allowLegacy))
 	 {
 		 lua_pushboolean(L, false);
 		 return 1;
@@ -1649,7 +1651,7 @@ static int LUA_GETTOP(lua_State* L)
 	 if (entity.bankindex <= 0 ||
 		 (!atomic && entity.collected != 0) ||
          (atomic && entity.collected != 1 && entity.collected != 2) ||
-		 entity.eleprof.iscollectable <= 0)
+		 (entity.eleprof.iscollectable <= 0 && !allowLegacy))
 	 {
 		 lua_pushboolean(L, false);
 		 return 1;
@@ -1660,6 +1662,35 @@ static int LUA_GETTOP(lua_State* L)
 	 const auto* current =
 		 g_persistentItemRegistry.Find(itemGUID);
 
+     if (atomic && allowLegacy && !current && !IsPersistentGUIDEmpty(itemGUID))
+     {
+         // Non-RPG or unregistered legacy weapon: only uncollect the exact
+         // hotkey owner, never fall back after rejection of a tracked item.
+         if (entity.collected != 2 || entity.consumed != 0 ||
+             (entity.eleprof.iscollectable != 0 && entity.eleprof.iscollectable != 1) ||
+             entity.obj <= 0 || !ObjectExist(entity.obj) || t.inventoryContainers.size() < 2 ||
+             !std::isfinite(static_cast<float>(lua_tonumber(L, 2))) ||
+             !std::isfinite(static_cast<float>(lua_tonumber(L, 3))) ||
+             !std::isfinite(static_cast<float>(lua_tonumber(L, 4))))
+         {
+             lua_pushboolean(L, false); return 1;
+         }
+         int owners = 0;
+         for (int c = 0; c < t.inventoryContainers.size(); ++c)
+             for (const auto& item : t.inventoryContainer[c])
+             {
+                 if (item.e != e && !IsEqualGUID(item.persistentGUID, itemGUID)) continue;
+                 if (c != 1 || item.e != e || !IsEqualGUID(item.persistentGUID, itemGUID))
+                 { lua_pushboolean(L, false); return 1; }
+                 ++owners;
+             }
+         if (owners != 1) { lua_pushboolean(L, false); return 1; }
+         lua_settop(L, 0);
+         lua_pushinteger(L, e); lua_pushinteger(L, 0); lua_pushinteger(L, 0);
+         SetEntityCollectedEx(L, false);
+         lua_settop(L, 0);
+         lua_pushboolean(L, true); return 1;
+     }
 	 if (IsPersistentGUIDEmpty(itemGUID) || !current)
 	 {
 		 OutputDebugStringA(
@@ -2225,7 +2256,7 @@ static int LUA_GETTOP(lua_State* L)
 	// bForceMode when true will ignore state of entity, only interested in adding to inventory (used for saved game restoring)
 	lua = L;
 	int n = LUA_GETTOP(L);
-	if ( n < 2 || n > 6 ) return result(-1, false);
+	if ( n < 2 || n > 7 ) return result(-1, false);
     // Validate numeric arguments before converting them to native indices.
     for (int i = 1; i <= n; ++i)
     {
@@ -2245,6 +2276,45 @@ static int LUA_GETTOP(lua_State* L)
         (iEntityIndex >= t.entityelement.size() || t.entityelement[iEntityIndex].bankindex <= 0)) ||
         iCollectState > 3 || (iCollectState < 0 && iEntityIndex == 0))
         return result(-1, false);
+
+    // Optional seventh argument: exact old hotkey entity for permanent FPS
+    // replacement. The existing collection code still resolves the new item.
+    const int replaceEntity = n == 7 ? static_cast<int>(lua_tonumber(L, 7)) : 0;
+    int replaceIndex = -1;
+    if (n == 7)
+    {
+        const int slot = static_cast<int>(lua_tonumber(L, 3));
+        if (bForceMode || iCollectState != 2 || slot < 0 || slot >= 9 ||
+            iEntityIndex <= 0 || replaceEntity <= 0 || replaceEntity == iEntityIndex ||
+            replaceEntity >= t.entityelement.size() || t.inventoryContainers.size() < 2 ||
+            g_bPersistentTransitionLegacyRestore || PersistentGameSlotStatus() != 0 ||
+            g_persistentItemRegistry.IsIntegrityBlocked()) return result(-1, false);
+        const auto& old = t.entityelement[replaceEntity];
+        const auto& incoming = t.entityelement[iEntityIndex];
+        if (old.bankindex <= 0 || old.bankindex >= t.entityprofile.size() ||
+            incoming.bankindex >= t.entityprofile.size() || old.collected != 2 ||
+            old.consumed != 0 || incoming.collected != 0 || incoming.consumed != 0 ||
+            old.eleprof.iscollectable == 2 || incoming.eleprof.iscollectable == 2 ||
+            IsPersistentGUIDEmpty(old.persistentGUID) ||
+            IsEqualGUID(old.persistentGUID, incoming.persistentGUID) ||
+            t.entityprofile[old.bankindex].isweapon <= 0 ||
+            t.entityprofile[incoming.bankindex].isweapon <= 0 ||
+            t.entityprofile[old.bankindex].isweapon == t.entityprofile[incoming.bankindex].isweapon)
+            return result(-1, false);
+        for (int c = 0; c < t.inventoryContainers.size(); ++c)
+            for (int i = 0; i < t.inventoryContainer[c].size(); ++i)
+            {
+                const auto& entry = t.inventoryContainer[c][i];
+                if (entry.e != replaceEntity && !IsEqualGUID(entry.persistentGUID, old.persistentGUID)) continue;
+                if (replaceIndex >= 0 || c != 1 || entry.slot != slot || entry.e != replaceEntity ||
+                    !IsEqualGUID(entry.persistentGUID, old.persistentGUID)) return result(-1, false);
+                replaceIndex = i;
+            }
+        if (replaceIndex < 0) return result(-1, false);
+        const auto* oldRecord = g_persistentItemRegistry.Find(old.persistentGUID);
+        if (oldRecord && (oldRecord->quantity != 1 || !ValidatePersistentResourceOwner(replaceEntity, *oldRecord)))
+            return result(-1, false);
+    }
 
     // Ordinary pickup is not an ownership transfer from another inventory.
     // Unregistered creation and forced restoration retain their existing paths.
@@ -2279,6 +2349,7 @@ static int LUA_GETTOP(lua_State* L)
             else if (pickupRecord->location.type != ItemLocationType::World ||
                 !IsEqualGUID(pickupRecord->location.levelGUID, g_currentLevelGUID) ||
                 physical.collected != 0 || physical.consumed != 0 || pickupRecord->quantity <= 0 ||
+                (replaceIndex >= 0 && pickupRecord->quantity != 1) ||
                 (physical.eleprof.iscollectable == 2 &&
                     physical.eleprof.quantity != pickupRecord->quantity))
                 return result(-1, false);
@@ -2451,6 +2522,7 @@ static int LUA_GETTOP(lua_State* L)
 							{
 								if (t.inventoryContainer[containerindex][n].slot == iSlotIndex)
 								{
+                                    if (replaceIndex >= 0 && n == replaceIndex) continue;
 									if (iEntityIndex > 0)
 									{
 										if (t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
@@ -2516,10 +2588,46 @@ static int LUA_GETTOP(lua_State* L)
                             // Newly created unregistered entities are staged for the explicit
                             // RegisterPersistentCreatedItem / split / craft transaction.
                             auto& entries = t.inventoryContainer[containerindex];
-                            entries.reserve(entries.size() + 1);
-                            if (pickupRecord && !SyncPersistentInventoryLocation("Pickup", containerindex, item))
-                                return result(-1, false);
-                            entries.push_back(item);
+                            if (replaceIndex >= 0)
+                            {
+                                const GUID oldGUID = t.entityelement[replaceEntity].persistentGUID;
+                                const bool oldTracked = g_persistentItemRegistry.Find(oldGUID) != nullptr;
+                                if (oldTracked || pickupRecord)
+                                {
+                                    const GUID ownerGUID = GetRuntimeInventoryContainerGUID(containerindex);
+                                    if (IsPersistentGUIDEmpty(ownerGUID) ||
+                                        !g_persistentContainerRegistry.Contains(ownerGUID)) return result(-1, false);
+                                    // Replacement is rare. Stage both registry mutations in a copy;
+                                    // failure leaves the live records, old slot and weapon untouched.
+                                    try
+                                    {
+                                        if (oldTracked && pickupRecord)
+                                        {
+                                            auto staged = g_persistentItemRegistry;
+                                            if (!staged.Destroy(oldGUID) ||
+                                                !staged.MoveToContainer(item.persistentGUID, ownerGUID, item.slot))
+                                                return result(-1, false);
+                                            g_persistentItemRegistry = std::move(staged);
+                                        }
+                                        else if (oldTracked)
+                                        {
+                                            if (!g_persistentItemRegistry.Destroy(oldGUID)) return result(-1, false);
+                                        }
+                                        else if (!g_persistentItemRegistry.MoveToContainer(item.persistentGUID, ownerGUID, item.slot))
+                                            return result(-1, false);
+                                    }
+                                    catch (...) { return result(-1, false); }
+                                }
+                                entries[replaceIndex] = item;
+                                t.entityelement[replaceEntity].consumed = -1;
+                            }
+                            else
+                            {
+                                entries.reserve(entries.size() + 1);
+                                if (pickupRecord && !SyncPersistentInventoryLocation("Pickup", containerindex, item))
+                                    return result(-1, false);
+                                entries.push_back(item);
+                            }
                             if (item.e > 0 && resourceQuantity > 0)
                                 t.entityelement[item.e].eleprof.quantity = resourceQuantity;
                             DebugPersistentInventoryItem("Collect", containerindex, item);
@@ -2626,11 +2734,25 @@ static int LUA_GETTOP(lua_State* L)
      }
      // Explicit single-item consumption for external inventory callers. Other
      // two-argument non-resource usage retains its legacy semantics.
-     else if (state < 0 && entity.eleprof.iscollectable == 1 &&
-         LUA_GETTOP(L) >= 3 && lua_type(L, 3) == LUA_TBOOLEAN && lua_toboolean(L, 3))
+     else if (state < 0 && LUA_GETTOP(L) >= 3 &&
+         lua_type(L, 3) == LUA_TBOOLEAN && lua_toboolean(L, 3))
      {
-         if (entity.collected != 1 || entity.consumed != 0 ||
-             !SyncPersistentItemQuantity(e, 1, 0, false, true)) return result(false);
+         if (entity.consumed != 0) return result(false);
+         if (entity.collected == 0)
+         {
+             // Ammo-only weapon pickups retire the world instance, not the
+             // already equipped weapon. Legacy noncollectable guns are untracked.
+             if (entity.eleprof.iscollectable != 1 &&
+                 (entity.eleprof.iscollectable != 0 ||
+                  g_persistentItemRegistry.Find(entity.persistentGUID))) return result(false);
+             for (int c = 0; c < t.inventoryContainers.size(); ++c)
+                 for (const auto& entry : t.inventoryContainer[c])
+                     if (entry.e == e || (!IsPersistentGUIDEmpty(entity.persistentGUID) &&
+                         IsEqualGUID(entry.persistentGUID, entity.persistentGUID))) return result(false);
+         }
+         else if (entity.collected != 1 || entity.eleprof.iscollectable != 1)
+             return result(false);
+         if (!SyncPersistentItemQuantity(e, 1, 0, false, true)) return result(false);
      }
      entity.consumed = state;
      return result(true);
