@@ -2239,6 +2239,7 @@ static int LUA_GETTOP(lua_State* L)
 							}
 						}
 
+						int originalResourceQuantity = 0;
 						// if resource and no slot specified (collected in game), merge with any existing
 						if (iEntityIndex > 0)
 						{
@@ -2258,6 +2259,7 @@ static int LUA_GETTOP(lua_State* L)
 							if (t.entityelement[iEntityIndex].eleprof.iscollectable == 2)
 							{
 								int iQtyToCheck = t.entityelement[iEntityIndex].eleprof.quantity;
+								originalResourceQuantity = iQtyToCheck;
 								if (bForceMode == true ) iQtyToCheck  = iQty;
 								if (iQtyToCheck < 1) iQtyToCheck = 1;
 								t.entityelement[iEntityIndex].eleprof.quantity = iQtyToCheck;
@@ -2305,15 +2307,19 @@ static int LUA_GETTOP(lua_State* L)
 
 													// Synchronize the resource merge before legacy
 													// quantities are modified. Exclude forced restoration.
-													if (!bForceMode)
+													if (!bForceMode && !SyncPersistentResourceMerge(
+														"Pickup",
+														containerindex,
+														t.inventoryContainer[containerindex][n],
+														iEntityIndex,
+														t.entityelement[iEntityIndex].persistentGUID,
+														iQtyToAdd))
 													{
-														SyncPersistentResourceMerge(
-															"Pickup",
-															containerindex,
-															t.inventoryContainer[containerindex][n],
-															iEntityIndex,
-															t.entityelement[iEntityIndex].persistentGUID,
-															iQtyToAdd);
+														// Preserve the legacy slot result; explicitly report rejected merge.
+														t.entityelement[iEntityIndex].eleprof.quantity = originalResourceQuantity;
+														lua_pushinteger(L, -1);
+														lua_pushboolean(L, false);
+														return 2;
 													}
 
 													t.entityelement[existingee].eleprof.quantity += iQtyToAdd;
@@ -11215,9 +11221,6 @@ int MoveInventoryItem (lua_State* L)
 									break;
 							}
 						}
-						// remove from old (below)
-						t.inventoryContainer[bothplayercontainersfrom][n].e = -2;
-						bNeedToRecreateContainerFrom = true;
 						// add new item or increase resource quantity
 						bool bWeAddedToQuantityOfAnother = false;
 						if ( item.e > 0 && t.entityelement[item.e].eleprof.iscollectable == 2)
@@ -11236,13 +11239,14 @@ int MoveInventoryItem (lua_State* L)
 
 										// Synchronize the resource merge before modifying
 										// the physical entity quantities.
-										SyncPersistentResourceMerge(
+										if (!SyncPersistentResourceMerge(
 											"Transfer",
 											bothplayercontainersto,
 											t.inventoryContainer[bothplayercontainersto][n],
 											item.e,
 											item.persistentGUID,
-											iQtyToAdd);
+											iQtyToAdd))
+											return 0;
 
 										t.entityelement[ee].eleprof.quantity += iQtyToAdd;
 										t.entityelement[item.e].eleprof.quantity = 0;
@@ -11267,6 +11271,9 @@ int MoveInventoryItem (lua_State* L)
 									"Transfer", bothplayercontainersto, item);
 							}
 						}
+						// Remove the source only after the destination operation completes.
+						t.inventoryContainer[bothplayercontainersfrom][n].e = -2;
+						bNeedToRecreateContainerFrom = true;
 						// ensure activate and deactivate entity as it passes from player/hotkeys to shop/chest/etc
 						if (item.e > 0)
 						{
