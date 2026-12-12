@@ -24,8 +24,8 @@ inline std::string IntegrityEscape(const char* s)
 }
 inline void DumpEntityIntegritySnapshot(const char* stage)
 {
-    // Set false to disable all snapshot work.
-    static const bool enabled = true;
+    // Enable temporarily for detailed entity identity diagnostics.
+    static constexpr bool enabled = false;
     if (!enabled) return;
     static unsigned long sequence = 0;
     std::ostringstream log;
