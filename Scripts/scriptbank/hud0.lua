@@ -429,36 +429,42 @@ function hud0.main()
 						end
 					end
 				end
-				if anyee > 0 then
-					-- item object is in 3D world, create a clone for the shop
-					local newe = SpawnNewEntity(anyee)
-					if newe > 0 then
-						local slot = -1
-						if RegisterPersistentCreatedItem ~= nil and GetEntityCollectable(newe) == 2 then
-							-- Genuine creation must not merge before registration.
-							local occupied = {}
-							for n = 1, GetInventoryQuantity(tcontainerfullname) do
-								occupied[GetInventoryItemSlot(tcontainerfullname,n)] = true
-							end
-							slot = 0
-							while occupied[slot] do slot = slot + 1 end
-						end
-						SetEntityCollected(newe,3,slot,tcontainerfullname)
-						SetEntityActive(newe,0)
-						if applyqty ~= -1 then
-							SetEntityQuantity(newe,applyqty)
-						end
-						if RegisterPersistentCreatedItem ~= nil then
-                            local registered = RegisterPersistentCreatedItem(newe)
-                            if persistentStock then
-                                PersistentInitialContainerStock(tcontainerfullname,tcollectionindex,registered and newe or -1)
+                if anyee > 0 and (not persistentStock or type(RegisterPersistentCreatedItem) == "function") then
+                    local newe = SpawnNewEntity(anyee)
+                    if newe > 0 then
+                        local slot = -1
+                        local hasRegistration = type(RegisterPersistentCreatedItem) == "function"
+                        if hasRegistration and GetEntityCollectable(newe) == 2 then
+                            -- Stage in an empty slot: creation must never merge before registration.
+                            local occupied = {}
+                            for n = 1, GetInventoryQuantity(tcontainerfullname) do
+                                occupied[GetInventoryItemSlot(tcontainerfullname,n)] = true
                             end
-						elseif persistentStock then
-                            PersistentInitialContainerStock(tcontainerfullname,tcollectionindex,-1)
+                            slot = 0
+                            while occupied[slot] do slot = slot + 1 end
                         end
-					end
-				end
-				hud0_populateallcontainersfilled[tcollectionindex] = 1
+                        local _, accepted = SetEntityCollected(newe,3,slot,tcontainerfullname,tcollectionindex)
+                        if accepted == true then
+                            SetEntityActive(newe,0)
+                            if applyqty ~= -1 then accepted = SetEntityQuantity(newe,applyqty) == true end
+                        end
+                        if accepted == true and hasRegistration then
+                            accepted = RegisterPersistentCreatedItem(newe,tcollectionindex) == true
+                        end
+                        if accepted == true then
+                            if persistentStock then
+                                accepted = PersistentInitialContainerStock(tcontainerfullname,tcollectionindex,newe) == 1
+                            end
+                            if accepted then hud0_populateallcontainersfilled[tcollectionindex] = 1 end
+                        else
+                            -- Roll back only the unregistered staged clone, including its inventory entry.
+                            local discarded = hasRegistration and RegisterPersistentCreatedItem(newe,false) == true
+                            if persistentStock and not discarded then
+                                PersistentInitialContainerStock(tcontainerfullname,tcollectionindex,-1)
+                            end
+                        end
+                    end
+                end
 			end
 		end
 	end
@@ -1252,12 +1258,9 @@ function hud0.main()
 													end
 												end
 												if recycled > 0 then
-													SetEntityQuantity(recycled,1)
-													SetEntityCollected(recycled,0,0)
 													ResetPosition(recycled,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ)
 													Show(recycled)
 													SetEntityActive(recycled,1)
-													SetEntityQuantity(entityindex,tqty-1)
 													g_UserGlobalContainerRefresh = 1
 												elseif SplitPersistentResourceToWorld ~= nil
 													and SplitPersistentResourceToWorld(entityindex,g_PlayerPosX,floorlevelfordrop,g_PlayerPosZ) > 0 then
