@@ -98,6 +98,25 @@ bool CapturePersistentSessionSnapshot(PersistentSnapshot::Session& out,Persisten
 // authored entities. Phase 5 must audit before publishing a snapshot.
 static std::unordered_map<GUID, std::string, PersistentGUIDHash, PersistentGUIDEqual> g_persistentLevelPaths;
 static std::unordered_map<GUID, GUID, PersistentGUIDHash, PersistentGUIDEqual> g_persistentAuthoredOrigins;
+// N3C: immutable authored spawn -> latest physical generation. Only renewed
+// spawns need a row; before the first renewal the authored GUID is the instance.
+using RenewableItemInstances = std::unordered_map<GUID, GUID, PersistentGUIDHash, PersistentGUIDEqual>;
+static RenewableItemInstances g_renewableItemInstances;
+
+static bool AuditRenewableItemInstances()
+{
+    std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> current;
+    for(const auto& row:g_renewableItemInstances)
+    {
+        const auto origin=g_persistentAuthoredOrigins.find(row.first);
+        const auto* original=g_persistentItemRegistry.Find(row.first);
+        const auto* latest=g_persistentItemRegistry.Find(row.second);
+        if(origin==g_persistentAuthoredOrigins.end() || !g_persistentLevelPaths.count(origin->second) ||
+            !original || !latest || !IsEqualGUID(original->definitionGUID,latest->definitionGUID) ||
+            g_persistentAuthoredOrigins.count(row.second) || !current.insert(row.second).second)return false;
+    }
+    return true;
+}
 
 // N3B: ordinary authored world deaths. No item records and no per-frame polling.
 // Both policies record death at departure; the authored policy decides on arrival.
@@ -242,6 +261,7 @@ static void ClearPersistentSessionIntegrity()
     g_persistentSlotTimeline=false;g_persistentSlotWrittenNodes.clear();
     g_persistentLevelPaths.clear();
     g_persistentAuthoredOrigins.clear();
+    g_renewableItemInstances.clear();
     ClearPersistentWorldDeaths();
     g_bPersistentTransitionLegacyRestore=false;
     g_persistentTransitionAuthoredLimit=0;
@@ -3851,8 +3871,8 @@ void game_loadinleveldata ( void )
 
 float GetWAVtoLIPProgress(void);
 
-// Register physical collectibles in the persistent registry.
-// Shadow mode: does not modify existing gameplay entities.
+// Register physical collectibles; on an ordinary revisit only, rebind a
+// renewable authored representation to its latest physical generation.
 static void RegisterLevelPersistentItems()
 {
     if (g_persistentItemRegistry.IsIntegrityBlocked()) return;
@@ -3862,8 +3882,22 @@ static void RegisterLevelPersistentItems()
         if (!PersistentLevelPathKey(path)) { RejectPersistentLevel("cannot resolve map path"); return; }
         if (!CheckPersistentLevelIdentity(g_currentLevelGUID, path)) return;
         if (!g_persistentItemRegistry.AuditIntegrity()) { RejectPersistentLevel("registry audit failed before level registration"); return; }
+        if (!AuditRenewableItemInstances()) { RejectPersistentLevel("N3C renewable association audit failed"); return; }
         std::vector<PersistentItemInstance> pending;
         std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> seen;
+        // Stage the association changes and rebinds until the world batch succeeds.
+        const bool renewOnArrival=g_persistentSlotPhase==0 && g_persistentRevisit &&
+            g_persistentReconcilePending && g_persistentTransitionCaptured &&
+            t.game.gameisexe==1 && t.game.runasmultiplayer==0;
+        RenewableItemInstances nextRenewables=g_renewableItemInstances;
+        struct RenewableRebind { int e; GUID spawn, previous, current; bool replenished; };
+        std::vector<RenewableRebind> rebinds;
+        std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> loadedGUIDs;
+        // Include markers, ordinary objects and hidden templates in collision
+        // detection, not just items. The new GUID must not already be physical.
+        if(renewOnArrival)
+            for(int e=1;e<=g.entityelementlist && e<t.entityelement.size();++e)
+                if(t.entityelement[e].bankindex>0)loadedGUIDs.insert(t.entityelement[e].persistentGUID);
 
     	int registered = 0;
     	int existing = 0;
@@ -3966,13 +4000,40 @@ static void RegisterLevelPersistentItems()
     		const auto& definition =
     			g_collectionList[collectionID - 1];
 
-            if (!CheckPersistentAuthoredIdentity(entity.persistentGUID, g_currentLevelGUID, definition.definitionGUID, seen)) return;
-            if (g_persistentItemRegistry.Contains(entity.persistentGUID)) { existing++; continue; }
+            const GUID spawn=entity.persistentGUID;
+            if (!CheckPersistentAuthoredIdentity(spawn, g_currentLevelGUID, definition.definitionGUID, seen)) return;
+            GUID instance=spawn;
+            const auto generation=nextRenewables.find(spawn);
+            if(generation!=nextRenewables.end())instance=generation->second;
+            const auto* current=g_persistentItemRegistry.Find(instance);
+            if(current)
+            {
+                // Same-level world ownership includes moved/dropped items and
+                // partially harvested resources. Retain that instance and pose.
+                const bool occupied=current->location.type==ItemLocationType::World &&
+                    IsEqualGUID(current->location.levelGUID,g_currentLevelGUID);
+                if(renewOnArrival && entity.eleprof.respawnOnLevelLoad==1 && !occupied)
+                {
+                    GUID fresh{};
+                    if(!GeneratePersistentGUID(fresh) || IsPersistentGUIDEmpty(fresh) ||
+                        g_persistentItemRegistry.Contains(fresh) || !loadedGUIDs.insert(fresh).second)
+                    { RejectPersistentLevel("N3C could not allocate unique renewable instance GUID"); return; }
+                    nextRenewables[spawn]=fresh;
+                    rebinds.push_back({e,spawn,instance,fresh,true});
+                    instance=fresh;
+                }
+                else
+                {
+                    if(!IsEqualGUID(instance,spawn))rebinds.push_back({e,spawn,instance,instance,false});
+                    ++existing;
+                    continue;
+                }
+            }
 
     		// Construct the persistent record.
     		PersistentItemInstance item;
 
-    		item.instanceGUID = entity.persistentGUID;
+    		item.instanceGUID = instance;
     		item.definitionGUID = definition.definitionGUID;
 
     		item.quantity = entity.eleprof.quantity;
@@ -3996,6 +4057,14 @@ static void RegisterLevelPersistentItems()
         // Unresolved legacy items may still participate in legacy gameplay. Do not
         // represent a partially registered level as safe for authoritative saving.
         if (unresolved || rejected) { RejectPersistentLevel("unresolved authored collectible definitions"); return; }
+        // A known renewable spawn must still be present as an eligible authored
+        // item on its originating map. Refuse ambiguous mid-session map edits.
+        for(const auto& row:g_renewableItemInstances)
+        {
+            const auto origin=g_persistentAuthoredOrigins.find(row.first);
+            if(origin!=g_persistentAuthoredOrigins.end() && IsEqualGUID(origin->second,g_currentLevelGUID) && !seen.count(row.first))
+            { RejectPersistentLevel("N3C authored renewable spawn missing or ineligible"); return; }
+        }
         // Publish provenance before records (allocation failures latch the session;
         // no further writes or restore attempts may use a partial provenance map).
         g_persistentLevelPaths.emplace(g_currentLevelGUID, path);
@@ -4004,6 +4073,14 @@ static void RegisterLevelPersistentItems()
         {
             RejectPersistentLevel("authored world batch rejected; previous records retained"); return;
         }
+        // All potentially allocating association operations occurred before the
+        // registry batch. Swap and POD identity assignment commit the rebinds.
+        g_renewableItemInstances.swap(nextRenewables);
+        for(const auto& row:rebinds)t.entityelement[row.e].persistentGUID=row.current;
+        for(const auto& row:rebinds)
+            OutputDebugStringA((std::string("N3C: ")+(row.replenished?"replenished":"retained")+
+                " | Entity="+std::to_string(row.e)+" | Spawn="+PersistentGUIDToString(row.spawn)+
+                " | Previous="+PersistentGUIDToString(row.previous)+" | Instance="+PersistentGUIDToString(row.current)+"\n").c_str());
         registered = static_cast<int>(pending.size());
         OutputDebugStringA((std::string("IG INTEGRITY: level accepted guid=") + PersistentGUIDToString(g_currentLevelGUID) +
             " maps=" + std::to_string(g_persistentLevelPaths.size()) + " authored=" + std::to_string(g_persistentAuthoredOrigins.size()) + "\n").c_str());
@@ -4045,7 +4122,7 @@ bool CapturePersistentSessionSnapshot(PersistentSnapshot::Session& out,
     using namespace PersistentSnapshot;
     try
     {
-        if (!g_persistentItemRegistry.AuditIntegrity() || out.items.IsIntegrityBlocked()) return false;
+        if (!g_persistentItemRegistry.AuditIntegrity() || !AuditRenewableItemInstances() || out.items.IsIntegrityBlocked()) return false;
         Session s;
         s.player=g_persistentPlayerGUID;s.project=g_persistentProjectGUID;s.level=g_currentLevelGUID;
         s.items=g_persistentItemRegistry;s.containers=g_persistentContainerRegistry;
@@ -4203,6 +4280,9 @@ bool SavePersistentGameSlot(int slot,const std::string& legacy)
 {
     try {
         if(!PersistentGameSlotEnabled()||g_persistentSlotPhase!=0)return false;
+        // Until N3D the numbered-slot format cannot encode these associations.
+        // Reject before opening or staging a file, never silently lose a generation.
+        if(!g_renewableItemInstances.empty())return PersistentSlotRejected("N3C renewable generations require N3D save support");
         const auto path=PersistentSlotPath(slot,true);if(path.empty())return false;
         PersistentSaveSlot::Data d;PersistentSnapshot::GuidSet defs;
         d.project=Storyboard.gamename;d.legacy=legacy;
@@ -4274,7 +4354,9 @@ static bool ImportPendingPersistentSlot()
         g_persistentPlayerGUID=s.player;g_persistentProjectGUID=s.project;
         g_persistentItemRegistry=std::move(s.items);g_persistentContainerRegistry=std::move(s.containers);
         g_persistentLevelPaths.swap(s.levels);g_persistentAuthoredOrigins.swap(s.origins);
-        // N3D will serialize world deaths. Never leak the abandoned timeline.
+        // N3D will serialize world deaths and renewable generations. Never leak
+        // associations from the abandoned timeline into an older numbered slot.
+        g_renewableItemInstances.clear();
         ClearPersistentWorldDeaths();
         g_Storyboard_Current_Level=g_persistentSlotTargetNode;
         strcpy(g_Storyboard_Current_fpm,Storyboard.Nodes[g_Storyboard_Current_Level].level_name);
