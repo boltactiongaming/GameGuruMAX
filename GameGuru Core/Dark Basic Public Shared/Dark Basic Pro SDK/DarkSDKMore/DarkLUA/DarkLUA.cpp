@@ -808,10 +808,10 @@ static int LUA_GETTOP(lua_State* L)
 	if ( n < 1 ) return 0;
 	int iReturnValue = 0;
 	int iEntityIndex = lua_tonumber(L, 1);
-	if ( iEntityIndex > 0 )
+	if ( iEntityIndex > 0 && iEntityIndex < t.entityelement.size() )
 	{
 		int iEntityBankIndex = t.entityelement[iEntityIndex].bankindex;
-		if ( iEntityBankIndex > 0 )
+		if ( iEntityBankIndex > 0 && iEntityBankIndex < t.entityprofile.size() )
 		{
 			iReturnValue = t.entityprofile[iEntityBankIndex].isweapon;
 		}
@@ -11325,7 +11325,10 @@ int MoveInventoryItem (lua_State* L)
     // Resource merges already have an atomic registry operation. Verify both
     // runtime owners, and commit before modifying either physical quantity.
     bool merged = false;
-    if (record && t.entityelement[item.e].eleprof.iscollectable == 2)
+    // Explicit hotkey drags retain their selected slot (stock hotkey behavior).
+    // Automatic transfers and ordinary cross-container drags still merge stacks.
+    if (record && t.entityelement[item.e].eleprof.iscollectable == 2 &&
+        !(destinationSlot >= 0 && (from == 1 || to == 1)))
     {
         for (const auto& target : destination)
         {

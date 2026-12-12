@@ -678,9 +678,8 @@ function hud0.main()
 										local panelnameFrom = GetScreenElementName(thegridFrom)
 										local panelnameTo = GetScreenElementName(thegridTo)
 										
-										-- if entity removed from collection, need entity index
+										-- Validate destination before moving inventory ownership.
 										local cancelmove = 0
-										local entityindex = 0
 										
 										-- cancel if dragging into a container not owned by player
 										if panelnameTo == "inventory:container" then
@@ -709,109 +708,114 @@ function hud0.main()
 											end											
 										end															
 										
-										-- cancel if dragging into hotkeys and slot is blocked (Slot Not Used)
-										if panelnameTo == "inventory:hotkeys" then
-											local slotattempt = 1+placedatitemindex
-											local slothaspreferenceforgunid = GetWeaponSlotPref(slotattempt)
-											if slothaspreferenceforgunid > 0 then
-												local tcollectionentity = hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-												if tcollectionentity > 0 then
-													local weaponidofdragged = GetEntityWeaponID(tcollectionentity)
-													if weaponidofdragged > 0 then
-														if slothaspreferenceforgunid ~= weaponidofdragged then
-															cancelmove = 1
-														end
+										-- Resolve the same source and destination for all drags, including hotkeys.
+										local collectionindex = hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
+										local entityindex = hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
+										local inventorycontainerFrom = panelnameFrom
+										local inventorycontainerTo = panelnameTo
+										if inventorycontainerFrom == "inventory:container" then inventorycontainerFrom = "inventory:"..g_UserGlobalContainer end
+										if inventorycontainerTo == "inventory:container" then inventorycontainerTo = "inventory:"..g_UserGlobalContainer end
+										local fromHotkey = panelnameFrom == "inventory:hotkeys"
+										local toHotkey = panelnameTo == "inventory:hotkeys"
+										local weaponID = 0
+										local removeWeapon = false
+
+										-- Hotkey checks are read-only. Never uncollect a held item to move it.
+										if cancelmove == 0 and (fromHotkey or toHotkey) then
+											if entityindex == nil or entityindex <= 0
+												or (fromHotkey and (hud0_gridSelectedIndex < 0 or hud0_gridSelectedIndex > 9))
+												or (toHotkey and (placedatitemindex < 0 or placedatitemindex > 9)) then
+												-- Collection-only starting weapons are fixed; weapon slots are 1..10.
+												cancelmove = 1
+											else
+												-- Verify that the displayed row still exists before querying weapon state.
+												local sourceFound = false
+												for n = 1, GetInventoryQuantity(inventorycontainerFrom) do
+													if GetInventoryItemSlot(inventorycontainerFrom,n) == hud0_gridSelectedIndex
+														and GetInventoryItemID(inventorycontainerFrom,n) == entityindex
+														and GetInventoryItem(inventorycontainerFrom,n) == collectionindex then
+														sourceFound = true
+														break
 													end
 												end
-											end
-										end	
-										
-										-- shuffled inside hotkey, handle weapons
-										if cancelmove == 0 and (panelnameFrom == "inventory:hotkeys" or panelnameTo == "inventory:hotkeys") then
-											local panelname = panelnameFrom
-											local finditeme = hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-											if finditeme ~= -1 then
-												local tinventoryqty = GetInventoryQuantity(panelname)
-												for tinventoryindex = 1, tinventoryqty, 1 do
-													local tcollectionentity = GetInventoryItemID(panelname,tinventoryindex)
-													if tcollectionentity == finditeme then 
-														if tcollectionentity == 0 then
-															-- this item is FIXED and cannot be moved (i.e. start weapon)
+												if not sourceFound then
+													cancelmove = 1
+												else
+													if GetEntityCollectable(entityindex) ~= 2 then
+														weaponID = GetEntityWeaponID(entityindex)
+													end
+													if fromHotkey then
+														local held = GetWeaponSlot(1+hud0_gridSelectedIndex)
+														if held > 0 and held ~= weaponID then
 															cancelmove = 1
 														else
-															if panelnameFrom == "inventory:hotkeys" then
-																-- remove from hot key location
-																if hud0_gridSelectedIndex >= 0 and hud0_gridSelectedIndex <= 9 then
-																	RemovePlayerWeapon(1+hud0_gridSelectedIndex)
-																	entityindex = tcollectionentity
-																	if entityindex > 0 then
-																		SetEntityCollected(entityindex,0,0)
-																	end
+															removeWeapon = held > 0 and weaponID > 0
+														end
+													end
+													if removeWeapon and not toHotkey then
+														-- The engine removes the first matching gun ID, not necessarily this slot.
+														for slot = 1, 11 do
+															if slot ~= 1+hud0_gridSelectedIndex and GetWeaponSlot(slot) == weaponID then
+																cancelmove = 1
+																break
+															end
+														end
+													end
+													if toHotkey then
+														local destSlot = 1+placedatitemindex
+														local pref = GetWeaponSlotPref(destSlot)
+														if GetWeaponSlot(destSlot) > 0 or (weaponID > 0 and pref > 0 and pref ~= weaponID) then
+															cancelmove = 1
+														end
+														if weaponID > 0 then
+															-- Stock hotkeys allow only one of each weapon type. Also
+															-- check the engine slots for fixed weapons missing from the HUD.
+															for slot = 1, 11 do
+																if (not fromHotkey or slot ~= 1+hud0_gridSelectedIndex)
+																	and GetWeaponSlot(slot) == weaponID then
+																	cancelmove = 1
+																	break
 																end
-															else
-																-- removing to place in hot key location
-																if panelnameTo == "inventory:hotkeys" then
-																	entityindex = tcollectionentity
-																	if entityindex > 0 then
-																		SetEntityCollected(entityindex,0,0)
-																	end
+																-- Engine preferences override the suggested slot.
+																if slot ~= destSlot and GetWeaponSlotPref(slot) == weaponID then
+																	cancelmove = 1
+																	break
+																end
+															end
+															for n = 1, GetInventoryQuantity(inventorycontainerTo) do
+																if GetInventoryItemID(inventorycontainerTo,n) ~= entityindex
+																	and GetInventoryItem(inventorycontainerTo,n) == collectionindex then
+																	cancelmove = 1
+																	break
 																end
 															end
 														end
-														break
 													end
 												end
 											end
 										end
+
 										if cancelmove == 0 then
-											if entityindex == 0 then
-												-- moved item to new inventory container
-												local collectionindex = hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-												local entityindex = hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-												local inventorycontainerFrom = panelnameFrom
-												local inventorycontainerTo = panelnameTo
-												if inventorycontainerFrom == "inventory:container" then inventorycontainerFrom = "inventory:"..g_UserGlobalContainer end
-												if inventorycontainerTo == "inventory:container" then inventorycontainerTo = "inventory:"..g_UserGlobalContainer end
-												local moved = false
-												if entityindex ~= nil and entityindex > 0 then
-													moved = MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex,hud0_gridSelectedIndex)
-												elseif entityindex == 0 and collectionindex ~= nil then
-													moved = MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,collectionindex,0,placedatitemindex,hud0_gridSelectedIndex)
-												end
-												if moved then
-													g_UserGlobalContainerRefresh = 1
-													-- Rebuild from native slots, including resource merges.
-													hud0_gridSelected = 0
-													hud0_gridSelectedIndex = -1
-												else
-													PromptDuration("Item transfer failed",2000)
-												end
-											else
-												-- add to new location as we removed it above
-												local suggestedslotvalid = -1
-												if panelnameTo == "inventory:hotkeys" then
-													suggestedslotvalid = SetEntityCollected(entityindex,2,placedatitemindex)
-													if GetEntityCollectable(entityindex) == 2 then
-														-- resources can never be weapons
-													else
-														AddPlayerWeaponSuggestSlot(entityindex,1+placedatitemindex)
-													end
-												end
-												if suggestedslotvalid == -1 then
-													SetEntityCollected(entityindex,1,placedatitemindex)
-													g_UserGlobalContainerRefresh = 1
-												end
+											-- Native ownership and slot changes must succeed before weapon messages.
+											local moved = false
+											if entityindex ~= nil and entityindex > 0 then
+												moved = MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,-1,entityindex,placedatitemindex,hud0_gridSelectedIndex)
+											elseif entityindex == 0 and collectionindex ~= nil then
+												moved = MoveInventoryItem(inventorycontainerFrom,inventorycontainerTo,collectionindex,0,placedatitemindex,hud0_gridSelectedIndex)
 											end
-											if entityindex ~= 0 then
-												-- finish movement
-												hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-												hud0_playercontainer_img[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_img[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-												hud0_playercontainer_e[hud0_playercontainer_screenID][gridi][placedatitemindex] = hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex]
-												hud0_playercontainer_collectionindex[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = nil
-												hud0_playercontainer_img[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = nil
-												hud0_playercontainer_e[hud0_playercontainer_screenID][hud0_gridSelected][hud0_gridSelectedIndex] = 0
-												hud0_gridSelected = gridi
-												hud0_gridSelectedIndex = placedatitemindex
+											if moved then
+												if removeWeapon then
+													RemovePlayerWeapon(1+hud0_gridSelectedIndex)
+												end
+												if toHotkey and weaponID > 0 then
+													AddPlayerWeaponSuggestSlot(entityindex,1+placedatitemindex)
+												end
+												g_UserGlobalContainerRefresh = 1
+												-- Rebuild from native slots instead of moving the displayed icon.
+												hud0_gridSelected = 0
+												hud0_gridSelectedIndex = -1
+											else
+												PromptDuration("Item transfer failed",2000)
 											end
 										end
 									end
