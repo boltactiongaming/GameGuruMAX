@@ -75,34 +75,37 @@ static void SyncPersistentItemDestruction(int e)
 		return;
 	}
 
-	std::string previousLocation;
-
-	if (previous.type == ItemLocationType::Container)
+	if (kPersistentVerboseDiagnostics)
 	{
-		previousLocation =
-			"Container:" +
-			PersistentGUIDToString(previous.containerGUID) +
-			"/Slot:" +
-			std::to_string(previous.slot);
-	}
-	else
-	{
-		previousLocation =
-			"World:" +
-			PersistentGUIDToString(previous.levelGUID);
-	}
+		std::string previousLocation;
 
-	const std::string message =
-		std::string("PERSISTENT OWNERSHIP: Destroy") +
-		" | Entity=" + std::to_string(e) +
-		" | GUID=" + PersistentGUIDToString(itemGUID) +
-		" | From=" + previousLocation +
-		" | To=Destroyed" +
-		" | Quantity=" +
-		std::to_string(previousQuantity) +
-		"->0\n";
+		if (previous.type == ItemLocationType::Container)
+		{
+			previousLocation =
+				"Container:" +
+				PersistentGUIDToString(previous.containerGUID) +
+				"/Slot:" +
+				std::to_string(previous.slot);
+		}
+		else
+		{
+			previousLocation =
+				"World:" +
+				PersistentGUIDToString(previous.levelGUID);
+		}
 
-	OutputDebugStringA(message.c_str());
+		const std::string message =
+			std::string("PERSISTENT OWNERSHIP: Destroy") +
+			" | Entity=" + std::to_string(e) +
+			" | GUID=" + PersistentGUIDToString(itemGUID) +
+			" | From=" + previousLocation +
+			" | To=Destroyed" +
+			" | Quantity=" +
+			std::to_string(previousQuantity) +
+			"->0\n";
+
+		OutputDebugStringA(message.c_str());
+	}
 }
 
 

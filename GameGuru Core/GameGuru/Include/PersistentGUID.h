@@ -7,6 +7,9 @@
 
 #pragma comment(lib, "Ole32.lib")
 
+// Opt-in detailed persistence traces; integrity checks and error reports remain active.
+constexpr bool kPersistentVerboseDiagnostics = false;
+
 inline bool IsPersistentGUIDEmpty(const GUID& guid)
 {
     return IsEqualGUID(guid, GUID{});

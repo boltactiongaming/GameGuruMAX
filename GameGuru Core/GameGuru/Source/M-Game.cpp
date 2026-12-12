@@ -244,8 +244,9 @@ static void ApplyPersistentWorldDeaths()
             ent.eleprof.phyalways=0;ent.eleprof.aimain=0;ent.eleprof.lootpercentage=0;
             ent.eleprof.cantakeweapon=0;ent.lua.flagschanged=0;
         }
-        OutputDebugStringA((std::string("N3B: ")+(exactLoad?"restored saved death":c.respawn?"respawned":"kept destroyed")+
-            " | Entity="+std::to_string(c.e)+" | GUID="+PersistentGUIDToString(c.guid)+"\n").c_str());
+        if (kPersistentVerboseDiagnostics)
+            OutputDebugStringA((std::string("N3B: ")+(exactLoad?"restored saved death":c.respawn?"respawned":"kept destroyed")+
+                " | Entity="+std::to_string(c.e)+" | GUID="+PersistentGUIDToString(c.guid)+"\n").c_str());
     }
     t.e=oldE;t.obj=oldObj;t.tobj=oldTObj;t.entid=oldEntid;t.tcharanimindex=oldChar;t.charanimstate=oldCharState;
 }
@@ -3946,10 +3947,11 @@ static void RegisterLevelPersistentItems()
     		    if (entity.eleprof.iscollectable > 0)
     		    {
     		        ++staticSkipped;
-    		        OutputDebugStringA((std::string("PERSISTENT ITEMS: skipped static collectible metadata | Entity=") +
-    		            std::to_string(e) + " | Name=" + entity.eleprof.name_s.Get() +
-    		            " | Static=" + std::to_string(entity.staticflag) +
-    		            " | Collectable=" + std::to_string(entity.eleprof.iscollectable) + "\n").c_str());
+                    if (kPersistentVerboseDiagnostics)
+                        OutputDebugStringA((std::string("PERSISTENT ITEMS: skipped static collectible metadata | Entity=") +
+                            std::to_string(e) + " | Name=" + entity.eleprof.name_s.Get() +
+                            " | Static=" + std::to_string(entity.staticflag) +
+                            " | Collectable=" + std::to_string(entity.eleprof.iscollectable) + "\n").c_str());
     		    }
     		    continue;
     		}
@@ -4091,10 +4093,13 @@ static void RegisterLevelPersistentItems()
         // registry batch. Swap and POD identity assignment commit the rebinds.
         g_renewableItemInstances.swap(nextRenewables);
         for(const auto& row:rebinds)t.entityelement[row.e].persistentGUID=row.current;
-        for(const auto& row:rebinds)
-            OutputDebugStringA((std::string("N3C: ")+(row.replenished?"replenished":"retained")+
-                " | Entity="+std::to_string(row.e)+" | Spawn="+PersistentGUIDToString(row.spawn)+
-                " | Previous="+PersistentGUIDToString(row.previous)+" | Instance="+PersistentGUIDToString(row.current)+"\n").c_str());
+        if (kPersistentVerboseDiagnostics)
+        {
+            for(const auto& row:rebinds)
+                OutputDebugStringA((std::string("N3C: ")+(row.replenished?"replenished":"retained")+
+                    " | Entity="+std::to_string(row.e)+" | Spawn="+PersistentGUIDToString(row.spawn)+
+                    " | Previous="+PersistentGUIDToString(row.previous)+" | Instance="+PersistentGUIDToString(row.current)+"\n").c_str());
+        }
         registered = static_cast<int>(pending.size());
         OutputDebugStringA((std::string("IG INTEGRITY: level accepted guid=") + PersistentGUIDToString(g_currentLevelGUID) +
             " maps=" + std::to_string(g_persistentLevelPaths.size()) + " authored=" + std::to_string(g_persistentAuthoredOrigins.size()) + "\n").c_str());

@@ -6487,7 +6487,8 @@ void entity_loadelementsdata(void)
                 t.entityelement[e].y = -99999;
                 t.entityelement[e].z = -99999;
                 t.entityelement[e].eleprof.spawnatstart = 1;
-                OutputDebugStringA("IG COLLECTION: bound appended definition template\n");
+                if (kPersistentVerboseDiagnostics)
+                    OutputDebugStringA("IG COLLECTION: bound appended definition template\n");
             }
 
 			// and now if any 'iEntityElementE' are zero, we need to create an element off-level 

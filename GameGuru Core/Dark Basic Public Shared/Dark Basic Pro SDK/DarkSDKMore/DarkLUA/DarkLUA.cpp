@@ -1261,6 +1261,7 @@ static int LUA_GETTOP(lua_State* L)
 	 int containerIndex,
 	 const inventoryContainerType& item)
  {
+	 if (!kPersistentVerboseDiagnostics) return;
 	 std::string message =
 		 std::string("PERSISTENT INVENTORY: ") +
 		 operation +
@@ -1458,22 +1459,25 @@ static int LUA_GETTOP(lua_State* L)
 		 return 1;
 	 }
 
-	 const std::string message =
-		 "PERSISTENT CREATE: Inventory" +
-		 std::string(" | Entity=") + std::to_string(e) +
-		 " | GUID=" +
-		 PersistentGUIDToString(item.instanceGUID) +
-		 " | Definition=" +
-		 PersistentGUIDToString(item.definitionGUID) +
-		 " | Container=" +
-		 PersistentGUIDToString(containerGUID) +
-		 " | Slot=" + std::to_string(slot) +
-		 " | Quantity=" + std::to_string(item.quantity) +
-		 " | Registry total=" +
-		 std::to_string(g_persistentItemRegistry.Count()) +
-		 "\n";
+	 if (kPersistentVerboseDiagnostics)
+	 {
+		 const std::string message =
+			 "PERSISTENT CREATE: Inventory" +
+			 std::string(" | Entity=") + std::to_string(e) +
+			 " | GUID=" +
+			 PersistentGUIDToString(item.instanceGUID) +
+			 " | Definition=" +
+			 PersistentGUIDToString(item.definitionGUID) +
+			 " | Container=" +
+			 PersistentGUIDToString(containerGUID) +
+			 " | Slot=" + std::to_string(slot) +
+			 " | Quantity=" + std::to_string(item.quantity) +
+			 " | Registry total=" +
+			 std::to_string(g_persistentItemRegistry.Count()) +
+			 "\n";
 
-	 OutputDebugStringA(message.c_str());
+		 OutputDebugStringA(message.c_str());
+	 }
 
 	 lua_pushboolean(L, true);
 	 return 1;
@@ -1551,40 +1555,43 @@ static int LUA_GETTOP(lua_State* L)
 		 return false;
 	 }
 
-	 // Describe the previous location.
-	 std::string previousLocation;
-
-	 switch (previous.type)
+	 if (kPersistentVerboseDiagnostics)
 	 {
-	 case ItemLocationType::World:
-		 previousLocation =
-			 "World:" +
-			 PersistentGUIDToString(previous.levelGUID);
-		 break;
+		 // Describe the previous location.
+		 std::string previousLocation;
 
-	 case ItemLocationType::Container:
-		 previousLocation =
-			 "Container:" +
-			 PersistentGUIDToString(previous.containerGUID) +
-			 "/Slot:" + std::to_string(previous.slot);
-		 break;
+		 switch (previous.type)
+		 {
+		 case ItemLocationType::World:
+			 previousLocation =
+				 "World:" +
+				 PersistentGUIDToString(previous.levelGUID);
+			 break;
 
-	 case ItemLocationType::Destroyed:
-		 previousLocation = "Destroyed";
-		 break;
+		 case ItemLocationType::Container:
+			 previousLocation =
+				 "Container:" +
+				 PersistentGUIDToString(previous.containerGUID) +
+				 "/Slot:" + std::to_string(previous.slot);
+			 break;
+
+		 case ItemLocationType::Destroyed:
+			 previousLocation = "Destroyed";
+			 break;
+		 }
+
+		 // Record the successful ownership transaction.
+		 const std::string message =
+			 prefix +
+			 " | GUID=" + itemGUID +
+			 " | From=" + previousLocation +
+			 " | To=Container:" +
+			 PersistentGUIDToString(containerGUID) +
+			 "/Slot:" + std::to_string(item.slot) +
+			 "\n";
+
+		 OutputDebugStringA(message.c_str());
 	 }
-
-	 // Record the successful ownership transaction.
-	 const std::string message =
-		 prefix +
-		 " | GUID=" + itemGUID +
-		 " | From=" + previousLocation +
-		 " | To=Container:" +
-		 PersistentGUIDToString(containerGUID) +
-		 "/Slot:" + std::to_string(item.slot) +
-		 "\n";
-
-	 OutputDebugStringA(message.c_str());
 
 	 return true;
  }
@@ -1690,25 +1697,28 @@ static int LUA_GETTOP(lua_State* L)
 		 return 1;
 	 }
 
-	 const std::string message =
-		 std::string("PERSISTENT OWNERSHIP: Drop") +
-		 " | GUID=" +
-		 PersistentGUIDToString(itemGUID) +
-		 " | From=Container:" +
-		 PersistentGUIDToString(previous.containerGUID) +
-		 "/Slot:" + std::to_string(previous.slot) +
-		 " | To=World:" +
-		 PersistentGUIDToString(g_currentLevelGUID) +
-		 " | Position=(" +
-		 std::to_string(x) + "," +
-		 std::to_string(y) + "," +
-		 std::to_string(z) + ")" +
-		 " | Rotation=(" +
-		 std::to_string(rx) + "," +
-		 std::to_string(ry) + "," +
-		 std::to_string(rz) + ")\n";
+	 if (kPersistentVerboseDiagnostics)
+	 {
+		 const std::string message =
+			 std::string("PERSISTENT OWNERSHIP: Drop") +
+			 " | GUID=" +
+			 PersistentGUIDToString(itemGUID) +
+			 " | From=Container:" +
+			 PersistentGUIDToString(previous.containerGUID) +
+			 "/Slot:" + std::to_string(previous.slot) +
+			 " | To=World:" +
+			 PersistentGUIDToString(g_currentLevelGUID) +
+			 " | Position=(" +
+			 std::to_string(x) + "," +
+			 std::to_string(y) + "," +
+			 std::to_string(z) + ")" +
+			 " | Rotation=(" +
+			 std::to_string(rx) + "," +
+			 std::to_string(ry) + "," +
+			 std::to_string(rz) + ")\n";
 
-	 OutputDebugStringA(message.c_str());
+		 OutputDebugStringA(message.c_str());
+	 }
 
 	 lua_pushboolean(L, true);
 	 return 1;
@@ -1889,28 +1899,31 @@ static int LUA_GETTOP(lua_State* L)
 	 // The retired GUID remains a tombstone.
 	 target.persistentGUID = newGUID;
 
-	 const std::string message =
-		 std::string("PERSISTENT SPLIT: Drop") +
-		 " | SourceEntity=" +
-		 std::to_string(sourceE) +
-		 " | SourceGUID=" +
-		 PersistentGUIDToString(sourceGUID) +
-		 " | RecycledEntity=" +
-		 std::to_string(targetE) +
-		 " | RetiredGUID=" +
-		 PersistentGUIDToString(retiredGUID) +
-		 " | NewGUID=" +
-		 PersistentGUIDToString(newGUID) +
-		 " | Quantity=" +
-		 std::to_string(previousQuantity) +
-		 "->" +
-		 std::to_string(previousQuantity - 1) +
-		 "+1" +
-		 " | Level=" +
-		 PersistentGUIDToString(g_currentLevelGUID) +
-		 "\n";
+	 if (kPersistentVerboseDiagnostics)
+	 {
+		 const std::string message =
+			 std::string("PERSISTENT SPLIT: Drop") +
+			 " | SourceEntity=" +
+			 std::to_string(sourceE) +
+			 " | SourceGUID=" +
+			 PersistentGUIDToString(sourceGUID) +
+			 " | RecycledEntity=" +
+			 std::to_string(targetE) +
+			 " | RetiredGUID=" +
+			 PersistentGUIDToString(retiredGUID) +
+			 " | NewGUID=" +
+			 PersistentGUIDToString(newGUID) +
+			 " | Quantity=" +
+			 std::to_string(previousQuantity) +
+			 "->" +
+			 std::to_string(previousQuantity - 1) +
+			 "+1" +
+			 " | Level=" +
+			 PersistentGUIDToString(g_currentLevelGUID) +
+			 "\n";
 
-	 OutputDebugStringA(message.c_str());
+		 OutputDebugStringA(message.c_str());
+	 }
 
 	 lua_pushboolean(L, true);
 	 return 1;
@@ -2076,29 +2089,32 @@ static int LUA_GETTOP(lua_State* L)
 		 return false;
 	 }
 
-	 const std::string message =
-		 prefix +
-		 " | DestinationEntity=" +
-		 std::to_string(destinationEntity) +
-		 " | DestinationGUID=" +
-		 PersistentGUIDToString(destinationGUID) +
-		 " | SourceEntity=" +
-		 std::to_string(sourceEntity) +
-		 " | SourceGUID=" +
-		 PersistentGUIDToString(sourceGUID) +
-		 " | Container=" +
-		 PersistentGUIDToString(containerGUID) +
-		 " | Slot=" +
-		 std::to_string(destinationItem.slot) +
-		 " | Quantity=" +
-		 std::to_string(destinationQuantity) +
-		 "+" +
-		 std::to_string(sourceQuantity) +
-		 "->" +
-		 std::to_string(destinationQuantity + sourceQuantity) +
-		 " | Source=Destroyed\n";
+	 if (kPersistentVerboseDiagnostics)
+	 {
+		 const std::string message =
+			 prefix +
+			 " | DestinationEntity=" +
+			 std::to_string(destinationEntity) +
+			 " | DestinationGUID=" +
+			 PersistentGUIDToString(destinationGUID) +
+			 " | SourceEntity=" +
+			 std::to_string(sourceEntity) +
+			 " | SourceGUID=" +
+			 PersistentGUIDToString(sourceGUID) +
+			 " | Container=" +
+			 PersistentGUIDToString(containerGUID) +
+			 " | Slot=" +
+			 std::to_string(destinationItem.slot) +
+			 " | Quantity=" +
+			 std::to_string(destinationQuantity) +
+			 "+" +
+			 std::to_string(sourceQuantity) +
+			 "->" +
+			 std::to_string(destinationQuantity + sourceQuantity) +
+			 " | Source=Destroyed\n";
 
-	 OutputDebugStringA(message.c_str());
+		 OutputDebugStringA(message.c_str());
+	 }
 
 	 return true;
  }
@@ -2745,17 +2761,20 @@ static int LUA_GETTOP(lua_State* L)
 		 return;
 	 }
 
-	 const std::string message =
-		 std::string("PERSISTENT QUANTITY: Update") +
-		 " | Entity=" + std::to_string(e) +
-		 " | GUID=" + PersistentGUIDToString(itemGUID) +
-		 " | Engine=" + std::to_string(previousQuantity) +
-		 "->" + std::to_string(newQuantity) +
-		 " | Registry=" + std::to_string(registryQuantity) +
-		 "->" + std::to_string(newQuantity) +
-		 "\n";
+	 if (kPersistentVerboseDiagnostics)
+	 {
+		 const std::string message =
+			 std::string("PERSISTENT QUANTITY: Update") +
+			 " | Entity=" + std::to_string(e) +
+			 " | GUID=" + PersistentGUIDToString(itemGUID) +
+			 " | Engine=" + std::to_string(previousQuantity) +
+			 "->" + std::to_string(newQuantity) +
+			 " | Registry=" + std::to_string(registryQuantity) +
+			 "->" + std::to_string(newQuantity) +
+			 "\n";
 
-	 OutputDebugStringA(message.c_str());
+		 OutputDebugStringA(message.c_str());
+	 }
  }
 
 
@@ -2834,13 +2853,16 @@ static int TransferPersistentResourceQuantity(lua_State* L)
         return reject("Registry transaction failed");
     source.eleprof.quantity = oldSource - quantity;
     destination.eleprof.quantity = oldDestination + quantity;
-    const std::string message = "PERSISTENT TRANSFER: Quantity | SourceEntity=" + std::to_string(sourceE) +
-        " | SourceGUID=" + PersistentGUIDToString(sourceGUID) +
-        " | DestinationEntity=" + std::to_string(destinationE) +
-        " | DestinationGUID=" + PersistentGUIDToString(destinationGUID) +
-        " | Source=" + std::to_string(oldSource) + "->" + std::to_string(source.eleprof.quantity) +
-        " | Destination=" + std::to_string(oldDestination) + "->" + std::to_string(destination.eleprof.quantity) + "\n";
-    OutputDebugStringA(message.c_str());
+    if (kPersistentVerboseDiagnostics)
+    {
+        const std::string message = "PERSISTENT TRANSFER: Quantity | SourceEntity=" + std::to_string(sourceE) +
+            " | SourceGUID=" + PersistentGUIDToString(sourceGUID) +
+            " | DestinationEntity=" + std::to_string(destinationE) +
+            " | DestinationGUID=" + PersistentGUIDToString(destinationGUID) +
+            " | Source=" + std::to_string(oldSource) + "->" + std::to_string(source.eleprof.quantity) +
+            " | Destination=" + std::to_string(oldDestination) + "->" + std::to_string(destination.eleprof.quantity) + "\n";
+        OutputDebugStringA(message.c_str());
+    }
     lua_pushboolean(L, true);
     return 1;
 }
@@ -4303,16 +4325,19 @@ static int TransferPersistentResourceQuantity(lua_State* L)
      // turn a successful creation into a reported failure or delete the item.
      try
      {
-         char msg[640];
-         snprintf(msg,sizeof(msg),"IG COLLECTION SPAWN: created definition=%s instance=%s e=%d strength=%d health=%d\n",
-             PersistentGUIDToString(definition).c_str(),PersistentGUIDToString(item.instanceGUID).c_str(),e,
-             t.entityelement[e].eleprof.strength,t.entityelement[e].health);
-         OutputDebugStringA(msg);
-         snprintf(msg,sizeof(msg),"PERSISTENT CREATE: World | Entity=%d | GUID=%s | Definition=%s | Level=%s | Quantity=%d | Position=(%.3f,%.3f,%.3f) | Registry total=%zu\n",
-             e,PersistentGUIDToString(item.instanceGUID).c_str(),PersistentGUIDToString(definition).c_str(),
-             PersistentGUIDToString(level).c_str(),item.quantity,
-             item.location.x,item.location.y,item.location.z,g_persistentItemRegistry.Count());
-         OutputDebugStringA(msg);
+         if (kPersistentVerboseDiagnostics)
+         {
+             char msg[640];
+             snprintf(msg,sizeof(msg),"IG COLLECTION SPAWN: created definition=%s instance=%s e=%d strength=%d health=%d\n",
+                 PersistentGUIDToString(definition).c_str(),PersistentGUIDToString(item.instanceGUID).c_str(),e,
+                 t.entityelement[e].eleprof.strength,t.entityelement[e].health);
+             OutputDebugStringA(msg);
+             snprintf(msg,sizeof(msg),"PERSISTENT CREATE: World | Entity=%d | GUID=%s | Definition=%s | Level=%s | Quantity=%d | Position=(%.3f,%.3f,%.3f) | Registry total=%zu\n",
+                 e,PersistentGUIDToString(item.instanceGUID).c_str(),PersistentGUIDToString(definition).c_str(),
+                 PersistentGUIDToString(level).c_str(),item.quantity,
+                 item.location.x,item.location.y,item.location.z,g_persistentItemRegistry.Count());
+             OutputDebugStringA(msg);
+         }
      }
      catch (...) { /* diagnostics only, transaction already committed */ }
      lua_pushinteger(L,e); return 1;
@@ -4454,10 +4479,13 @@ static int TransferPersistentResourceQuantity(lua_State* L)
      catch(...) {rollback();return reject("Physical restoration failed");}
      try
      {
-         char msg[640];snprintf(msg,sizeof(msg),"PERSISTENT RESTORE: %s | Entity=%d | GUID=%s | Definition=%s | Owner=%s | Slot=%d | Quantity=%d | Registry total=%zu\n",
-             world?"World":"Container",e,PersistentGUIDToString(instance).c_str(),PersistentGUIDToString(saved.definitionGUID).c_str(),
-             PersistentGUIDToString(world?loc.levelGUID:loc.containerGUID).c_str(),loc.slot,saved.quantity,g_persistentItemRegistry.Count());
-         OutputDebugStringA(msg);
+         if (kPersistentVerboseDiagnostics)
+         {
+             char msg[640];snprintf(msg,sizeof(msg),"PERSISTENT RESTORE: %s | Entity=%d | GUID=%s | Definition=%s | Owner=%s | Slot=%d | Quantity=%d | Registry total=%zu\n",
+                 world?"World":"Container",e,PersistentGUIDToString(instance).c_str(),PersistentGUIDToString(saved.definitionGUID).c_str(),
+                 PersistentGUIDToString(world?loc.levelGUID:loc.containerGUID).c_str(),loc.slot,saved.quantity,g_persistentItemRegistry.Count());
+             OutputDebugStringA(msg);
+         }
      }
      catch(...) { /* logging must not undo a successful representation */ }
      return e;
@@ -4848,7 +4876,8 @@ static int TransferPersistentResourceQuantity(lua_State* L)
              {
                  if(!TransitionSuppressEntity(e))return false;
                  ++suppressed;
-                 OutputDebugStringA((std::string("PHASE5B: suppressed authored representation GUID=")+PersistentGUIDToString(guid)+"\n").c_str());
+                 if (kPersistentVerboseDiagnostics)
+                     OutputDebugStringA((std::string("PHASE5B: suppressed authored representation GUID=")+PersistentGUIDToString(guid)+"\n").c_str());
              }
          }
          if(g_persistentItemRegistry.Count()!=before || !TransitionAuditInventory(true,false) || !g_persistentItemRegistry.AuditIntegrity())
@@ -10614,10 +10643,11 @@ static int SplitPersistentResourceToWorld(lua_State* L)
 	t.entityelement[newE].active = 0;
 	t.entityelement[newE].lua.flagschanged = 123;
     vSpawnList.push_back(newE);
-    OutputDebugStringA((std::string("PERSISTENT SPLIT: World allocation | SourceEntity=") + std::to_string(sourceE) +
-        " | SourceGUID=" + PersistentGUIDToString(sourceGUID) + " | NewEntity=" + std::to_string(newE) +
-        " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) +
-        "->" + std::to_string(oldQty-1) + "+1 | Level=" + PersistentGUIDToString(destination.levelGUID) + "\n").c_str());
+    if (kPersistentVerboseDiagnostics)
+        OutputDebugStringA((std::string("PERSISTENT SPLIT: World allocation | SourceEntity=") + std::to_string(sourceE) +
+            " | SourceGUID=" + PersistentGUIDToString(sourceGUID) + " | NewEntity=" + std::to_string(newE) +
+            " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) +
+            "->" + std::to_string(oldQty-1) + "+1 | Level=" + PersistentGUIDToString(destination.levelGUID) + "\n").c_str());
     lua_pushinteger(L,newE);
     return 1;
 }
@@ -10712,10 +10742,11 @@ static int SplitPersistentResourceToContainer(lua_State* L)
 	// determine its active state based on container ownership.
 	t.entityelement[newE].active = 0;
 	t.entityelement[newE].lua.flagschanged = 123;
-    OutputDebugStringA((std::string("PERSISTENT SPLIT: Container | SourceGUID=") + PersistentGUIDToString(sourceGUID) +
-        " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) + "->" +
-        std::to_string(oldQty-quantity) + "+" + std::to_string(quantity) + " | Container=" +
-        PersistentGUIDToString(containerGUID) + " | Slot=" + std::to_string(slot) + "\n").c_str());
+    if (kPersistentVerboseDiagnostics)
+        OutputDebugStringA((std::string("PERSISTENT SPLIT: Container | SourceGUID=") + PersistentGUIDToString(sourceGUID) +
+            " | NewGUID=" + PersistentGUIDToString(newGUID) + " | Quantity=" + std::to_string(oldQty) + "->" +
+            std::to_string(oldQty-quantity) + "+" + std::to_string(quantity) + " | Container=" +
+            PersistentGUIDToString(containerGUID) + " | Slot=" + std::to_string(slot) + "\n").c_str());
     lua_settop(L,0); lua_pushboolean(L,true); return 1;
 }
 
@@ -10900,7 +10931,7 @@ int MakeInventoryContainer(lua_State* L)
 		return 1;
 	}
 
-	if (!wasAlreadyBound)
+	if (kPersistentVerboseDiagnostics && !wasAlreadyBound)
 	{
 		std::string debug =
 			"PERSISTENT CONTAINERS: Bound " +
@@ -14465,11 +14496,13 @@ static int CommitPersistentCraft(lua_State* L)
             SetEntityCollectedEx(L,false);
             t.entityelement[e].active=1; t.entityelement[e].destroyme=1;
         }
-        OutputDebugStringA((std::string("PERSISTENT CRAFT: Consume | GUID=")+PersistentGUIDToString(inputs[i].expected.instanceGUID)+" | Quantity="+std::to_string(inputs[i].expected.quantity)+"->"+std::to_string(left)+"\n").c_str());
+        if (kPersistentVerboseDiagnostics)
+            OutputDebugStringA((std::string("PERSISTENT CRAFT: Consume | GUID=")+PersistentGUIDToString(inputs[i].expected.instanceGUID)+" | Quantity="+std::to_string(inputs[i].expected.quantity)+"->"+std::to_string(left)+"\n").c_str());
     }
     if (mergeE) ++t.entityelement[mergeE].eleprof.quantity;
     else { t.entityelement[newE].active=0; t.entityelement[newE].lua.flagschanged=123; vSpawnList.push_back(newE); }
-    OutputDebugStringA((std::string("PERSISTENT CRAFT: Committed | OutputGUID=")+PersistentGUIDToString(output.instanceGUID)+" | Mode="+(mergeE?"Merge":"Create")+" | Registry total="+std::to_string(g_persistentItemRegistry.Count())+"\n").c_str());
+    if (kPersistentVerboseDiagnostics)
+        OutputDebugStringA((std::string("PERSISTENT CRAFT: Committed | OutputGUID=")+PersistentGUIDToString(output.instanceGUID)+" | Mode="+(mergeE?"Merge":"Create")+" | Registry total="+std::to_string(g_persistentItemRegistry.Count())+"\n").c_str());
     lua_settop(L,0); lua_pushboolean(L,true); return 1;
 }
 

@@ -485,6 +485,7 @@ static std::string ShadowDifferences(ShadowCollectionTemplate& a, ShadowCollecti
 static void ShadowReport(const std::string& key, ShadowCollectionTemplate& baseline,
     ShadowCollectionTemplate& candidate, const char* stage)
 {
+    if (!kPersistentVerboseDiagnostics) return;
     std::string differences = ShadowDifferences(baseline, candidate);
     if (differences.empty()) return;
     ShadowLog(std::string(stage) + " differs " + key + " [" + candidate.title + "] fields:" + differences +
@@ -499,7 +500,8 @@ static void ShadowFinish(bool valid, const char* stage)
             auto found = g_shadowTemplates.find(row.first);
             if (found == g_shadowTemplates.end())
             {
-                ShadowLog("seed " + row.first + " [" + row.second.title + "] from " + row.second.provenance);
+                if (kPersistentVerboseDiagnostics)
+                    ShadowLog("seed " + row.first + " [" + row.second.title + "] from " + row.second.provenance);
                 g_shadowTemplates.emplace(row.first, std::move(row.second));
             }
             else ShadowReport(row.first, found->second, row.second, stage);
@@ -603,9 +605,10 @@ bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& resu
 		p.bAutoFlatten = false; result.editorfixed = 0;
         p.transparency = asset.transparency;
         if (p.light.fProbeBrightness == 0) p.light.fProbeBrightness = 1.0f;
-        OutputDebugStringA((std::string("IG COLLECTION SPAWN: decoded definition=") + key +
-            " strength=" + std::to_string(p.strength) + " physics=" + std::to_string(p.physics) +
-            " global=" + std::to_string(p.isProjectGlobal) + " bank=" + std::to_string(bank) + "\n").c_str());
+        if (kPersistentVerboseDiagnostics)
+            OutputDebugStringA((std::string("IG COLLECTION SPAWN: decoded definition=") + key +
+                " strength=" + std::to_string(p.strength) + " physics=" + std::to_string(p.physics) +
+                " global=" + std::to_string(p.isProjectGlobal) + " bank=" + std::to_string(bank) + "\n").c_str());
         return true;
     }
     catch (...) { return reject("committed definition decode failed"); }
@@ -754,7 +757,8 @@ static void ShadowObserveMetadataCommitted(const char* name, const char* publish
         {
             if (!committed.count(it->first))
             {
-                ShadowLog("retire " + it->first + " [" + it->second.title + "] after committed definition removal");
+                if (kPersistentVerboseDiagnostics)
+                    ShadowLog("retire " + it->first + " [" + it->second.title + "] after committed definition removal");
                 it = g_shadowTemplates.erase(it); ++retired;
             }
             else ++it;
@@ -769,6 +773,8 @@ static void ShadowObserveMetadataCommitted(const char* name, const char* publish
 }
 void rpg_shadow_compare_live(const char* name)
 {
+    // This pass only compares live representatives for diagnostic reporting.
+    if (!kPersistentVerboseDiagnostics) return;
     if (!name || !*name) return;
     try
     {
