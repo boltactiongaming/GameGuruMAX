@@ -10,22 +10,36 @@ function gamedata.mode(savelevelstatemode)
 	g_gamedata_levelstatemode = savelevelstatemode
 end
 
-function gamedata.save(slotnumber,uniquename)
+local slotChunks = nil
+local slotSize = 0
+local function writeSave(...)
+    if not slotChunks then return assert(io.write(...)) end
+    for i = 1, select("#", ...) do
+        local value = tostring(select(i, ...))
+        slotSize = slotSize + #value
+        assert(slotSize <= 32 * 1024 * 1024, "Save slot exceeds size limit")
+        slotChunks[#slotChunks + 1] = value
+    end
+end
+
+local function saveBody(slotnumber,uniquename,persistentManual)
 
 	-- g_gamedata_levelstatemode : 0-game save (1+2), 1-level state, 2-player stats
 
 	-- save slot file
-	file = io.open("savegames\\gameslot" .. slotnumber .. ".dat", "w")
-	io.output(file)
+	if not persistentManual then
+        file = assert(io.open("savegames\\gameslot" .. slotnumber .. ".dat", "w"))
+        io.output(file)
+    end
 	
 	-- header for game ID (untouched for compatablity )
-	io.write(123 .. "\n")
+	writeSave(123 .. "\n")
 	local tgnn = 0
 	if g_iGameNameNumber ~= nil then tgnn = g_iGameNameNumber end
-	io.write(tgnn .. "\n")
-	io.write(uniquename .. "\n")
-	io.write(g_LevelFilename .. "\n")
-	io.write(0 .. "\n")
+	writeSave(tgnn .. "\n")
+	writeSave(uniquename .. "\n")
+	writeSave(g_LevelFilename .. "\n")
+	writeSave((persistentManual and 5 or 0) .. "\n")
 
 	-- player stats
 	if g_gamedata_levelstatemode == 0 then
@@ -43,7 +57,7 @@ function gamedata.save(slotnumber,uniquename)
 	end
 	
 	-- game containers for game and level state (player globals only needs first two)
-	local invtotal = GetInventoryTotal()
+	local invtotal = persistentManual and 0 or GetInventoryTotal()
 	if g_gamedata_levelstatemode == 2 then invtotal = 2 end
 	save("g_UserContainerTotal",invtotal)
 	for c = 0, invtotal-1, 1 do
@@ -74,7 +88,7 @@ function gamedata.save(slotnumber,uniquename)
 	if g_gamedata_levelstatemode ~= 2 then
 		save("g_EntityElementMax",g_EntityElementMax)
 		for e = 1, g_EntityElementMax, 1 do
-			if g_Entity[e] ~= nil then
+			if g_Entity[e] ~= nil and (not persistentManual or PersistentTransitionRestoresEntity(e) == 1) then
 				save("g_Entity[" .. e .. "]", {})
 				save("g_Entity[" .. e .. "]['x']", g_Entity[e]['x'])
 				save("g_Entity[" .. e .. "]['y']", g_Entity[e]['y'])
@@ -265,7 +279,8 @@ function gamedata.save(slotnumber,uniquename)
 						
 					end
 				end
-				if dumpout == 1 then
+				if persistentManual and string.sub(n,1,15) == "g_UserContainer" then dumpout = 0 end
+                if dumpout == 1 then
 					save (n, _G[n])
 				end
 			end
@@ -284,25 +299,72 @@ function gamedata.save(slotnumber,uniquename)
 	end
 
 	-- will mean load returning successful means whole file read
-	io.write("successful=1\n") 
-	io.close(file)
-
+	writeSave("successful=1\n") 
+	if not persistentManual then assert(io.close(file)) end
 end
 
-function gamedata.load(slotnumber)
+function gamedata.save(slotnumber,uniquename)
+    local manual = g_gamedata_levelstatemode == 0 and type(PersistentSlotEnabled) == "function" and PersistentSlotEnabled() == 1
+    local oldOutput = io.output()
+    if manual then slotChunks = {}; slotSize = 0 end
+    local ok, err = pcall(saveBody,slotnumber,uniquename,manual)
+    local chunks = slotChunks
+    slotChunks = nil; slotSize = 0
+    if not manual and not ok and file ~= nil then pcall(io.close,file) end
+    if not manual then
+        if not pcall(io.output,oldOutput) then io.output(io.stdout) end
+    end
+    if ok and manual then
+        local slot = tonumber(slotnumber)
+        ok = slot ~= nil and slot >= 1 and slot <= 9999 and slot == math.floor(slot)
+            and PersistentSlotSave(slot,table.concat(chunks)) == 1
+    end
+    if not ok then
+        if type(PersistentCraftDiagnostic) == "function" then PersistentCraftDiagnostic("PHASE5C: save rejected: " .. tostring(err or "native validation")) end
+        if type(PromptDuration) == "function" then PromptDuration("SAVE FAILED - see persistence log",5000) end
+        return 0
+    end
+    return 1
+end
+
+-- Native code validates the complete file before returning the exact saved
+-- legacy text. Never re-open the slot after validation or load stale indices.
+function gamedata.load(slotnumber,verifiedBody)
+    local persistentManual = type(verifiedBody) == "string"
+    local worldTransition = not persistentManual and type(PersistentWorldDeathOwnsEntity) == "function"
+        and type(PersistentTransitionOwnsItems) == "function" and PersistentTransitionOwnsItems() == 1
+    if not persistentManual and type(PersistentSlotEnabled) == "function" and PersistentSlotEnabled() == 1 and tonumber(slotnumber) ~= nil then
+        return 0 -- numbered slots must enter via native preflight and target reload
+    end
 
 	-- before load, systematically wipe out any old extra data, it messes with subsequent level loads and load game positions!
 	for i = 1, 9999, 1 do
+        if (not persistentManual or PersistentTransitionRestoresEntity(i) == 1)
+            and (not worldTransition or PersistentWorldDeathOwnsEntity(i) ~= 1) then
 		g_EntityExtra[i] = {}
 		g_EntityExtra[i]['visible'] = -1
 		g_EntityExtra[i]['spawnatstart'] = nil
 		g_EntityExtra[i]['clonedsincelevelstart'] = -1
 		g_EntityExtra[i]['collision'] = nil
+        end
 	end
 
 	-- load game data
 	successful = 0
-	local file = io.open("savegames\\gameslot" .. slotnumber .. ".dat", "r")
+	local file
+    if persistentManual then
+        local offset = 1
+        file = {read = function()
+            if offset > #verifiedBody then return nil end
+            local e = string.find(verifiedBody,"\n",offset,true)
+            if not e then return nil end
+            local line = string.sub(verifiedBody,offset,e-1)
+            offset = e+1
+            return (string.gsub(line,"\r$",""))
+        end, close = function() end}
+    else
+        file = io.open("savegames\\gameslot" .. slotnumber .. ".dat", "r")
+    end
 	if file ~= nil then
 		-- header for game ID
 		iMagicNumber = tonumber(file:read())
@@ -310,6 +372,7 @@ function gamedata.load(slotnumber)
 		uniquename = file:read()
 		strLevelFilename = file:read()
 		iReserved = tonumber(file:read())
+        if iReserved == 5 and not persistentManual then file:close(); return 0 end
 		-- get game data
 		strField = file:read()
 		while strField ~= nil do -- get each data item  optimised (0.01.09)
@@ -318,7 +381,18 @@ function gamedata.load(slotnumber)
 			local func = nil
 			local err
 			
-			if string.find(strField,"{}$") == nil and string.find(strField, "=") then -- crashes  if {} ?  and need  = so skip
+			local allowed = true
+            if persistentManual then
+                local e = string.match(strField,"^g_Entity%[(%d+)%]") or string.match(strField,"^g_EntityExtra%[(%d+)%]")
+                if e then allowed = PersistentTransitionRestoresEntity(tonumber(e)) == 1
+                elseif string.sub(strField,1,8) == "g_Entity" or string.sub(strField,1,15) == "g_UserContainer" or string.match(strField,"^g_GameStateChange%s*=") or string.match(strField,"^g_LevelFilename%s*=") then allowed = false end
+            elseif worldTransition then
+                local e = string.match(strField,"^g_Entity%[(%d+)%]") or string.match(strField,"^g_EntityExtra%[(%d+)%]")
+                if e and PersistentWorldDeathOwnsEntity(tonumber(e)) == 1 then allowed = false end
+                -- The freshly loaded authored range is authoritative during travel.
+                if string.match(strField,"^g_EntityElementMax%s*=") then allowed = false end
+            end
+            if allowed and string.find(strField,"{}$") == nil and string.find(strField, "=") then -- crashes  if {} ?  and need  = so skip
 
 				-- if cloned extra entities in the game save, need to creatr these in the table
 				local oldEntityElementMax = 0
@@ -393,22 +467,22 @@ end
 
 function save (name, value, saved) -- based on example in manual
 	saved = saved or {}       -- initial value
-	io.write(name, "=")
+	writeSave(name, "=")
 	if type(value) == "number" or type(value) == "string" then
-		io.write(bS(value), "\n")
+		writeSave(bS(value), "\n")
 	elseif type(value) == "table" then
 		if saved[value] then    -- value already saved?
-			io.write(saved[value], "\n")  -- use the previous name
+			writeSave(saved[value], "\n")  -- use the previous name
 		else
 			saved[value] = name   -- save name use next time
-			io.write("{}\n")     -- create new table
+			writeSave("{}\n")     -- create new table
 			for k,v in pairs(value) do      -- save its fields
 				local fieldname = string.format("%s[%s]", name, bS(k))
 				save(fieldname, v, saved) -- recursion be very careful
 			end
 		end
 	else
-		io.write("Error ".. name," -- cannot save a " .. type(value).."\n") -- this will fail as bad line on load
+		writeSave("Error ".. name," -- cannot save a " .. type(value).."\n") -- this will fail as bad line on load
 	end
 end
 

@@ -201,6 +201,42 @@ end
 function GlobalLoop(gameloopflag)
  -- monitor game state changes
  if gameloopflag == 1 then
+  if type(PersistentSlotEnabled) == "function" and PersistentSlotEnabled() == 1 then
+    local phase = PersistentSlotStatus()
+    if phase == 2 then
+        local ok, result = pcall(function()
+            local data = require "titlesbank\\gamedata"
+            local body = PersistentSlotBody()
+            if type(body) ~= "string" or data.load(0,body) ~= 1 then return false end
+            local restore = require "titlesbank\\restoregame"
+            restore.mode(0)
+            restore.now(true)
+            return true
+        end)
+        local completed = PersistentSlotFinishLoad(ok and result == true and 1 or 0) == 1
+        RestoreGameFromSlot(0)
+        g_GameStateChange = 0
+        TriggerFadeIn()
+        if not completed then PromptDuration("LOAD FAILED - EXIT SESSION AND CHECK LOG",10000); return end
+    elseif phase == 3 then
+        PersistentSlotFinishLoad(0)
+        RestoreGameFromSlot(0)
+        g_GameStateChange = 0
+        TriggerFadeIn()
+        PromptDuration("LOAD FAILED - EXIT SESSION AND CHECK LOG",10000)
+        return
+    elseif phase == 1 then
+        return -- pending fresh map load; never run the legacy slot loader
+    elseif g_GameStateChange > 0 then
+        if PersistentSlotBeginLoad(g_GameStateChange) ~= 1 then
+            RestoreGameFromSlot(0)
+            g_GameStateChange = 0
+            TriggerFadeIn()
+            PromptDuration("LOAD REJECTED - incompatible or damaged save",10000)
+        end
+        return
+    end
+  else
   if g_GameStateChange > 0 then
    gamedata = require "titlesbank\\gamedata"
    if gamedata.load(g_GameStateChange) == 1 then
@@ -216,6 +252,7 @@ function GlobalLoop(gameloopflag)
 	end
    end
   end
+  end
  end
  -- one cycle only flags
  g_PlayerCastDoneOneForThisCycle = 0
@@ -225,6 +262,7 @@ function GlobalLoop(gameloopflag)
 end
 
 function GlobalLoopFinish(gameloopflag)
+ if type(PersistentSlotStatus) == "function" and PersistentSlotStatus() ~= 0 then return end
  -- display in-game huds
  hud0 = require "scriptbank\\hud0"
  hud0.main()
@@ -245,14 +283,25 @@ end
 function GameLoopSaveStats(storyboardnodeid)
  -- only when dealing with real levels
  if storyboardnodeid >=0 then
+    -- Dungeoneer: legacy equipment transfer is only for pre-Phase-5B engines.
+    -- The native restore flag is false on departure, so test API availability.
+    if type(PersistentTransitionOwnsItems) ~= "function" then
+        local equipmentTransfer = require "scriptbank\\dungeoneer_equipment_transfer"
+        equipmentTransfer.snapshot()
+    elseif type(PersistentCraftDiagnostic) == "function" then
+        PersistentCraftDiagnostic("PHASE5B: legacy equipment snapshot bypassed")
+    end
 	-- reuse save system to preserve state of the level just before we leave
 	gamedata = require "titlesbank\\gamedata"
 	gamedata.mode(1)
-	gamedata.save("0-"..storyboardnodeid,"levelnodeid-"..storyboardnodeid)
+	local savedLevel = gamedata.save("0-"..storyboardnodeid,"levelnodeid-"..storyboardnodeid)
 	-- and also save state of all player attributes (health, weapon, containers, userglobals)
 	gamedata.mode(2)
-	gamedata.save("0-globals","playerstate")
+	local savedPlayer = gamedata.save("0-globals","playerstate")
 	gamedata.mode(0)
+    if type(PersistentSlotMarkLevelCache) == "function" then
+        PersistentSlotMarkLevelCache(storyboardnodeid,savedLevel == 1 and savedPlayer == 1 and 1 or 0)
+    end
  end
 end
 
@@ -266,13 +315,23 @@ function GameLoopLoadStats(storyboardnodeid,restorepreviouslevelstate)
 	if restorepreviouslevelstate == 1 then
 		if gamedata.load("0-"..storyboardnodeid) == 1 then restoretochanges = 1 end
 	end
-	if gamedata.load("0-globals") == 1 then restoretochanges = 1 end
+    -- Discard any snapshot from the destination's OLD level-state save.
+    -- Only the incoming player-state file may supply travelling equipment.
+    local equipmentTransfer
+    if type(PersistentTransitionOwnsItems) ~= "function" then
+        equipmentTransfer = require "scriptbank\\dungeoneer_equipment_transfer"
+        equipmentTransfer.clear()
+    end
+    local playerStateLoaded = gamedata.load("0-globals") == 1
+    if playerStateLoaded then restoretochanges = 1 end
 	-- use above data to restore level to that state
 	if restoretochanges == 1 then
 		restoregame = require "titlesbank\\restoregame"
 		restoregame.mode(1)
 		restoregame.now()
-		restoregame.mode(0)
+        restoregame.mode(0)
+        -- Only older engines need the legacy equipment reconstruction.
+        if playerStateLoaded and equipmentTransfer then equipmentTransfer.restore() end
 	end
  end
 end

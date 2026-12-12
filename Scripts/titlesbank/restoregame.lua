@@ -8,7 +8,11 @@ function restoregame.mode(mode)
  g_restoregame_mode = mode
 end
 
-function restoregame.now()
+function restoregame.now(persistentManual)
+ -- Phase 5B: the engine owns tracked items during a live level transition.
+ -- Phase 5C also uses the same guard for verified numbered-slot loads.
+ local persistentTransition = persistentManual == true or (g_restoregame_mode == 1 and
+     type(PersistentTransitionOwnsItems) == "function" and PersistentTransitionOwnsItems() == 1)
  -- trigger entire game to restore to saved game state
  if g_restoregame_mode == 0 then
   SetGamePlayerStateCamMouseMoveX(0)
@@ -36,15 +40,15 @@ function restoregame.now()
  end 
  ChangePlayerWeapon(strPlayerGunName)
  -- restore entity stats
- if g_restoregame_mode == 0 then
+ if g_restoregame_mode == 0 and not persistentTransition then
   CreateEntityIfNotPresent(g_EntityElementMax)
  end
  for i = 1, g_EntityElementMax, 1 do
-  if g_Entity[i] ~= nil then
+  if g_Entity[i] ~= nil and (not persistentTransition or PersistentTransitionRestoresEntity(i) == 1) then
   if g_Entity[i]['x'] ~= nil then
    SetEntityActive ( i, g_Entity[i]['active'] )
    local regularorclonerefresh = 0
-   if g_restoregame_mode == 0 then
+   if g_restoregame_mode == 0 and not persistentTransition then
     if g_EntityExtra[i]['clonedsincelevelstart'] ~= nil then 
      if g_EntityExtra[i]['clonedsincelevelstart'] > 0 then 
 	  -- this entiy was cloned since level start (rabbits, etc) so must be created before can be restored
@@ -100,7 +104,9 @@ function restoregame.now()
   end
  end
  -- restore all level containers (first two are always players main and hotkeys)
- if g_UserContainerTotal ~= nil then
+ -- The native registry rebuilds containers after this callback. Never clone
+ -- tracked objects using old E values or collection row indices in mode 1.
+ if not persistentTransition and g_UserContainerTotal ~= nil then
 	DeleteAllInventoryContainers()
 	local invtotal = g_UserContainerTotal
 	local debugcontainers = nil --"debugging containers; "
