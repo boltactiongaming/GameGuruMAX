@@ -192,7 +192,26 @@ static bool CapturePersistentWorldDeathsInto(WorldDeathMap& target)
             // A reused/deleted runtime slot is not evidence of death.
             if(!WorldDeathCandidateMatches(c))continue;
             const auto& ent=t.entityelement[c.e];
-            if(ent.health<=0 || ent.destroyme==1)next.insert(c.guid);
+			if (ent.health <= 0 || ent.destroyme == 1)
+			{
+				next.insert(c.guid);
+
+				char deathMsg[512];
+				snprintf(deathMsg, sizeof(deathMsg),
+					"N3B DEATH CAPTURE: e=%d guid=%s bank=%d obj=%d "
+					"health=%.3f destroyme=%d active=%d previous=%d respawn=%d\n",
+					c.e,
+					PersistentGUIDToString(c.guid).c_str(),
+					ent.bankindex,
+					ent.obj,
+					static_cast<double>(ent.health),
+					ent.destroyme,
+					ent.active,
+					static_cast<int>(c.diedOnPreviousVisit),
+					static_cast<int>(c.respawn));
+
+				OutputDebugStringA(deathMsg);
+			}
         }
         const auto count=next.size();
         if(next.empty())target.erase(g_currentLevelGUID);
@@ -230,6 +249,20 @@ static void ApplyPersistentWorldDeaths()
         auto& ent=t.entityelement[c.e];
         if(exactLoad || !c.respawn)
         {
+			char deathMsg[512];
+			snprintf(deathMsg, sizeof(deathMsg),
+				"N3B DEATH APPLY: e=%d guid=%s bank=%d obj=%d "
+				"health=%.3f destroyme=%d active=%d exactLoad=%d\n",
+				c.e,
+				PersistentGUIDToString(c.guid).c_str(),
+				ent.bankindex,
+				ent.obj,
+				static_cast<double>(ent.health),
+				ent.destroyme,
+				ent.active,
+				static_cast<int>(exactLoad));
+
+			OutputDebugStringA(deathMsg);
             // Restore absence, not a second death event. No damage, XP, loot,
             // explosion, ragdoll or inventory transaction is replayed.
             t.e=c.e;
