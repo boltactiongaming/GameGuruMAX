@@ -27414,10 +27414,27 @@ void DisplayFPEGeneral(bool readonly, int entid, entityeleproftype *edit_gridele
 	// strength of an entity is standard
 	if (t.entityprofile[entid].ischaracter == 0)
 	{
-		ImGui::TextCenter("Strength");
-		ImGui::PushItemWidth(-10);
-		ImGui::MaxSliderInputInt("##StrengthSimpleInput", &edit_grideleprof->strength, 1, 500, "Sets the strength of the object");
-		ImGui::PopItemWidth();
+		// Single authored placement only; do not change shared collection defaults.
+		if (g.entityrubberbandlist.size() <= 1 && elementID > 0 && elementID < t.entityelement.size() &&
+			entid > 0 && entid < t.entityprofile.size() &&
+			edit_grideleprof == &t.entityelement[elementID].eleprof &&
+			t.entityprofile[entid].ismarker == 0 && t.entityprofile[entid].isebe == 0)
+		{
+			bool bInvulnerable = edit_grideleprof->isInvulnerable == 1;
+			if (ImGui::Checkbox("Invulnerable", &bInvulnerable) && !readonly)
+			{
+				edit_grideleprof->isInvulnerable = bInvulnerable ? 1 : 0;
+				g.projectmodified = 1;
+			}
+			if (ImGui::IsItemHovered()) ImGui::SetTooltip("Protects this object from ordinary damage without preventing scripted destruction.");
+		}
+		if (edit_grideleprof->isInvulnerable != 1)
+		{
+			ImGui::TextCenter("Strength");
+			ImGui::PushItemWidth(-10);
+			ImGui::MaxSliderInputInt("##StrengthSimpleInput", &edit_grideleprof->strength, 1, 500, "Sets the strength of the object");
+			ImGui::PopItemWidth();
+		}
 	}
 	else
 	{

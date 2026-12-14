@@ -6255,6 +6255,7 @@ struct entityeleproftype
 	cstr effect_s;
 	int iscollectable; // was usingeffect;
 	int respawnOnLevelLoad; // Authored placement policy, not collection metadata.
+	int isInvulnerable; // Authored placement policy: ordinary damage immunity.
 	int transparency;
 	int strength;
 	int isimmobile;
@@ -6497,6 +6498,7 @@ struct entityeleproftype
 		 transparency = 0;
 		 iscollectable = 0; // was usingeffect = 0;
 		 respawnOnLevelLoad = 0;
+		 isInvulnerable = 0;
 		 effect_s = "";
 		 texidmax = 0;
 		 texaltdid = 0;

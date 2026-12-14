@@ -8624,6 +8624,11 @@ void mapeditorexecutable_loop(void)
 				if (iEntityIndex > 0 && bSnappedEntityElementCopy == true)
 				{
 					// A placement policy edit must not trigger shared collectible profile cloning.
+					if (snapshotentityelement.isInvulnerable != t.entityelement[iEntityIndex].eleprof.isInvulnerable)
+					{
+						snapshotentityelement.isInvulnerable = t.entityelement[iEntityIndex].eleprof.isInvulnerable;
+						g.projectmodified = 1;
+					}
 					if (snapshotentityelement.respawnOnLevelLoad != t.entityelement[iEntityIndex].eleprof.respawnOnLevelLoad)
 					{
 						snapshotentityelement.respawnOnLevelLoad = t.entityelement[iEntityIndex].eleprof.respawnOnLevelLoad;
@@ -8667,8 +8672,10 @@ void mapeditorexecutable_loop(void)
 											{
 												// clone shared collectible fields, preserving the other placement policy
 												const int respawnPolicy = t.entityelement[ee].eleprof.respawnOnLevelLoad;
+												const int invulnerablePolicy = t.entityelement[ee].eleprof.isInvulnerable;
 												t.entityelement[ee].eleprof = t.entityelement[iEntityIndex].eleprof;
 												t.entityelement[ee].eleprof.respawnOnLevelLoad = respawnPolicy;
+												t.entityelement[ee].eleprof.isInvulnerable = invulnerablePolicy;
 												sObject* pObject = GetObjectData(t.entityelement[ee].obj);
 												if (pObject)
 												{

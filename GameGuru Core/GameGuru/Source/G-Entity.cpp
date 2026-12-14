@@ -2791,6 +2791,10 @@ void entity_applydamage ( void )
 	}
 	t.tcharanimindex = istorecharindex;
 
+	// Invulnerable placements retain physical impact forces. Explicit scripted damage can bypass immunity.
+	if (t.entityelement[t.ttte].eleprof.isInvulnerable == 1 && t.tallowanykindofdamage == 0)
+		return;
+
 	//  work out damage and see if entity gets destroyed
 	entity_determinedamagemultiplier ( );
 	t.tdamage=t.tdamage*t.tdamagemultiplier_f;

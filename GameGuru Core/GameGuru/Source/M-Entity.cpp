@@ -4158,6 +4158,7 @@ void entity_fillgrideleproffromprofile ( void )
 	t.grideleprof.iscollectable = t.entityprofile[t.entid].iscollectable;
 	// Fresh placements default OFF; copies and undo retain their instance profile.
 	t.grideleprof.respawnOnLevelLoad = 0;
+	t.grideleprof.isInvulnerable = 0;
 	t.grideleprof.lodmodifier=t.entityprofile[t.entid].lodmodifier;
 	t.grideleprof.isocluder=t.entityprofile[t.entid].isocluder;
 	t.grideleprof.isocludee=t.entityprofile[t.entid].isocludee;
@@ -4996,6 +4997,7 @@ static void ReadEntityELERecord(EntityELERecordReader& reader, entitytype& recor
 {
 	// Always reset this placement-only property, including reused slots and legacy ELE.
 	record.eleprof.respawnOnLevelLoad = 0;
+	record.eleprof.isInvulnerable = 0;
 	//  actual file data
 	if (  version >= 101 ) 
 	{
@@ -5646,8 +5648,10 @@ static void ReadEntityELERecord(EntityELERecordReader& reader, entitytype& recor
 		a_s = reader.String();
 		if (addMode != 1 && strcmp(a_s.Get(), "RESPAWN_ON_LEVEL_LOAD:1") == 0)
 			record.eleprof.respawnOnLevelLoad = 1;
-		// Remaining reserved field.
+		// Third reserved v340 string: authored invulnerability policy.
 		a_s = reader.String(); sFiller = a_s;
+		if (addMode != 1 && strcmp(a_s.Get(), "INVULNERABLE:1") == 0)
+			record.eleprof.isInvulnerable = 1;
 	}
 	if (version >= 341)
 	{
@@ -7440,7 +7444,11 @@ static bool entity_saveelementsdata_internal(bool bForCollectionELE,
 					char respawnDisabled[] = "";
 					writer.WriteString(!bForCollectionELE && t.entityelement[ent].bankindex > 0 &&
 						t.entityelement[ent].eleprof.respawnOnLevelLoad == 1 ? respawnEnabled : respawnDisabled);
-					writer.WriteString("");
+					// Placement-only invulnerability uses the third reserved v340 string.
+					char invulnerableEnabled[] = "INVULNERABLE:1";
+					char invulnerableDisabled[] = "";
+					writer.WriteString(!bForCollectionELE && t.entityelement[ent].bankindex > 0 &&
+						t.entityelement[ent].eleprof.isInvulnerable == 1 ? invulnerableEnabled : invulnerableDisabled);
 				}
 				if (t.versionnumbersave >= 341)
 				{
