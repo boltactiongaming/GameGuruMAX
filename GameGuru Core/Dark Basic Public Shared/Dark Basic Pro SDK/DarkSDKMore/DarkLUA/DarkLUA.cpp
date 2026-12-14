@@ -1750,7 +1750,8 @@ static int LUA_GETTOP(lua_State* L)
          const int owner = entity.collected - 1;
          if (owner >= t.inventoryContainers.size() ||
              !IsEqualGUID(current->location.containerGUID, GetRuntimeInventoryContainerGUID(owner)) ||
-             !ValidatePersistentResourceOwner(e, *current) || entity.consumed != 0 ||
+			 !ValidatePersistentResourceOwner(e, *current) ||
+			 (entity.consumed != 0 && entity.consumed != 1) ||
              (entity.eleprof.iscollectable != 1 && entity.eleprof.iscollectable != 2) ||
              current->quantity <= 0 ||
              (entity.eleprof.iscollectable == 1 && current->quantity != 1) ||
@@ -1822,7 +1823,9 @@ static int LUA_GETTOP(lua_State* L)
      {
          // The validated owner is unique. Remove it using the existing
          // uncollect path only after the registry accepts the transaction.
-         lua_settop(L, 0);
+		 // Cancel any pending use request after ownership commits.
+		 t.entityelement[e].consumed = 0;
+		 lua_settop(L, 0);
          lua_pushinteger(L, e);
          lua_pushinteger(L, 0);
          lua_pushinteger(L, 0);
