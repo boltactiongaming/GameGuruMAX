@@ -8,6 +8,7 @@
 
 //Persistent Items
 #include "PersistentItemRegistry.h"
+#include "M-RPG.h"
 
 #include "..\Imgui\imgui.h"
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
@@ -4137,11 +4138,63 @@ void entity_monitorattachments (void)
 					extern int g_lootListPercentage[10];
 					extern void animsystem_createlootlist(cstr);
 					animsystem_createlootlist(t.entityelement[t.e].eleprof.ifused_s);
+					extern bool PersistentGameSlotEnabled();
+					const bool persistentLoot = PersistentGameSlotEnabled();
 					for (int l = 0; l < g_iLootListCount; l++)
 					{
 						LPSTR pLootObjName = g_lootList_s[l].Get();
 						if (stricmp (pLootObjName, "(Choose Collectible)") != NULL)
 						{
+							// Persistent loot is a new world item, not a clone of a live instance.
+							if (persistentLoot)
+							{
+								// Preserve the existing two probability rolls for each loot entry.
+								if ((int)rand() % 100 > iPercentageChanceOfDroppingAnythingAtAll ||
+									(int)rand() % 100 > g_lootListPercentage[l]) continue;
+
+								// The existing loot list stores collection titles, not GUIDs.
+								// Resolve a unique title; never select the first ambiguous match.
+								GUID definition = {};
+								int matches = 0;
+								for (auto& row : g_collectionList)
+								{
+									if (row.collectionFields.empty() ||
+										stricmp(row.collectionFields[0].Get(), pLootObjName) != 0) continue;
+									definition = row.definitionGUID;
+									++matches;
+								}
+								if (matches != 1 || IsPersistentGUIDEmpty(definition))
+								{
+									char message[512];
+									snprintf(message, sizeof(message),
+										"IG ENEMY LOOT: rejected title=%s matches=%d (missing or ambiguous definition)\n",
+										pLootObjName, matches);
+									OutputDebugStringA(message);
+									continue;
+								}
+
+								const int source = t.e, sourceObj = t.tobj, sourceBank = t.entid;
+								const int savedObj = t.obj, savedPhysics = t.tphyobj;
+								const float x = ObjectPositionX(sourceObj);
+								const float y = ObjectPositionY(sourceObj) + 30.0f;
+								const float z = ObjectPositionZ(sourceObj);
+								const std::string key = PersistentGUIDToString(definition);
+								const int created = SpawnCollectionEntityCore(key.c_str(), x, y, z);
+								// Allocation may grow the entity vector and alter engine scratch state.
+								// Retain indices only, and restore the caller before processing more loot.
+								t.e = source; t.tobj = sourceObj; t.entid = sourceBank;
+								t.obj = savedObj; t.tphyobj = savedPhysics;
+
+								char message[512];
+								snprintf(message, sizeof(message),
+									"IG ENEMY LOOT: %s source=%d entity=%d definition=%s\n",
+									created > 0 ? "created" : "rejected", source, created, key.c_str());
+								OutputDebugStringA(message);
+								// The authoritative allocator owns physics and deferred Lua activation.
+								// No legacy loot marker, post-registration repositioning or clone fallback.
+								continue;
+							}
+
 							// spawn a clone of the loot object
 							int iStoree = t.e;
 							int iStoreObj = t.tobj;

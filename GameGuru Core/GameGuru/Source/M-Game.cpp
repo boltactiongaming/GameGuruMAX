@@ -142,7 +142,8 @@ static bool WorldDeathEligible(int e)
     const int bank=ent.bankindex;
     if(bank<=0 || bank>=t.entityprofile.size() || ent.staticflag!=0 ||
         ent.eleprof.iscollectable!=0 || t.entityprofile[bank].ismarker!=0 ||
-        t.entityprofile[bank].isebe!=0 || ent.eleprof.spawnatstart!=1 ||
+		t.entityprofile[bank].isebe != 0 ||
+		(ent.eleprof.spawnatstart != 0 && ent.eleprof.spawnatstart != 1) ||
         IsPersistentGUIDEmpty(ent.persistentGUID) || g_persistentItemRegistry.Contains(ent.persistentGUID) ||
         (ent.x==-99999 && ent.y==-99999 && ent.z==-99999))return false;
     if(t.playercontrol.thirdperson.enabled==1 && t.playercontrol.thirdperson.charactere==e)return false;
@@ -192,6 +193,9 @@ static bool CapturePersistentWorldDeathsInto(WorldDeathMap& target)
             // A reused/deleted runtime slot is not evidence of death.
             if(!WorldDeathCandidateMatches(c))continue;
             const auto& ent=t.entityelement[c.e];
+			// Never-activated authored entities are not dead.
+			if (ent.eleprof.spawnatstart == 0)continue;
+
 			if (ent.health <= 0 || ent.destroyme == 1)
 			{
 				next.insert(c.guid);
@@ -274,6 +278,10 @@ static void ApplyPersistentWorldDeaths()
                 darkai_killai();
                 t.charanimstates[t.tcharanimindex]=t.charanimstate;
             }
+			// A previously spawned dead entity must not be treated
+			// as awaiting its first activation.
+			if (ent.eleprof.spawnatstart == 0)
+				ent.eleprof.spawnatstart = 2;
             ent.active=0;ent.health=0;ent.destroyme=0;ent.explodefusetime=0;
             ent.eleprof.phyalways=0;ent.eleprof.aimain=0;ent.eleprof.lootpercentage=0;
             ent.eleprof.cantakeweapon=0;ent.lua.flagschanged=0;
