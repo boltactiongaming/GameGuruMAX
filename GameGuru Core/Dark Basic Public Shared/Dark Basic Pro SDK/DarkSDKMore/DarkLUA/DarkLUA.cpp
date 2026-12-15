@@ -4509,6 +4509,65 @@ static int TransferPersistentResourceQuantity(lua_State* L)
          IsEqualGUID(g_collectionList[collection-1].definitionGUID, definition);
  }
 
+ // Publish a reserved NPC weapon as a new world instance. The caller owns
+ // physical activation; reject before exposing it to Lua or pickup.
+ bool RegisterPersistentNPCWeaponDrop(int npc, int e, const ItemLocation& pose)
+ {
+     auto fail = [npc,e](const char* why) -> bool {
+         char msg[256];
+         snprintf(msg,sizeof(msg),"IG NPC WEAPON DROP: rejected npc=%d e=%d: %s\n",npc,e,why);
+         OutputDebugStringA(msg);
+         return false;
+     };
+     try
+     {
+         if (g_bPersistentTransitionLegacyRestore || PersistentGameSlotStatus()!=0 ||
+             g_persistentItemRegistry.IsIntegrityBlocked() || IsPersistentGUIDEmpty(g_currentLevelGUID))
+             return fail("session unavailable");
+         if (npc<=0 || npc>g.entityelementlist || npc>=t.entityelement.size() ||
+             e<=0 || e==npc || e>g.entityelementlist || e>=t.entityelement.size())
+             return fail("invalid reserved entity");
+         const auto& owner=t.entityelement[npc];
+         auto& ent=t.entityelement[e];
+         const int bank=ent.bankindex;
+         if (owner.precreatedspawnedentityelementindex!=e || owner.health>0 || !owner.eleprof.cantakeweapon ||
+             ent.iWasSpawnedInGame<=0 || bank<=0 || bank>g.entidmaster || bank>=t.entityprofile.size() ||
+             ent.staticflag || ent.eleprof.iscollectable!=1 || ent.collected || ent.consumed || ent.destroyme ||
+             ent.eleprof.spawnatstart!=0 || ent.x!=-99999 || ent.y!=-99999 || ent.z!=-99999 ||
+             ent.obj<=0 || !ObjectExist(ent.obj) || IsPersistentGUIDEmpty(ent.persistentGUID) ||
+             g_persistentItemRegistry.Contains(ent.persistentGUID))
+             return fail("invalid or already released weapon");
+		 auto& asset = t.entityprofile[bank];
+         if (asset.isweapon<=0 || asset.isweapon!=owner.eleprof.hasweapon)
+             return fail("weapon does not match NPC");
+         int collection=find_rpg_collectionindex(asset.isweapon_s.Get());
+         if (collection<=0) collection=find_rpg_collectionindex(ent.eleprof.name_s.Get());
+         if (collection<=0 || collection>g_collectionList.size()) return fail("missing collection definition");
+         const GUID definition=g_collectionList[collection-1].definitionGUID;
+         auto record=std::make_unique<entitytype>();
+         if (IsPersistentGUIDEmpty(definition) || !rpg_get_committed_collection_spawn(definition,*record) ||
+             record->eleprof.iscollectable!=1 || record->bankindex!=bank ||
+             !CollectionSpawnMatchesPickupDefinition(ent,definition))
+             return fail("committed weapon definition mismatch");
+         const float transform[]={pose.x,pose.y,pose.z,pose.rx,pose.ry,pose.rz};
+         for (float value:transform) if (!std::isfinite(value)) return fail("invalid drop pose");
+         PersistentItemInstance item;
+         item.instanceGUID=ent.persistentGUID;
+         item.definitionGUID=definition;
+         item.quantity=1;
+         item.location=pose;
+         item.location.type=ItemLocationType::World;
+         item.location.levelGUID=g_currentLevelGUID;
+         if (!g_persistentItemRegistry.Register(item)) return fail("world registration rejected");
+     }
+     catch (...) { return fail("registration exception"); }
+     // No allocating diagnostics after commit.
+     char msg[192];
+     snprintf(msg,sizeof(msg),"IG NPC WEAPON DROP: registered npc=%d e=%d registry=%zu\n",npc,e,g_persistentItemRegistry.Count());
+     OutputDebugStringA(msg);
+     return true;
+ }
+
  // Shared authoritative world item creation transaction.
  // Callable from Lua and native gameplay systems.
  int SpawnCollectionEntityCore(const char* key, float x, float y, float z)

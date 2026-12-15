@@ -4040,12 +4040,21 @@ void entity_createattachment ( void )
 					t.entityelement[iWeaponEntityID].x = fStoreX;
 					t.entityelement[iWeaponEntityID].y = fStoreY;
 					t.entityelement[iWeaponEntityID].z = fStoreZ;
+					if (iNewEntID <= 0 || iNewEntID >= t.entityelement.size()) return;
 					t.entityelement[iNewEntID].x = -99999;
 					t.entityelement[iNewEntID].y = -99999;
 					t.entityelement[iNewEntID].z = -99999;
 					int tobj = t.entityelement[iNewEntID].obj;
-					PositionObject(tobj, -99999, -99999, 99999);
+					PositionObject(tobj, -99999, -99999, -99999);
 					HideObject(tobj);
+					extern bool PersistentGameSlotEnabled();
+					if (PersistentGameSlotEnabled())
+					{
+						// A reserved weapon is not a world item until the NPC releases it.
+						t.entityelement[iNewEntID].eleprof.spawnatstart = 0;
+						t.entityelement[iNewEntID].active = 0;
+						t.entityelement[iNewEntID].lua.flagschanged = 0;
+					}
 					t.entityelement[t.e].precreatedspawnedentityelementindex = iNewEntID;
 				}
 			}
@@ -4085,33 +4094,60 @@ void entity_monitorattachments (void)
 						// new system spawns weapon object so can be treated like a loot drop
 						int iStoree = t.e;
 						int iAttachmentObj = t.tobj;
-						if(t.entityelement[t.e].precreatedspawnedentityelementindex>0)
+						extern bool PersistentGameSlotEnabled();
+						const bool persistentDrop = PersistentGameSlotEnabled();
+						const int reservedWeapon = t.entityelement[t.e].precreatedspawnedentityelementindex;
+						if (reservedWeapon > 0 && reservedWeapon < t.entityelement.size() &&
+							t.entityelement[reservedWeapon].bankindex > 0 &&
+							t.entityelement[reservedWeapon].obj > 0 && ObjectExist(t.entityelement[reservedWeapon].obj))
 						{
 							// performance hit to spawn in-level, so precreated this weapon drop
-							int iNewEntID = t.entityelement[t.e].precreatedspawnedentityelementindex;
-							t.entityelement[iNewEntID].x = t.entityelement[t.e].x;
-							t.entityelement[iNewEntID].y = t.entityelement[t.e].y;
-							t.entityelement[iNewEntID].z = t.entityelement[t.e].z;
+							const int iNewEntID = reservedWeapon;
 							int tobj = t.entityelement[iNewEntID].obj;
 							sObject* pNewObject = g_ObjectList[tobj];
-							t.entityelement[iNewEntID].y += 1 + fabs(pNewObject->collision.vecCentre.y);
-							t.entityelement[iNewEntID].rx = t.entityelement[t.e].rx;
-							t.entityelement[iNewEntID].ry = t.entityelement[t.e].ry + Rnd(359);
-							t.entityelement[iNewEntID].rz = t.entityelement[t.e].rz;
-							t.entityelement[iNewEntID].lua.haskey = 1; // taken over this flag for use with weapon.lua script (auto collect ammo if got weapon)
-							t.entityelement[iNewEntID].usingphysicsnow = 0; // collision on below makes the new physics for this drop
-							t.entityelement[iNewEntID].eleprof.iOverrideCollisionMode = 0; // and use the box shape for the physics
-							t.entityelement[iNewEntID].eleprof.isimmobile = 0; // and free to fall
-							t.entityelement[iNewEntID].active = 0;
-							t.entityelement[iNewEntID].lua.flagschanged = 123; // cause to call init before normal running
-							t.te = iNewEntID; t.tv_f = 0;// t.v_f;
-							g.charanimindex = 0;
-							entity_updatepos ();
-							entity_lua_rotateupdate ();
-							t.entityelement[iNewEntID].eleprof.quantity = t.entityelement[t.e].eleprof.quantity;
-							t.entityelement[t.e].eleprof.cantakeweapon = 100 + iNewEntID;
-							t.e = iNewEntID;
-							entity_lua_show();
+							ItemLocation pose;
+							pose.x = t.entityelement[t.e].x;
+							pose.y = t.entityelement[t.e].y + 1 + fabs(pNewObject->collision.vecCentre.y);
+							pose.z = t.entityelement[t.e].z;
+							pose.rx = t.entityelement[t.e].rx;
+							pose.ry = t.entityelement[t.e].ry + Rnd(359);
+							pose.rz = t.entityelement[t.e].rz;
+							extern bool RegisterPersistentNPCWeaponDrop(int npc, int e, const ItemLocation& pose);
+							// Register before moving, showing or enabling the reserved pickup.
+							if (!persistentDrop || RegisterPersistentNPCWeaponDrop(iStoree, iNewEntID, pose))
+							{
+								t.entityelement[iNewEntID].x = pose.x;
+								t.entityelement[iNewEntID].y = pose.y;
+								t.entityelement[iNewEntID].z = pose.z;
+								t.entityelement[iNewEntID].rx = pose.rx;
+								t.entityelement[iNewEntID].ry = pose.ry;
+								t.entityelement[iNewEntID].rz = pose.rz;
+								t.entityelement[iNewEntID].lua.haskey = 1; // taken over this flag for use with weapon.lua script (auto collect ammo if got weapon)
+								t.entityelement[iNewEntID].usingphysicsnow = 0; // collision on below makes the new physics for this drop
+								t.entityelement[iNewEntID].eleprof.iOverrideCollisionMode = 0; // and use the box shape for the physics
+								t.entityelement[iNewEntID].eleprof.isimmobile = 0; // and free to fall
+								t.entityelement[iNewEntID].active = 0;
+								t.entityelement[iNewEntID].lua.flagschanged = 123; // cause to call init before normal running
+								t.te = iNewEntID; t.tv_f = 0;// t.v_f;
+								g.charanimindex = 0;
+								entity_updatepos ();
+								if (persistentDrop)
+								{
+									// One physical weapon; the legacy quantity field is ammo, not stack size.
+									t.entityelement[iNewEntID].eleprof.spawnatstart = 1;
+									RotateObject(tobj, pose.rx, pose.ry, pose.rz);
+								}
+								else
+								{
+									entity_lua_rotateupdate ();
+									t.entityelement[iStoree].eleprof.cantakeweapon = 100 + iNewEntID;
+								}
+								t.entityelement[iNewEntID].eleprof.quantity = t.entityelement[iStoree].eleprof.quantity;
+								t.e = iNewEntID;
+								entity_lua_show();
+							}
+							// Persistent drops are independent of the corpse. Never release this slot twice.
+							if (persistentDrop) t.entityelement[iStoree].precreatedspawnedentityelementindex = 0;
 						}
 						t.e = iStoree;
 						t.tobj = iAttachmentObj;
@@ -4122,7 +4158,8 @@ void entity_monitorattachments (void)
 					else
 					{
 						// after spawn, sync collectable object with dropped attachment
-						if (t.entityelement[t.e].eleprof.cantakeweapon > 100)
+						extern bool PersistentGameSlotEnabled();
+						if (t.entityelement[t.e].eleprof.cantakeweapon > 100 && !PersistentGameSlotEnabled())
 						{
 							int iNewEntID = t.entityelement[t.e].eleprof.cantakeweapon - 100;
 							if (t.entityelement[iNewEntID].collected == 0)
