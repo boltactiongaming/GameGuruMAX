@@ -4035,6 +4035,11 @@ void entity_createattachment ( void )
 					t.entityelement[iWeaponEntityID].y = t.entityelement[t.e].y;
 					t.entityelement[iWeaponEntityID].z = t.entityelement[t.e].z;
 					int iNewEntID = SpawnNewEntityCore(iWeaponEntityID);
+					// Preserve the source entity's original position.
+					// Defect resolution
+					t.entityelement[iWeaponEntityID].x = fStoreX;
+					t.entityelement[iWeaponEntityID].y = fStoreY;
+					t.entityelement[iWeaponEntityID].z = fStoreZ;
 					t.entityelement[iNewEntID].x = -99999;
 					t.entityelement[iNewEntID].y = -99999;
 					t.entityelement[iNewEntID].z = -99999;
