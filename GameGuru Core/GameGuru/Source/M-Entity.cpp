@@ -6314,6 +6314,24 @@ void entity_loadelementsdata(void)
 			std::vector<int> g_entityBankAdditionsCollectionIndex;
 			std::vector<cstr> g_entityBankAdditions;
             bool bResolvedWeaponProfile = false;
+            // Resolve metadata-only weapons without publishing an unvalidated asset path.
+            const auto isMetadataWeapon = [](collectionItemType& item)
+            {
+                return item.collectionFields.size() > 8 &&
+                    stricmp(item.collectionFields[1].Get(), "none") == 0 &&
+                    strnicmp(item.collectionFields[8].Get(), "weapon=", 7) == 0 &&
+                    item.collectionFields[8].Len() > 7;
+            };
+            const auto weaponBankMatches = [](int bank, const char* weapon)
+            {
+                if (bank <= 0 || bank > g.entidmaster || bank >= t.entitybank_s.size() ||
+                    bank >= t.entityprofile.size() || bank >= t.entityprofileheader.size() ||
+                    !t.entitybank_s[bank].Len() || !t.entityprofileheader[bank].desc_s.Len() ||
+                    !ObjectExist(g.entitybankoffset + bank)) return false;
+                auto& asset = t.entityprofile[bank];
+                return !asset.ischaracter && !asset.ismarker && !asset.isebe &&
+                    stricmp(asset.isweapon_s.Get(), weapon) == 0;
+            };
 			for (int n = 0; n < g_collectionList.size(); n++)
 			{
 				if (g_collectionList[n].collectionFields.size() > 1)
@@ -6340,47 +6358,55 @@ void entity_loadelementsdata(void)
 								}
 								pCollectionItemProfile = "";
 							}
-							if(bFoundIt==false && stricmp(g_collectionList[n].collectionFields[1].Get(), "none") == NULL)
-							{
-								// None could be a weapon
-								if (g_collectionList[n].collectionFields.size() > 8)
-								{
-									if (strnicmp(g_collectionList[n].collectionFields[8].Get(), "weapon=", 7) == NULL)
-									{
-										LPSTR pWeaponName = g_collectionList[n].collectionFields[8].Get() + 7;
-										for (int entid = 1; entid <= g.entidmaster; entid++)
-										{
-											if (*pWeaponName && t.entitybank_s[entid].Len() > 0 &&
-                                            stricmp (t.entityprofile[entid].isweapon_s.Get(), pWeaponName) == NULL)
-											{
-												g_collectionList[n].collectionFields[1] = t.entitybank_s[entid];
-												g_collectionList[n].iEntityID = entid;
-												bFoundIt = true;
-												break;
-											}
-										}
-										if (bFoundIt == false)
-										{
-											// okay, so no weapon of this type in the parent objects, need to point to the
-											// entity using the gun collection database
-											for (int gunid = 1; gunid <= g.gunmax; gunid++)
-											{
-												if (stricmp (t.gun[gunid].name_s.Get(), pWeaponName) == NULL)
-												{
-													if (t.gun[gunid].pathtostockentity_s.Len() > 0)
-													{
-														g_collectionList[n].collectionFields[1] = t.gun[gunid].pathtostockentity_s;
-													}
-												}
-											}
-										}
-									}
-								}
-                                // cstr assignment may invalidate the old profile pointer.
-                                pCollectionItemProfile = g_collectionList[n].collectionFields[1].Get();
-                                if (*pCollectionItemProfile && stricmp(pCollectionItemProfile, "none") != 0)
+                            if (!bFoundIt && isMetadataWeapon(g_collectionList[n]))
+                            {
+                                auto& item = g_collectionList[n];
+                                const char* weapon = item.collectionFields[8].Get() + 7;
+                                // Do not promote a definition whose title cannot be bound uniquely.
+                                if (CollectionDefinitionForTemplate(pCollectionItemTitle) != n)
+                                    continue;
+                                for (int bank = 1; bank <= g.entidmaster; ++bank)
+                                {
+                                    if (!weaponBankMatches(bank, weapon)) continue;
+                                    item.collectionFields[1] = t.entitybank_s[bank];
+                                    item.iEntityID = bank;
                                     bResolvedWeaponProfile = true;
-							}
+                                    break;
+                                }
+                                if (item.iEntityID == 0)
+                                {
+                                    cstr candidate = "";
+                                    for (int gunid = 1; gunid <= g.gunmax; ++gunid)
+                                    {
+                                        if (stricmp(t.gun[gunid].name_s.Get(), weapon) != 0) continue;
+                                        candidate = t.gun[gunid].pathtostockentity_s;
+                                        break;
+                                    }
+                                    // Match entity_loaddata's FPE/BIN lookup, including packaged assets.
+                                    bool exists = false;
+                                    if (candidate.Len() > 4 &&
+                                        stricmp(candidate.Get() + candidate.Len() - 4, ".fpe") == 0)
+                                    {
+                                        cstr fpe = candidate;
+                                        if (candidate.Get()[1] != ':') fpe = cstr("entitybank\\") + candidate;
+                                        cstr bin = Left(fpe.Get(), fpe.Len() - 4);
+                                        bin += ".bin";
+                                        exists = FileExist(fpe.Get()) == 1 || FileExist(bin.Get()) == 1;
+                                    }
+                                    if (exists)
+                                    {
+                                        // Queue the candidate, not a change to the definition.
+                                        g_entityBankAdditions.push_back(candidate);
+                                        g_entityBankAdditionsCollectionIndex.push_back(n);
+                                    }
+                                    else
+                                    {
+                                        OutputDebugStringA((std::string("IG COLLECTION: weapon asset missing or invalid; retained metadata-only | weapon=") +
+                                            weapon + " | path=" + candidate.Get() + "\n").c_str());
+                                    }
+                                }
+                                continue;
+                            }
 							if(bFoundIt==false)
 							{
 								// do a direct search for it
@@ -6423,6 +6449,7 @@ void entity_loadelementsdata(void)
 			{
 				extern int g_iAddEntitiesModeFrom;
 				g_iAddEntitiesModeFrom = g.entidmaster + 1;
+                std::vector<int> pendingWeaponBanks(g_entityBankAdditions.size(), 0);
 				for (int i = 0; i < g_entityBankAdditions.size(); i++)
 				{
 					// Look for this
@@ -6445,7 +6472,9 @@ void entity_loadelementsdata(void)
 						t.entitybank_s[g.entidmaster] = entProfileToAdd_s;
 						iFoundMatchEntID = g.entidmaster;
 					}
-					g_collectionList[g_entityBankAdditionsCollectionIndex[i]].iEntityID = iFoundMatchEntID;
+                    auto& item = g_collectionList[g_entityBankAdditionsCollectionIndex[i]];
+                    if (isMetadataWeapon(item)) pendingWeaponBanks[i] = iFoundMatchEntID;
+                    else item.iEntityID = iFoundMatchEntID;
 				}
 				extern int g_iAddEntitiesMode;
 				g_iAddEntitiesMode = 1;
@@ -6453,6 +6482,27 @@ void entity_loadelementsdata(void)
 				if (bKeepWindowsResponding)
 					EmptyMessages();
 				g_iAddEntitiesMode = 0;
+                // Only the successfully loaded, matching weapon can promote a row.
+                for (int i = 0; i < pendingWeaponBanks.size(); ++i)
+                {
+                    const int bank = pendingWeaponBanks[i];
+                    if (!bank) continue;
+                    auto& item = g_collectionList[g_entityBankAdditionsCollectionIndex[i]];
+                    if (!isMetadataWeapon(item)) continue;
+                    const char* weapon = item.collectionFields[8].Get() + 7;
+                    if (weaponBankMatches(bank, weapon) &&
+                        stricmp(t.entitybank_s[bank].Get(), g_entityBankAdditions[i].Get()) == 0)
+                    {
+                        item.collectionFields[1] = t.entitybank_s[bank];
+                        item.iEntityID = bank;
+                        bResolvedWeaponProfile = true;
+                    }
+                    else
+                    {
+                        OutputDebugStringA((std::string("IG COLLECTION: weapon asset mismatch; retained metadata-only | weapon=") +
+                            weapon + " | path=" + g_entityBankAdditions[i].Get() + "\n").c_str());
+                    }
+                }
 			}
 
 			// load in game project elements file to end of current elements
@@ -6584,6 +6634,7 @@ void entity_loadelementsdata(void)
 				{
 					if (g_collectionList[n].collectionFields.size() > 1 &&
                         CollectionDefinitionForTemplate(g_collectionList[n].collectionFields[0].Get()) == n &&
+                        !isMetadataWeapon(g_collectionList[n]) &&
                         stricmp(g_collectionList[n].collectionFields[1].Get(), "none") == 0)
 					{
 						LPSTR pCollectionItemTitle = g_collectionList[n].collectionFields[0].Get();
