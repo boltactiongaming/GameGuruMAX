@@ -58,6 +58,7 @@ int entity_spawn_committed_collection(entitytype& record, float x, float y, floa
 int entity_restore_committed_collection(entitytype& record, const GUID& identity,
     float x, float y, float z, float rx, float ry, float rz);
 int persistent_restore_collection_instance(const GUID& instance);
+int SpawnCollectionEntityCore(const char* key, float x, float y, float z);
 
 // IG-C3d1b: load observation.
 void rpg_shadow_begin_load(const char* file);

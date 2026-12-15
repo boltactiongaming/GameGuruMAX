@@ -4509,25 +4509,22 @@ static int TransferPersistentResourceQuantity(lua_State* L)
          IsEqualGUID(g_collectionList[collection-1].definitionGUID, definition);
  }
 
- static int SpawnCollectionEntity(lua_State* L)
+ // Shared authoritative world item creation transaction.
+ // Callable from Lua and native gameplay systems.
+ int SpawnCollectionEntityCore(const char* key, float x, float y, float z)
  {
-     lua = L;
-     auto fail = [L](const char* why) -> int {
+     auto fail = [](const char* why) -> int {
          char message[256];
          snprintf(message,sizeof(message),"IG COLLECTION SPAWN: rejected: %s\n",why);
          OutputDebugStringA(message);
-         lua_pushinteger(L, -1); return 1;
+         return -1;
      };
-     if (LUA_GETTOP(L) != 4 || lua_type(L,1) != LUA_TSTRING) return fail("invalid arguments");
-     size_t length = 0; const char* key = lua_tolstring(L,1,&length);
-     if (!key || length != 36 || strlen(key) != length) return fail("invalid definition GUID");
-     float xyz[3];
+     if (!key || strlen(key) != 36) return fail("invalid definition GUID");
+     const float xyz[3] = {x,y,z};
      for (int i = 0; i < 3; ++i)
      {
-         if (lua_type(L,i+2) != LUA_TNUMBER) return fail("invalid position type");
-         const lua_Number value = lua_tonumber(L,i+2);
-         if (!std::isfinite(value) || value < -1000000.0 || value > 1000000.0) return fail("invalid position");
-         xyz[i] = static_cast<float>(value);
+         if (!std::isfinite(xyz[i]) || xyz[i] < -1000000.0f || xyz[i] > 1000000.0f)
+             return fail("invalid position");
      }
      if (g_persistentItemRegistry.IsIntegrityBlocked()) return fail("session integrity blocked");
      const GUID level = g_currentLevelGUID;
@@ -4540,7 +4537,7 @@ static int TransferPersistentResourceQuantity(lua_State* L)
      auto rollback = [&]() {
          if (e <= t.storedentityelementlist || e <= 0 || e >= t.entityelement.size()) return;
          const int savedSelection = t.tentitytoselect, savedUpdate = t.tupdatee, savedPhysics = t.tphyobj;
-         lua_settop(L,0); lua_pushinteger(L,e); DeleteNewEntity(L); lua_settop(L,0);
+         DeleteRuntimeEntityRepresentation(e);
          t.tentitytoselect = savedSelection; t.tupdatee = savedUpdate; t.tphyobj = savedPhysics;
          OutputDebugStringA("IG COLLECTION SPAWN: unregistered allocation rolled back\n");
      };
@@ -4616,7 +4613,32 @@ static int TransferPersistentResourceQuantity(lua_State* L)
          }
      }
      catch (...) { /* diagnostics only, transaction already committed */ }
-     lua_pushinteger(L,e); return 1;
+     return e;
+ }
+
+ // Existing Lua interface; preserve argument validation and return convention.
+ static int SpawnCollectionEntity(lua_State* L)
+ {
+     lua = L;
+     auto fail = [L](const char* why) -> int {
+         char message[256];
+         snprintf(message,sizeof(message),"IG COLLECTION SPAWN: rejected: %s\n",why);
+         OutputDebugStringA(message);
+         lua_pushinteger(L, -1); return 1;
+     };
+     if (LUA_GETTOP(L) != 4 || lua_type(L,1) != LUA_TSTRING) return fail("invalid arguments");
+     size_t length = 0; const char* key = lua_tolstring(L,1,&length);
+     if (!key || length != 36 || strlen(key) != length) return fail("invalid definition GUID");
+     float xyz[3];
+     for (int i = 0; i < 3; ++i)
+     {
+         if (lua_type(L,i+2) != LUA_TNUMBER) return fail("invalid position type");
+         const lua_Number value = lua_tonumber(L,i+2);
+         if (!std::isfinite(value) || value < -1000000.0 || value > 1000000.0) return fail("invalid position");
+         xyz[i] = static_cast<float>(value);
+     }
+     lua_pushinteger(L,SpawnCollectionEntityCore(key,xyz[0],xyz[1],xyz[2]));
+     return 1;
  }
 
  // IG-C3d4: materialize an already-owned instance. The registry is read-only
