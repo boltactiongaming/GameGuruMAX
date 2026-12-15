@@ -4097,7 +4097,7 @@ static void RegisterLevelPersistentItems()
     		item.instanceGUID = instance;
     		item.definitionGUID = definition.definitionGUID;
 
-    		item.quantity = entity.eleprof.quantity;
+			item.quantity = entity.eleprof.iscollectable == 2 ? entity.eleprof.quantity : 1;
 
     		if (item.quantity <= 0)
     			item.quantity = 1;

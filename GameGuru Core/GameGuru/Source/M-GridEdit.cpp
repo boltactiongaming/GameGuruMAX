@@ -636,6 +636,39 @@ void set_inputsys_mclick(int value)
 int iTriggerWelcomeSystemStuff = 0;
 int iCountDownToShowQuickStartDialog = 0;
 
+// Collection discovery is authoring-only and belongs to the active project.
+// Resolve the same writable FPM path used by the packer; never compare basenames
+// or accept a substring match from an unrelated map.
+bool gridedit_is_writable_project_level(const char* filename)
+{
+    extern bool g_bMakingAStandaloneUsingFileCollectionArray;
+    if (t.game.gameisexe != 0 || bImGuiInTestGame || t.game.runasmultiplayer != 0 ||
+        g.gcompilestandaloneexe != 0 || g_bMakingAStandaloneUsingFileCollectionArray ||
+        Storyboard.project_readonly != 0 || !*Storyboard.gamename ||
+        stricmp(Storyboard.gamename, pref.cLastUsedStoryboardProject) != 0) return false;
+    const auto resolve = [](const char* name, char (&path)[MAX_PATH]) -> bool
+    {
+        if (!name || !*name || strlen(name) >= MAX_PATH) return false;
+        char resolved[MAX_PATH];
+        strcpy_s(resolved, MAX_PATH, name);
+        for (char* p = resolved; *p; ++p) if (*p == '/') *p = '\\';
+        GG_GetRealPath(resolved, 1);
+        const DWORD length = GetFullPathNameA(resolved, MAX_PATH, path, nullptr);
+        return length > 0 && length < MAX_PATH;
+    };
+    char current[MAX_PATH], destination[MAX_PATH];
+    if (!resolve(g.projectfilename_s.Get(), current) || !resolve(filename, destination) ||
+        stricmp(current, destination) != 0) return false;
+    for (int i = 0; i < STORYBOARD_MAXNODES; ++i)
+    {
+        const auto& node = Storyboard.Nodes[i];
+        if (!node.used || node.type != STORYBOARD_TYPE_LEVEL) continue;
+        char level[MAX_PATH];
+        if (resolve(node.level_name, level) && stricmp(current, level) == 0) return true;
+    }
+    return false;
+}
+
 void gridedit_triggermessagehandler (bool bForceMessageNoFade)
 {
 	if (!bTriggerMessage && bTriggerSmallMessage && iTriggerMessageFrames > 0)
@@ -2092,52 +2125,12 @@ void mapeditorexecutable_loop(void)
 	bLastSmallVideoPlayerMaximized = bSmallVideoPlayerMaximized; //We need to status one frame behind.
 	bSmallVideoPlayerMaximized = false;
 
-	// can update collection list with flag
+	// Discovery on editor changes; the FPM save also performs a final refresh.
 	if (g_bUpdateCollectionList == true)
 	{
-		//PE: Problem , open a level outside this project , select a weapon. and it get saved in the current project.
-		//PE: https://youtu.be/LXyva4_786Y
-		//PE: Must validate that this level belong to the active project.
-
-		bool bPartOfStoreBoard = true; //PE: Running without a project.
-		if (strlen(Storyboard.gamename) > 0)
-		{
-			bPartOfStoreBoard = false; //PE: Running using a project.
-			char currentlevel[MAX_PATH];
-			strcpy(currentlevel, g.projectfilename_s.Get());
-			char* find = (char *) pestrcasestr(&currentlevel[0], "mapbank\\");
-			if (find)
-			{
-				strcpy(currentlevel, find + 8);
-			}
-			for (int i = 0; i < STORYBOARD_MAXNODES; i++)
-			{
-				if (Storyboard.Nodes[i].used && Storyboard.Nodes[i].type == STORYBOARD_TYPE_LEVEL)
-				{
-					// get level name
-					if (strlen(Storyboard.Nodes[i].level_name) > 0)
-					{
-						char levelname[MAX_PATH];
-						strcpy(levelname, Storyboard.Nodes[i].level_name);
-						char* find = (char*)pestrcasestr(&levelname[0], "mapbank\\");
-						if (find)
-						{
-							strcpy(levelname, find + 8);
-						}
-						if (pestrcasestr(currentlevel, levelname))
-						{
-							bPartOfStoreBoard = true;
-							break;
-						}
-					}
-				}
-			}
-		}
-		if (bPartOfStoreBoard)
-		{
-			bool bLoadingLevel = false;
-			refresh_collection_from_entities(bLoadingLevel);
-		}
+		if ((!*Storyboard.gamename && !*pref.cLastUsedStoryboardProject) ||
+            gridedit_is_writable_project_level(g.projectfilename_s.Get()))
+			refresh_collection_from_entities(false);
 		g_bUpdateCollectionList = false;
 	}
 

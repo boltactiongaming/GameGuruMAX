@@ -6313,6 +6313,7 @@ void entity_loadelementsdata(void)
 			timestampactivity(0, "entity bank additions");
 			std::vector<int> g_entityBankAdditionsCollectionIndex;
 			std::vector<cstr> g_entityBankAdditions;
+            bool bResolvedWeaponProfile = false;
 			for (int n = 0; n < g_collectionList.size(); n++)
 			{
 				if (g_collectionList[n].collectionFields.size() > 1)
@@ -6347,9 +6348,10 @@ void entity_loadelementsdata(void)
 									if (strnicmp(g_collectionList[n].collectionFields[8].Get(), "weapon=", 7) == NULL)
 									{
 										LPSTR pWeaponName = g_collectionList[n].collectionFields[8].Get() + 7;
-										for (int entid = 1; entid <= g.entidmastermax; entid++)
+										for (int entid = 1; entid <= g.entidmaster; entid++)
 										{
-											if (stricmp (t.entityprofile[entid].isweapon_s.Get(), pWeaponName) == NULL)
+											if (*pWeaponName && t.entitybank_s[entid].Len() > 0 &&
+                                            stricmp (t.entityprofile[entid].isweapon_s.Get(), pWeaponName) == NULL)
 											{
 												g_collectionList[n].collectionFields[1] = t.entitybank_s[entid];
 												g_collectionList[n].iEntityID = entid;
@@ -6374,6 +6376,10 @@ void entity_loadelementsdata(void)
 										}
 									}
 								}
+                                // cstr assignment may invalidate the old profile pointer.
+                                pCollectionItemProfile = g_collectionList[n].collectionFields[1].Get();
+                                if (*pCollectionItemProfile && stricmp(pCollectionItemProfile, "none") != 0)
+                                    bResolvedWeaponProfile = true;
 							}
 							if(bFoundIt==false)
 							{
@@ -6497,7 +6503,7 @@ void entity_loadelementsdata(void)
 
 			// and now if any 'iEntityElementE' are zero, we need to create an element off-level 
 			// as an instance that can be cloned down the road
-			bool bSaveUpdatedELEFile = false;
+			bool bSaveUpdatedELEFile = bResolvedWeaponProfile;
 			for (int n = 0; n < g_collectionList.size(); n++)
 			{
 				if (g_collectionList[n].collectionFields.size() > 1 &&

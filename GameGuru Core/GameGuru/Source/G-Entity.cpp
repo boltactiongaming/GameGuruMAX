@@ -2775,6 +2775,7 @@ void entity_applydamage ( void )
 	//  find character or non-character
 	int istorecharindex = t.tcharanimindex;
 	entity_find_charanimindex_fromttte ( );
+	const bool damageTargetHasCharacterState = t.tcharanimindex > 0;
 	t.ttentid=t.entityelement[t.ttte].bankindex;
 	if ( t.tcharanimindex == 0 && t.tforce_f>0 && t.entityprofile[t.ttentid].ragdoll == 0 ) 
 	{
@@ -2883,6 +2884,33 @@ void entity_applydamage ( void )
 	// when health drops to zero
 	if (t.entityelement[t.ttte].health <= 0)
 	{
+		// Ordinary unbehaviored props have no Lua destruction sequence.
+		// Leave scripted, explosive, character and loot-bearing deaths on their existing paths.
+		auto& dead = t.entityelement[t.ttte];
+		const int deadBank = dead.bankindex;
+		if (t.game.runasmultiplayer == 0 && (iHealthBefore > 0 || dead.destroyme == 1) &&
+			deadBank > 0 && deadBank < t.entityprofile.size() &&
+			dead.staticflag == 0 && dead.eleprof.iscollectable == 0 &&
+			dead.eleprof.explodable == 0 && dead.eleprof.lootpercentage == 0 &&
+			dead.eleprof.cantakeweapon == 0 && !damageTargetHasCharacterState &&
+			t.entityprofile[deadBank].ischaracter == 0 && t.entityprofile[deadBank].ragdoll == 0 &&
+			t.entityprofile[deadBank].ismarker == 0 && t.entityprofile[deadBank].isebe == 0 &&
+			!(t.playercontrol.thirdperson.enabled == 1 && t.playercontrol.thirdperson.charactere == t.ttte) &&
+			!g_persistentItemRegistry.Contains(dead.persistentGUID) &&
+			(stricmp(dead.eleprof.aimain_s.Get(), "no_behavior_selected.lua") == 0 ||
+			 stricmp(dead.eleprof.aimain_s.Get(), "default.lua") == 0 || dead.eleprof.aimain_s == ""))
+		{
+			// Cleanup will publish the destruction event once and remove collision/visibility.
+			dead.health = 0;
+			dead.destroyme = 1;
+			// Ordinary hit-force bookkeeping can set ragdollified even on a non-ragdoll prop.
+			// Do not allow that flag to prevent the existing cleanup from hiding this object.
+			dead.ragdollified = 0;
+			t.tapplyragdollforce = 0;
+			t.bulletraylimbhit = -1;
+			return;
+		}
+
 		// counting any entity damage at or below zero a destroy event (for counting XP)
 		//PE: Only add this one time or XP just keep increasing. Like "rats" would triggere this constantly even if dead.
 		if(iHealthBefore > 0)

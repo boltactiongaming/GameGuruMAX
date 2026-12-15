@@ -5,6 +5,7 @@
 // Includes 
 #include "stdafx.h"
 #include "gameguru.h"
+#include "M-RPG.h"
 
 //Persistent GUID
 #include "PersistentGUID.h"
@@ -882,9 +883,27 @@ void mapfile_saveproject_fpm ( void )
 	SaveArray (LSTFile_s.Get(), lstlist_s);
 	UnDim (lstlist_s);
 
-	// save any changes to game collection list and ELE file
-	extern preferences pref;
-	save_rpg_system(pref.cLastUsedStoryboardProject, true);
+	// A normal level save is the final authoring boundary. Do not rely on a
+    // deferred UI update, or import entities from a foreign/temporary map.
+    extern preferences pref;
+    extern bool gridedit_is_writable_project_level(const char* filename);
+    if (gridedit_is_writable_project_level(destination))
+    {
+        refresh_collection_from_entities(false);
+        extern bool g_bChangedGameCollectionList;
+        if (save_rpg_system(pref.cLastUsedStoryboardProject, true))
+        {
+            g_bChangedGameCollectionList = false;
+            OutputDebugStringA("IG COLLECTION: level-save discovery committed\n");
+        }
+        else
+        {
+            g_bChangedGameCollectionList = true;
+            OutputDebugStringA("IG COLLECTION: level-save discovery not committed; edits remain pending\n");
+        }
+    }
+    else if (*Storyboard.gamename)
+        OutputDebugStringA("IG COLLECTION: level-save discovery skipped (not an active writable project level)\n");
 
 	//  does crazy cool stuff
 	t.tsteamsavefilename_s = t.ttempprojfilename_s;

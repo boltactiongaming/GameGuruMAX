@@ -27695,6 +27695,17 @@ void DisplayFPEGeneral(bool readonly, int entid, entityeleproftype *edit_gridele
 		}
 
 
+        // Weapons and armed holders use automatic collection definitions, not
+        // the project-global checkbox. Expose repair independently of that UI.
+        if (!readonly && !bRubberbandActive && elementID > 0 && elementID < t.entityelement.size() &&
+            entid > 0 && entid < t.entityprofile.size() &&
+            edit_grideleprof == &t.entityelement[elementID].eleprof &&
+            (t.entityprofile[entid].isweapon_s.Len() > 0 || edit_grideleprof->hasweapon_s.Len() > 0))
+        {
+            extern void rpg_draw_missing_weapon_defaults(int e);
+            rpg_draw_missing_weapon_defaults(elementID);
+        }
+
 		if(elementID > 0 && entid > 0 && entid < t.entityprofile.size() && elementID < t.entityelement.size() && t.entityprofile[entid].isweapon_s.Len() <= 0 && strlen(pref.cLastUsedStoryboardProject) > 0)
 		{
 			int iEntityIndex = elementID;

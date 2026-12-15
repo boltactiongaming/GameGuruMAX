@@ -4926,7 +4926,29 @@ static int TransferPersistentResourceQuantity(lua_State* L)
                      (ent.collected!=3 && !(ent.collected==0 && ent.active==0))) ||
                  (ent.eleprof.iscollectable==2?ent.eleprof.quantity:1)!=item->quantity ||
                  !CollectionSpawnMatchesPickupDefinition(ent,def))
+             {
+                 // F1g: failure-only diagnostics; retain the original integrity decision.
+                 char detail[1024];
+                 snprintf(detail, sizeof(detail),
+                     "PHASE5B: inventory mismatch | e=%d name=%.120s container=%d slot=%d "
+                     "collection=%d guid=%s record=%d location=%d ownerMatch=%d registrySlot=%d "
+                     "definitionMatch=%d entityGUIDMatch=%d bank=%d obj=%d objectExists=%d "
+                     "consumed=%d destroyme=%d collected=%d active=%d kind=%d qty=%d registryQty=%d pickupMatch=%d\n",
+                     entry.e, ent.eleprof.name_s.Get(), c, entry.slot, entry.collectionID,
+                     PersistentGUIDToString(entry.persistentGUID).c_str(), item ? 1 : 0,
+                     item ? static_cast<int>(item->location.type) : -1,
+                     item && IsEqualGUID(item->location.containerGUID,guid) ? 1 : 0,
+                     item ? item->location.slot : -1,
+                     item && IsEqualGUID(item->definitionGUID,def) ? 1 : 0,
+                     IsEqualGUID(ent.persistentGUID,entry.persistentGUID) ? 1 : 0,
+                     ent.bankindex, ent.obj, ent.obj>0 && ObjectExist(ent.obj) ? 1 : 0,
+                     ent.consumed, ent.destroyme, ent.collected, ent.active,
+                     ent.eleprof.iscollectable, ent.eleprof.quantity,
+                     item ? item->quantity : -1,
+                     CollectionSpawnMatchesPickupDefinition(ent,def) ? 1 : 0);
+                 OutputDebugStringA(detail);
                  return TransitionFailure("inventory physical representation disagrees with registry");
+             }
          }
      }
      if(requireComplete)

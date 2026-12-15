@@ -639,6 +639,28 @@ static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes)
         " candidates=" + std::to_string(g_shadowPending.size()));
     ShadowFinish(true, "independent disk load");
 }
+// A weapon reference is not a physical template until its stock asset is resolved.
+static bool MetadataOnlyWeapon(collectionItemType& item)
+{
+    return item.collectionFields.size() > 8 &&
+        stricmp(item.collectionFields[1].Get(), "none") == 0 &&
+        strnicmp(item.collectionFields[8].Get(), "weapon=", 7) == 0 &&
+        strlen(item.collectionFields[8].Get()) > 7;
+}
+
+static bool WeaponTemplateSourceMatches(collectionItemType& item, entitytype& source)
+{
+    const int bank = source.bankindex;
+    if (item.collectionFields.size() <= 8 || !source.maintype || source.staticflag ||
+        bank <= 0 || bank > g.entidmaster || bank >= t.entitybank_s.size() || bank >= t.entityprofile.size()) return false;
+    const char* style = item.collectionFields[8].Get();
+    auto& asset = t.entityprofile[bank];
+    return strnicmp(style, "weapon=", 7) == 0 && strlen(style) > 7 &&
+        !asset.ischaracter && !asset.ismarker && !asset.isebe &&
+        stricmp(asset.isweapon_s.Get(), style + 7) == 0 &&
+        stricmp(t.entitybank_s[bank].Get(), item.collectionFields[1].Get()) == 0;
+}
+
 static void ShadowInitializeDisk(const char* name)
 {
     if (!name || !*name) return;
@@ -651,7 +673,8 @@ static void ShadowInitializeDisk(const char* name)
         g_shadowDiskAttempted = true;
         g_shadowPending.clear(); g_shadowAmbiguous.clear();
         for (auto& item : g_collectionList)
-            if (!item.collectionFields.empty() && !IsPersistentGUIDEmpty(item.definitionGUID))
+            if (!item.collectionFields.empty() && !IsPersistentGUIDEmpty(item.definitionGUID) &&
+                !MetadataOnlyWeapon(item))
                 g_shadowInitialDefinitions.insert(PersistentGUIDToString(item.definitionGUID));
         ShadowLog("independent disk begin definitions=" + std::to_string(g_shadowInitialDefinitions.size()));
         // The shadow baseline must not combine a fallback TSV with a local ELE,
@@ -1499,9 +1522,11 @@ static bool BuildCollectionELERecords(std::vector<entitytype>& records,
             plan.push_back(std::move(entry));
             continue;
         }
+        // A metadata-only weapon has no physical settings to serialize yet.
+        if (!update && MetadataOnlyWeapon(item)) continue;
         if (!legacyProfile && !update && g_shadowInitialDefinitions.count(entry.key) &&
             !g_shadowLegacyBootstrap)
-            return CollectionSaveError("unresolved committed physical template; apply custom defaults to repair", title);
+            return CollectionSaveError("missing saved physical defaults; repair the collection item", title);
         const int e = update ? updateEntity : item.iEntityElementE;
         bool valid = e > 0 && e <= g.entityelementlist && e < t.entityelement.size();
         if (valid)
@@ -1516,6 +1541,10 @@ static bool BuildCollectionELERecords(std::vector<entitytype>& records,
                 if (!legacyProfile) valid = stricmp(t.entitybank_s[bank].Get(), profile) == 0;
                 else if (item.iEntityID > 0) valid = item.iEntityID == bank;
             }
+            // Weapon rows must refer to the weapon asset, never its NPC holder.
+            if (valid && item.collectionFields.size() > 8 &&
+                strnicmp(item.collectionFields[8].Get(), "weapon=", 7) == 0)
+                valid = WeaponTemplateSourceMatches(item, source);
             // Explicit selection is verified independently of the mutable collection slot.
             if (valid && update)
                 valid = !IsPersistentGUIDEmpty(source.persistentGUID) && source.staticflag == 0 &&
@@ -1536,6 +1565,9 @@ static bool BuildCollectionELERecords(std::vector<entitytype>& records,
             if (used == e) return CollectionSaveError("duplicate template source; previous files retained", title);
         usedSources.push_back(e);
         records.push_back(t.entityelement[e]);
+        // A weapon's physical collection record must be a single collectible.
+        // This is a detached snapshot, not a change to the placed object.
+        if (WeaponTemplateSourceMatches(item, records.back())) records.back().eleprof.iscollectable = 1;
         // Snapshot only; never alter the selected entity. Collection identity
         // is stored in TSV and the collection writer excludes instance GUIDs.
         if (update)
@@ -1878,6 +1910,61 @@ void rpg_draw_custom_collection_defaults(int row, int e)
     ImGui::PopID();
 }
 
+// Weapon defaults are normally automatic. Offer explicit recovery from the
+// existing resolved weapon template on either the weapon or its armed holder.
+void rpg_draw_missing_weapon_defaults(int e)
+{
+    if (e <= 0 || e > g.entityelementlist || e >= t.entityelement.size() ||
+        Storyboard.project_readonly != 0 || !*Storyboard.gamename || g_shadowReading) return;
+    const std::string owner = ShadowProjectFile(Storyboard.gamename);
+    if (owner.empty() || stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0) return;
+    const int bank = t.entityelement[e].bankindex;
+    if (bank <= 0 || bank >= t.entityprofile.size()) return;
+    const char* weapon = t.entityprofile[bank].isweapon_s.Get();
+    if (!*weapon) weapon = t.entityelement[e].eleprof.hasweapon_s.Get();
+    if (!*weapon) return;
+    int row = -1;
+    for (int n = 0; n < g_collectionList.size(); ++n)
+    {
+        auto& item = g_collectionList[n];
+        if (item.collectionFields.size() <= 8) continue;
+        const char* style = item.collectionFields[8].Get();
+        if (strnicmp(style, "weapon=", 7) != 0 || stricmp(style + 7, weapon) != 0) continue;
+        if (row >= 0) return; // ambiguous weapon identity
+        row = n;
+    }
+    if (row < 0) return;
+    auto& item = g_collectionList[row];
+    if (MetadataOnlyWeapon(item) || IsPersistentGUIDEmpty(item.definitionGUID)) return;
+    const std::string key = PersistentGUIDToString(item.definitionGUID);
+    auto cached = g_shadowTemplates.find(key);
+    if (cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty()) return;
+    const int source = item.iEntityElementE;
+    ImGui::TextWrapped("Missing saved weapon defaults: %s", item.collectionFields[0].Get());
+    if (source <= 0 || source > g.entityelementlist || source >= t.entityelement.size() ||
+        !WeaponTemplateSourceMatches(item, t.entityelement[source]) ||
+        ShadowDefinition(t.entityelement[source]) != &item ||
+        IsPersistentGUIDEmpty(t.entityelement[source].persistentGUID))
+    {
+        ImGui::TextWrapped("Reload the level to resolve the weapon asset before repair.");
+        return;
+    }
+    ImGui::PushID(key.c_str());
+    if (ImGui::StyleButton("Repair missing weapon defaults"))
+    {
+        if (MessageBoxA(NULL, "Rebuild missing saved physical settings from the resolved weapon template? Any missing custom physical settings cannot be recovered this way. The collection name, identity and metadata will be retained.",
+            "Repair collection weapon", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES)
+        {
+            bool ok = false;
+            try { ok = SaveCollectionItemsInternal(Storyboard.gamename, true, row, source); }
+            catch (...) { CollectionSaveError("weapon defaults repair exception"); }
+            MessageBoxA(NULL, ok ? "Weapon defaults saved." : "Repair failed. Previous files retained if rollback succeeded. Check other unresolved collection definitions.",
+                "Collection weapon repair", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+        }
+    }
+    ImGui::PopID();
+}
+
 // Shared quest text writer: same TSV layout, without the fixed-size line buffer.
 static bool WriteQuestCollectionTSV(FILE* file)
 {
@@ -2143,8 +2230,10 @@ bool fill_rpg_item_defaults_passedin(collectionItemType* pItem, int entid, int e
 		if (t.entityelement[e].eleprof.isProjectGlobal != 0) iAddThisItem = 2;
 		if (t.entityelement[e].eleprof.isProjectGlobal == 0)
 		{
-			if (t.entityprofile[entid].isweapon > 0) iAddThisItem = 1;
-			if (t.entityprofile[entid].hasweapon > 0) iAddThisItem = 4;
+			// Discovery identifies weapons by their authored FPE name, not a
+			// transient gun index (which may not be loaded in the editor).
+			if (t.entityprofile[entid].isweapon_s.Len() > 0) iAddThisItem = 1;
+			else if (t.entityprofile[entid].hasweapon > 0) iAddThisItem = 4;
 		}
 	}
 	else
@@ -2394,9 +2483,14 @@ bool refresh_collection_from_entities(bool bLoadingLevel)
 	char pRefreshLogCount[MAX_PATH];
 	sprintf(pRefreshLogCount, "Refresh Collection From Entities: %d", g.entityelementmax);
 	timestampactivity(0, pRefreshLogCount);
-	for (int e = 1; e < g.entityelementmax; e++)
+	for (int e = 1; e <= g.entityelementlist && e < t.entityelement.size(); e++)
 	{
-		int entid = t.entityelement[e].bankindex;
+        const auto& source = t.entityelement[e];
+		int entid = source.bankindex;
+        if (!source.maintype || entid <= 0 || entid > g.entidmaster ||
+            entid >= t.entityprofile.size() || entid >= t.entitybank_s.size()) continue;
+        if (!bLoadingLevel && (source.iWasSpawnedInGame > 0 || source.iIsSmarkobjectDummyObj ||
+            (source.x == -99999 && source.y == -99999 && source.z == -99999))) continue;
 		if (entid > 0)
 		{
 			bool bHoldingWeaponOnly = false;
@@ -2491,14 +2585,16 @@ bool refresh_collection_from_entities(bool bLoadingLevel)
 							// entity itself is the collectible
 							bValid = fill_rpg_item_defaults(&collectionitem, entid, e);
 						}
-						if (bValid)
+						if (bValid && collectionitem.collectionFields.size() > 8)
 						{
 							g_collectionList.push_back(collectionitem);
+                            OutputDebugStringA((std::string("IG COLLECTION: discovered weapon=") +
+                                pThisWeaponName + " title=" + collectionitem.collectionFields[0].Get() + "\n").c_str());
+                            g_bChangedGameCollectionList = true;
 						}
-
-						// and save to collection list
-						extern bool g_bChangedGameCollectionList;
-						g_bChangedGameCollectionList = true;
+                        else
+                            OutputDebugStringA((std::string("IG COLLECTION: weapon discovery failed for ") +
+                                pThisWeaponName + "\n").c_str());
 					}
 				}
 			}
@@ -2553,6 +2649,13 @@ bool refresh_collection_from_entities(bool bLoadingLevel)
         }
         const char* profile = item.collectionFields[1].Get();
         bool legacy = !*profile || stricmp(profile, "default") == 0 || stricmp(profile, "none") == 0;
+        if (bLoadingLevel && MetadataOnlyWeapon(item))
+        {
+            item.iEntityID = 0;
+            item.iEntityElementE = 0;
+            bNeedMoreEntitiesLoading = true;
+            continue;
+        }
         bool found = false;
         for (int e = 1; e <= g.entityelementlist && e < t.entityelement.size(); ++e)
         {
