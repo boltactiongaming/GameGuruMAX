@@ -1935,7 +1935,13 @@ void rpg_draw_missing_weapon_defaults(int e)
     }
     if (row < 0) return;
     auto& item = g_collectionList[row];
-    if (MetadataOnlyWeapon(item) || IsPersistentGUIDEmpty(item.definitionGUID)) return;
+    if (IsPersistentGUIDEmpty(item.definitionGUID)) return;
+    if (MetadataOnlyWeapon(item))
+    {
+        ImGui::TextWrapped("Weapon pickup template not resolved: %s", weapon);
+        ImGui::TextWrapped("Save and reload the level. If this persists, check pathtostockentity in the weapon's gunspec.txt for the correct weapon asset.");
+        return;
+    }
     const std::string key = PersistentGUIDToString(item.definitionGUID);
     auto cached = g_shadowTemplates.find(key);
     if (cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty()) return;
