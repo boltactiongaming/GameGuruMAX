@@ -1897,7 +1897,7 @@ void rpg_draw_custom_collection_defaults(int row, int e)
     const bool weaponTemplate = WeaponTemplateSourceMatches(item, source);
     if (!g_shadowReading && !weaponTemplate)
     {
-        const auto& live = source.eleprof;
+		auto& live = source.eleprof;
         const bool invalidResourceQuantity = live.iscollectable == 2 &&
             (live.quantity == 0 || live.quantity < -1);
         if (invalidResourceQuantity)
