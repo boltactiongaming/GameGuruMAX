@@ -1891,6 +1891,55 @@ void rpg_draw_custom_collection_defaults(int row, int e)
         armed = false; result = 0;
     }
     ImGui::PushID(selection.c_str());
+    // Compare only the cached committed audit. Never decode or save a collection
+    // from the properties panel merely to display a warning.
+    const auto cached = g_shadowTemplates.find(PersistentGUIDToString(item.definitionGUID));
+    const bool weaponTemplate = WeaponTemplateSourceMatches(item, source);
+    if (!g_shadowReading && !weaponTemplate)
+    {
+        const auto& live = source.eleprof;
+        const bool invalidResourceQuantity = live.iscollectable == 2 &&
+            (live.quantity == 0 || live.quantity < -1);
+        if (invalidResourceQuantity)
+            ImGui::TextWrapped("Warning: Invalid resource quantity. Set a positive quantity (or use the default) before applying collection defaults.");
+        if (cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty())
+        {
+            const auto& saved = cached->second.audit;
+            const bool typeMismatch = live.iscollectable != saved.iscollectable;
+            const bool invalidSavedType = saved.iscollectable != 1 && saved.iscollectable != 2;
+            const bool invalidSavedQuantity = saved.iscollectable == 2 &&
+                (saved.quantity == 0 || saved.quantity < -1);
+            if (typeMismatch || invalidSavedType || invalidSavedQuantity)
+            {
+                ImGui::TextWrapped("Warning: Saved collection defaults are incompatible with this item's collectible settings. Pickup or restoration may fail.");
+                const char* liveType = live.iscollectable == 1 ? "Item" :
+                    live.iscollectable == 2 ? "Resource" : "Unsupported";
+                const char* savedType = saved.iscollectable == 1 ? "Item" :
+                    saved.iscollectable == 2 ? "Resource" : "Unsupported";
+                ImGui::TextWrapped("Selected: %s. Saved: %s.", liveType, savedType);
+                if (invalidSavedQuantity)
+                    ImGui::TextWrapped("Saved resource quantity is invalid.");
+                if (!invalidResourceQuantity && (live.iscollectable == 1 || live.iscollectable == 2))
+                    ImGui::TextWrapped("If the selected object's settings are intended for the whole collection, enable Use custom collection defaults below and apply them.");
+            }
+            // These differences may be intentional. They are not proof of
+            // incompatibility; reconstructed items use the committed settings.
+            const bool behaviorDiffers = stricmp(live.aimain_s.Get(), saved.aimain_s.c_str()) != 0;
+            const bool globalDiffers = live.isProjectGlobal != saved.isProjectGlobal;
+            if (behaviorDiffers || globalDiffers)
+            {
+                ImGui::TextWrapped("Collection defaults differ in %s%s%s. Spawned or restored items use the saved settings.",
+                    behaviorDiffers ? "behavior" : "",
+                    behaviorDiffers && globalDiffers ? " and " : "",
+                    globalDiffers ? "project-global setting" : "");
+            }
+        }
+        else if (!g_shadowLegacyBootstrap &&
+            g_shadowInitialDefinitions.count(PersistentGUIDToString(item.definitionGUID)))
+        {
+            ImGui::TextWrapped("Warning: Saved physical collection defaults are missing. If this object has the intended settings, use the custom defaults action below to repair them.");
+        }
+    }
     if (ImGui::Checkbox("Use custom collection defaults", &armed)) result = 0;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this object's current settings as the collection defaults. Other placed objects are not changed.");
     if (armed)
