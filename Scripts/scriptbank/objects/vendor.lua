@@ -7,8 +7,8 @@
 -- DESCRIPTION: [@VENDOR_ANIMATION=-1(0=AnimSetList)]
 -- DESCRIPTION: [VENDORED_MAX_QUANTITY=1(1,50)]
 -- DESCRIPTION: [VENDORED_ENTITY_COST=0(0,100)]
--- DESCRIPTION: [VENDORED_ENTITY_LIFESPAN=1(0,100)] Minutes (0=Eternal)
--- DESCRIPTION: [VENDORED_ENTITY_NAME$=""]
+-- DESCRIPTION: [VENDORED_ENTITY_LIFESPAN=1(0,100)] Minutes (0=Eternal; collectible items do not expire)
+-- DESCRIPTION: [VENDORED_ENTITY_NAME$=""] Named source/dispense position; for collectibles use the collection title and a noncollectible marker of that name
 -- DESCRIPTION: [@@USER_GLOBAL_AFFECTED$=""(0=globallist)] User Global for payment (eg; MyMoney)
 -- DESCRIPTION: [@WHEN_EMPTY=1(1=Nothing, 2=Destroy Vendor, 3=Trigger, 4=Lose Game, 5=Win Game)]
 -- DESCRIPTION: [VENDING_DELAY=0(0,100)] in seconds
@@ -109,6 +109,11 @@ function vendor_init(e)
 	vendor[e].item_highlight = 0
 	vendor[e].highlight_icon = "imagebank\\icons\\hand.png"	
 	vendor[e].vendored_entity_no = 0	
+	vendor[e].definition_guid = nil
+	vendor[e].spawn_error = nil
+	vendor[e].spawn_guids = {}
+	vendor[e].source_guid = nil
+	vendor[e].source_angles = nil
 
 	status[e] = "init"
 	g_tEnt = 0
@@ -145,39 +150,70 @@ function vendor_main(e)
 			SetSpriteOffset(hl_icon[e],hl_imgwidth[e]/2.0, hl_imgheight[e]/2.0)
 			SetSpritePosition(hl_icon[e],500,500)
 		end
-		if vendor[e].user_global_affected > "" then
-			if _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] ~= nil then currentvalue[e] = _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] end
-		end				
+		local payment = "g_UserGlobal['"..vendor[e].user_global_affected.."']"
+		currentvalue[e] = vendor[e].vendored_entity_cost == 0 and 0 or (vendor[e].user_global_affected ~= "" and tonumber(_G[payment]) or -1)
 		--if vendor[e].vendored_max_quantity > 50 then vendor[e].vendored_max_quantity = 50 end
 		if vendor[e].vendored_entity_lifespan > 100 then vendor[e].vendored_entity_lifespan = 100 end
-		if vendor[e].vendored_entity_no == 0 or vendor[e].vendored_entity_no == nil then
-			for ee = 1, g_EntityElementMax do
-				if ee ~= nil and e~= ee and g_Entity[ee] ~= nil then
-					if lower(GetEntityName(ee)) == lower(vendor[e].vendored_entity_name) then
+		local name = vendor[e].vendored_entity_name
+		local matches = 0
+		if name == "" then
+			vendor[e].spawn_error = "Missing vendor item name"
+		else
+			for i = 1, GetCollectionItemQuantity() do
+				if lower(GetCollectionItemAttribute(i,"title")) == name then
+					matches = matches + 1
+					vendor[e].definition_guid = GetCollectionItemGUID(i)
+				end
+			end
+			if matches > 1 then
+				vendor[e].spawn_error = "Ambiguous vendor collection: " .. name
+			elseif matches == 1 and (type(vendor[e].definition_guid) ~= "string" or #vendor[e].definition_guid ~= 36 or vendor[e].definition_guid == "00000000-0000-0000-0000-000000000000") then
+				vendor[e].spawn_error = "Invalid vendor collection: " .. name
+			end
+			-- Preserve the named dispensing position. Do not hide or mutate a persistent item as a template.
+			if not vendor[e].spawn_error then
+				for ee = 1, g_EntityElementMax do
+					if ee ~= e and g_Entity[ee] ~= nil and lower(GetEntityName(ee)) == name and GetEntityCollectable(ee) == 0 then
 						vendor[e].vendored_entity_no = ee
-						origin_x[e] = g_Entity[ee]['x']
-						origin_y[e] = g_Entity[ee]['y']
-						origin_z[e] = g_Entity[ee]['z']
-						CollisionOff(ee)						
-						Hide(ee)						
-						status[e] = "vendor"
+						origin_x[e], origin_y[e], origin_z[e] = g_Entity[ee].x, g_Entity[ee].y, g_Entity[ee].z
+						vendor[e].source_angles = {g_Entity[ee].anglex,g_Entity[ee].angley,g_Entity[ee].anglez}
+						vendor[e].source_guid = GetEntityGUID(ee)
 						break
 					end
 				end
+				if vendor[e].vendored_entity_no == 0 then
+					vendor[e].spawn_error = "Vendor needs a noncollectible named source: " .. name
+				elseif matches == 0 then
+					-- A same-name collectible without a committed definition must not fall back to cloning.
+					for ee = 1, g_EntityElementMax do
+						if ee ~= e and g_Entity[ee] ~= nil and lower(GetEntityName(ee)) == name and GetEntityCollectable(ee) ~= 0 then
+							vendor[e].spawn_error = "Missing vendor collection: " .. name
+							break
+						end
+					end
+				end
 			end
-		end	
+		end
+		if not vendor[e].spawn_error then
+			CollisionOff(vendor[e].vendored_entity_no)
+			Hide(vendor[e].vendored_entity_no)
+		end
+		status[e] = vendor[e].spawn_error and "spawn_failed" or "vendor"
 	end
 
 	local PlayerDist = GetPlayerDistance(e)
-	
+	if status[e] == "spawn_failed" then
+		if PlayerDist < vendor[e].prompt_range then PromptLocal(e,vendor[e].spawn_error) end
+		return
+	end
+
 	if status[e] == "vendor" then
-		if vendor[e].user_global_affected > "" then
-			if _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] ~= nil then currentvalue[e] = _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] end
-		end
+		local payment = "g_UserGlobal['"..vendor[e].user_global_affected.."']"
+		currentvalue[e] = vendor[e].vendored_entity_cost == 0 and 0 or (vendor[e].user_global_affected ~= "" and tonumber(_G[payment]) or -1)
 
 		if PlayerDist < vendor[e].prompt_range then
 			--pinpoint select object--
-			module_misclib.pinpoint(e,vendor[e].pickup_range,vendor[e].item_highlight,hl_icon[e])
+			module_misclib.pinpoint(e,vendor[e].prompt_range,vendor[e].item_highlight,hl_icon[e])
 			tEnt[e] = g_tEnt
 			--end pinpoint select object--
 		end
@@ -202,14 +238,7 @@ function vendor_main(e)
 						if dispensed[e] < vendor[e].vendored_max_quantity then						
 							PlaySound(e,0)
 							pressed[e] = 0
-							if vendor[e].user_global_affected > "" then
-								if _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] ~= nil then currentvalue[e] = _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] end
-								_G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] = currentvalue[e] - vendor[e].vendored_entity_cost
-								status[e] = "vendored"
-							end
-							if vendor[e].vendored_entity_cost == 0 then
-								status[e] = "vendored"							
-							end
+							status[e] = "vendored"
 						end
 						if dispensed[e] == vendor[e].vendored_max_quantity then
 							PlaySound(e,2)
@@ -235,14 +264,7 @@ function vendor_main(e)
 						if dispensed[e] < vendor[e].vendored_max_quantity then						
 							PlaySound(e,0)
 							pressed[e] = 0
-							if vendor[e].user_global_affected > "" then
-								if _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] ~= nil then currentvalue[e] = _G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] end
-								_G["g_UserGlobal['"..vendor[e].user_global_affected.."']"] = currentvalue[e] - vendor[e].vendored_entity_cost
-								status[e] = "vendored"
-							end
-							if vendor[e].vendored_entity_cost == 0 then
-								status[e] = "vendored"							
-							end
+							status[e] = "vendored"
 						end
 						if dispensed[e] == vendor[e].vendored_max_quantity then
 							PlaySound(e,2)
@@ -257,38 +279,63 @@ function vendor_main(e)
 			end
 		end
 	end
-	
+
 	if status[e] == "vendored" and g_Time > vdelay[e] then
 		if doonce[e] == 0 and dispensed[e] < vendor[e].vendored_max_quantity then
+			-- Revalidate funds at dispense time, not when the animation starts.
+			local cost = vendor[e].vendored_entity_cost
+			local payment = "g_UserGlobal['"..vendor[e].user_global_affected.."']"
+			local balance = vendor[e].user_global_affected ~= "" and tonumber(_G[payment]) or nil
+			if cost > 0 and (not balance or balance < cost) then
+				PromptDuration("Insufficient Funds",2000)
+				status[e] = "vendor"
+				return
+			end
+			local source = vendor[e].vendored_entity_no
+			local guid = vendor[e].definition_guid
+			if guid then
+				newEntn[e] = SpawnCollectionEntity(guid,origin_x[e],origin_y[e],origin_z[e])
+			elseif g_Entity[source] ~= nil and vendor[e].source_guid ~= nil and vendor[e].source_guid ~= "00000000-0000-0000-0000-000000000000" and GetEntityGUID(source) == vendor[e].source_guid and GetEntityCollectable(source) == 0 then
+				origin_x[e], origin_y[e], origin_z[e] = GetEntityPosAng(source)
+				vendor[e].source_angles = {g_Entity[source].anglex,g_Entity[source].angley,g_Entity[source].anglez}
+				newEntn[e] = SpawnNewEntity(source)
+			else
+				newEntn[e] = -1
+			end
+			if type(newEntn[e]) ~= "number" or newEntn[e] <= 0 then
+				vendor[e].spawn_error = "Vendor item creation failed: " .. vendor[e].vendored_entity_name
+				status[e] = "spawn_failed"
+				return
+			end
+			if cost > 0 then _G[payment] = balance - cost end
 			PlaySound(e,1)
-			local etoclone = vendor[e].vendored_entity_no
-			local x,y,z,_,_,_ = GetEntityPosAng(vendor[e].vendored_entity_no)
-			newEntn[e] = SpawnNewEntity(etoclone)			
-			Show(newEntn[e])
-			GravityOff(newEntn[e])
-			CollisionOff(newEntn[e])
-			table.insert(_G[tableName[e]],newEntn[e])
+			if not guid then
+				Show(newEntn[e])
+				GravityOff(newEntn[e])
+				CollisionOff(newEntn[e])
+				ResetPosition(newEntn[e],origin_x[e],origin_y[e],origin_z[e])
+				CollisionOn(newEntn[e])
+				GravityOn(newEntn[e])
+				vendor[e].spawn_guids[newEntn[e]] = GetEntityGUID(newEntn[e])
+				table.insert(_G[tableName[e]],newEntn[e])
+			end
+			vendor[e].last_spawn_guid = GetEntityGUID(newEntn[e])
 			g_CloneEntityNo = newEntn[e]
-			local newposx = x
-			local newposy = y
-			local newposz = z		
-			ResetPosition(newEntn[e],newposx,newposy,newposz)
-			CollisionOn(newEntn[e])
-			GravityOn(newEntn[e])			
 			cntEntn[e] = cntEntn[e] + 1
 			dispensed[e] = dispensed[e] +1
-			if vendor[e].vendored_entity_lifespan > 0 then
+			if not guid and vendor[e].vendored_entity_lifespan > 0 then
 				lifetimer[e] = g_Time + (vendor[e].vendored_entity_lifespan * 1000)*60
 				eternal[e] = 0
 			end
-			if vendor[e].vendored_entity_lifespan == 0 then eternal[e] = 1 end
+			if guid or vendor[e].vendored_entity_lifespan == 0 then eternal[e] = 1 end
 			wait[e] = g_Time + 600
 			doonce[e] = 1			
 		end	
 		if g_Time > wait[e] then
 			status[e] = "vended"
-			if vendor[e].vending_force > 0 then	
-				local paX, paY, paZ = math.rad( g_Entity[newEntn[e]]['anglex'] ), math.rad( g_Entity[newEntn[e]]['angley'] ),math.rad( g_Entity[newEntn[e]]['anglez'] )
+			if vendor[e].vending_force > 0 and g_Entity[newEntn[e]] ~= nil and vendor[e].last_spawn_guid ~= nil and vendor[e].last_spawn_guid ~= "00000000-0000-0000-0000-000000000000" and GetEntityGUID(newEntn[e]) == vendor[e].last_spawn_guid and GetEntityCollected(newEntn[e]) == 0 and GetEntityUsed(newEntn[e]) == 0 then
+				local angles = vendor[e].source_angles
+				local paX, paY, paZ = math.rad(angles[1]), math.rad(angles[2]), math.rad(angles[3])
 				local vx, vy, vz = U.Rotate3D( 0, 0, 1, paX, paY, paZ)
 				PushObject(g_Entity[newEntn[e]]['obj'],vx*vendor[e].vending_force, vy*vendor[e].vending_force, vz*vendor[e].vending_force, math.random()/100, math.random()/100, math.random()/100 )
 			end
@@ -331,19 +378,18 @@ function vendor_main(e)
 		doonce[e] = 0		
 		status[e] = "vendor"
 	end
-	
-	if dispensed[e] == vendor[e].vendored_max_quantity and eternal[e] == 0 then
+
+	if not vendor[e].definition_guid and dispensed[e] == vendor[e].vendored_max_quantity and eternal[e] == 0 then
 		if g_Time > lifetimer[e] then				
 			if cntEntn[e] > 0 then					
 				for a,b in pairs (_G[tableName[e]]) do 				
-					if g_Entity[b] ~= nil then
-						CollisionOff(e)
-						Destroy(b)
+					if g_Entity[b] ~= nil and vendor[e].spawn_guids[b] ~= nil and vendor[e].spawn_guids[b] ~= "00000000-0000-0000-0000-000000000000" and GetEntityGUID(b) == vendor[e].spawn_guids[b] and GetEntityCollectable(b) == 0 then
 						DeleteNewEntity(b)
-						_G[tableName[e]][a] = nil
 					end
+					vendor[e].spawn_guids[b] = nil
+					_G[tableName[e]][a] = nil
 				end
-			end	
+			end
 			if cntEntn[e] == 0 then
 				pressed[e] = 0
 				doonce[e] = 0

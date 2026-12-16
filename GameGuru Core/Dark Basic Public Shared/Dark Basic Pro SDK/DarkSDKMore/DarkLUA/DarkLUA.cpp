@@ -5459,7 +5459,16 @@ static int TransferPersistentResourceQuantity(lua_State* L)
  {
 	 lua = L;
 	 if (LUA_GETTOP(L) < 1) return 0;
-	 DeleteRuntimeEntityRepresentation(lua_tonumber(L, 1));
+  const int e = lua_tonumber(L, 1);
+  if (e <= 0 || e >= t.entityelement.size() || t.entityelement[e].bankindex <= 0) return 0;
+  // This is transient representation cleanup, not a persistent ownership transaction.
+  // A registered item may have been collected, transferred, dropped or retired.
+  if (g_persistentItemRegistry.Contains(t.entityelement[e].persistentGUID))
+  {
+      OutputDebugStringA("IG DELETE NEW ENTITY: rejected registered persistent identity\n");
+      return 0;
+  }
+  DeleteRuntimeEntityRepresentation(e);
 	 return 0;
  }
 

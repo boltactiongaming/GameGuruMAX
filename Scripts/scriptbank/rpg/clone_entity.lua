@@ -1,6 +1,6 @@
 -- LUA Script - precede every function and global member with lowercase name of script + '_main'
 -- Clone_Entity v22 by Necrym59 and Lee
--- DESCRIPTION: Allows cloning of a Named Entity when triggered.
+-- DESCRIPTION: Allows cloning of a noncollectible Named Entity when triggered. Use resource nodes, cloned search rewards or vendors for collectible items.
 -- DESCRIPTION: Attach to an object then logic link to a switch or zone to activate, or directly assign to a zone.
 -- DESCRIPTION: [CLONE_QUANTITY=1(1,100)]
 -- DESCRIPTION: [CLONE_RANGE=100(25,1000)]
@@ -67,9 +67,10 @@ function clone_entity_init(e)
 	clone_entity[e].formation = 1
 	clone_entity[e].number_per_row = 1
 	clone_entity[e].entity_no = 0
-	
+	clone_entity[e].spawn_guids = {}
+
 	clone_entity[e].timetonextspawn = 0
-	
+
 	lifetimer[e] = math.huge
 	respawntimer[e] = math.huge
 	respawnactive[e] = 0
@@ -101,7 +102,12 @@ function clone_entity_main(e)
 			for ee = 1, g_EntityElementMax do
 				if ee ~= nil and e~= ee and g_Entity[ee] ~= nil then
 					if lower(GetEntityName(ee)) == lower(clone_entity[e].entity_name) then
+						if GetEntityCollectable(ee) ~= 0 then
+							status[e] = "collectible_unsupported"
+							return
+						end
 						clone_entity[e].entity_no = ee
+						clone_entity[e].source_guid = GetEntityGUID(ee)
 						clhealth[e] = g_Entity[ee]['health']
 						Hide(ee)
 						SetEntityActive(clone_entity[e].entity_no,0)
@@ -113,13 +119,26 @@ function clone_entity_main(e)
 		end
 	end
 
+	if status[e] == "source_invalid" then
+		if GetPlayerDistance(e) < 100 then PromptLocal(e,"Clone source no longer valid") end
+		return
+	end
+	if status[e] == "collectible_unsupported" then
+		if GetPlayerDistance(e) < 100 then PromptLocal(e,"Use a resource node, vendor or search reward for collectibles") end
+		return
+	end
 	if g_Entity[e]['activated'] == 1 then
 		if status[e] == "clone_entity" then
 			if g_Time > clone_entity[e].timetonextspawn then
 				clone_entity[e].timetonextspawn = g_Time + 200
 				local etoclone = clone_entity[e].entity_no
+				if g_Entity[etoclone] == nil or clone_entity[e].source_guid == nil or clone_entity[e].source_guid == "00000000-0000-0000-0000-000000000000" or GetEntityGUID(etoclone) ~= clone_entity[e].source_guid or GetEntityCollectable(etoclone) ~= 0 or lower(GetEntityName(etoclone)) ~= lower(clone_entity[e].entity_name) then
+					status[e] = "source_invalid"
+					return
+				end
 				if clone_entity[e].clone_health == 2 then SetEntityHealth(etoclone,math.random(clhealth[e]/2,clhealth[e]*2)) end
 				local newEntn = SpawnNewEntity(etoclone)
+				if type(newEntn) ~= "number" or newEntn <= 0 then return end
 				GravityOff(newEntn)
 				if clone_entity[e].formation == 1 then
 					local newposx = g_Entity[etoclone]['x'] + math.random(-clone_entity[e].clone_range,clone_entity[e].clone_range)
@@ -153,6 +172,7 @@ function clone_entity_main(e)
 				CollisionOn(newEntn)
 				Show(newEntn)
 				clones[e] = clones[e] + 1
+				clone_entity[e].spawn_guids[newEntn] = GetEntityGUID(newEntn)
 				table.insert(_G[tableName[e]],newEntn)
 				if clones[e] >= clone_entity[e].clone_quantity then
 					CollisionOff(clone_entity[e].entity_no)
@@ -172,7 +192,7 @@ function clone_entity_main(e)
 
 		if status[e] == "monitor_lifespan" then
 			for _,v in pairs (_G[tableName[e]]) do
-				if g_Entity[v] ~= nil then
+				if g_Entity[v] ~= nil and clone_entity[e].spawn_guids[v] ~= nil and clone_entity[e].spawn_guids[v] ~= "00000000-0000-0000-0000-000000000000" and GetEntityGUID(v) == clone_entity[e].spawn_guids[v] and GetEntityCollectable(v) == 0 then
 					if g_Entity[v]["health"] > 0 then
 						if g_EntityExtra[v] == nil then g_EntityExtra[v] = {} end
 						g_EntityExtra[v]['clonedsincelevelstart'] = clone_entity[e].entity_no
@@ -181,7 +201,7 @@ function clone_entity_main(e)
 			end
 			clonesdead[e] = true
 			for _,v in pairs (_G[tableName[e]]) do
-				if g_Entity[v] ~= nil then
+				if g_Entity[v] ~= nil and clone_entity[e].spawn_guids[v] ~= nil and clone_entity[e].spawn_guids[v] ~= "00000000-0000-0000-0000-000000000000" and GetEntityGUID(v) == clone_entity[e].spawn_guids[v] and GetEntityCollectable(v) == 0 then
 					if g_Entity[v]["health"] > 0 then
 						clonesdead[e] = false
 						break
@@ -194,10 +214,11 @@ function clone_entity_main(e)
 			if clonesdead[e] == true then
 				if clones[e] > 0 then
 					for a,b in pairs (_G[tableName[e]]) do
-						if g_Entity[b] ~= nil then
+						if g_Entity[b] ~= nil and clone_entity[e].spawn_guids[b] ~= nil and clone_entity[e].spawn_guids[b] ~= "00000000-0000-0000-0000-000000000000" and GetEntityGUID(b) == clone_entity[e].spawn_guids[b] and GetEntityCollectable(b) == 0 then
 							DeleteNewEntity(b)
-							_G[tableName[e]][a] = nil
 						end
+						clone_entity[e].spawn_guids[b] = nil
+						_G[tableName[e]][a] = nil
 						clones[e] = 0
 					end
 				end

@@ -1616,8 +1616,10 @@ GetObjectAnimationFinished : flag = GetObjectAnimationFinished ( e, shaveendfram
 Entity Creation and Destruction
 -------------------------------
 CreateEntityIfNotPresent : CreateEntityIfNotPresent ( e ) -- ensures this entity element index is available by the level
-SpawnNewEntity : newe = SpawnNewEntity ( currente ) -- will create a new entity by copying the entity specified by currente
-DeleteNewEntity : DeleteNewEntity ( e ) -- will delete any entity specified by e newly created during the level, but no original ones
+SpawnNewEntity : newe = SpawnNewEntity ( currente ) -- generic runtime clone; returns entity index or -1. Do not use for new persistent items.
+GetCollectionItemGUID : guid = GetCollectionItemGUID ( collectionindex ) -- returns the collection definition GUID, or nil; not an instance GUID.
+SpawnCollectionEntity : newe = SpawnCollectionEntity ( guid, x, y, z ) -- creates a registered world item from committed collection defaults; returns entity index or -1.
+DeleteNewEntity : DeleteNewEntity ( e ) -- removes a transient runtime entity; authored entities and registered persistent identities are protected.
 
 Other Things
 ------------

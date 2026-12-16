@@ -4,7 +4,7 @@
 -- DESCRIPTION: [USE_RANGE=90(0,100)]
 -- DESCRIPTION: [PROMPT_TEXT$="E to Search"]
 -- DESCRIPTION: [@CONTENT=1(1=Ammo, 2=Health, 3=Unique Named Item, 4=Cloned Named Item, 5=Nothing)]
--- DESCRIPTION: [NAMED_ITEM$=""] Entity name (will be auto hidden)
+-- DESCRIPTION: [NAMED_ITEM$=""] Entity name for unique items or ordinary clones; collection title for cloned collectible rewards
 -- DESCRIPTION: [QUANTITY=1(1,50)] Health/Ammo only
 -- DESCRIPTION: [SEARCH_TIME=8(1,30)]
 -- DESCRIPTION: [SEARCH_TEXT$="Searching..."]
@@ -23,42 +23,42 @@ local U = require "scriptbank\\utillib"
 g_tEnt = {}
 
 local lower = string.lower
-local use_range			= {}
-local searchobject 		= {}
-local prompt_text 		= {}
-local content			= {}
-local named_item 		= {}
-local quantity			= {}
-local search_time 		= {}
-local search_text 		= {}
-local result_text 		= {}
-local noise_range		= {}
-local search_trigger	= {}
-local searchbar_image	= {}
-local prompt_display	= {}
-local item_highlight	= {}
-local highlight_icon	= {}
+local use_range                 = {}
+local searchobject              = {}
+local prompt_text               = {}
+local content                   = {}
+local named_item                = {}
+local quantity                  = {}
+local search_time               = {}
+local search_text               = {}
+local result_text               = {}
+local noise_range               = {}
+local search_trigger    = {}
+local searchbar_image   = {}
+local prompt_display    = {}
+local item_highlight    = {}
+local highlight_icon    = {}
 
-local searchbar		= {}
-local status		= {}
-local hl_icon		= {}
-local hl_imgwidth	= {}
-local hl_imgheight	= {}
-local stime 		= {}
-local item_entity	= {}
-local doonce		= {}
-local playonce		= {}
-local keypressed	= {}
-local tEnt 			= {}
-local selectobj 	= {}
-local resulttimer	= {}
-local itemtoclone	= {}
-local newEntn		= {}
+local searchbar         = {}
+local status            = {}
+local hl_icon           = {}
+local hl_imgwidth       = {}
+local hl_imgheight      = {}
+local stime             = {}
+local item_entity       = {}
+local doonce            = {}
+local playonce          = {}
+local keypressed        = {}
+local tEnt                      = {}
+local selectobj         = {}
+local resulttimer       = {}
+local itemtoclone       = {}
+local newEntn           = {}
 local terrainheight = {}
 local surfaceheight = {}
-local newposx		= {}
-local newposy		= {}
-local newposz		= {}
+local newposx           = {}
+local newposy           = {}
+local newposz           = {}
 
 function search_object_properties(e, use_range, prompt_text, content, named_item, quantity, search_time, search_text, result_text, noise_range, search_trigger, searchbar_image, prompt_display, item_highlight, highlight_icon_imagefile)
 	searchobject[e].prompt_text = prompt_text
@@ -125,17 +125,57 @@ function search_object_main(e)
 			SetSpriteOffset(hl_icon[e],hl_imgwidth[e]/2.0, hl_imgheight[e]/2.0)
 			SetSpritePosition(hl_icon[e],500,500)
 		end		
-	
-		if searchobject[e].content == 3 or searchobject[e].content == 4 and searchobject[e].named_item ~= "" then
+
+		-- Unique rewards reveal an authored instance; cloned rewards create a new one.
+		if searchobject[e].content == 3 and searchobject[e].named_item ~= "" then
 			item_entity[e] = nil
 			for a = 1, g_EntityElementMax do
-				if a ~= nil and g_Entity[a] ~= nil then
-					if lower(GetEntityName(a)) == searchobject[e].named_item then
-						item_entity[e] = a
-						CollisionOff(a)
-						Hide(a)
-						itemtoclone[e] = a
-						break
+				if a ~= e and g_Entity[a] ~= nil and lower(GetEntityName(a)) == searchobject[e].named_item then
+					item_entity[e] = a
+					CollisionOff(a)
+					Hide(a)
+					break
+				end
+			end
+		elseif searchobject[e].content == 4 then
+			local name = searchobject[e].named_item
+			local matches = 0
+			if name == "" then
+				searchobject[e].spawn_error = "Missing reward name"
+			elseif type(GetCollectionItemQuantity) ~= "function" or type(GetCollectionItemAttribute) ~= "function" or type(GetCollectionItemGUID) ~= "function" or type(SpawnCollectionEntity) ~= "function" then
+				searchobject[e].spawn_error = "Collection spawn API unavailable"
+			else
+				for i = 1, GetCollectionItemQuantity() do
+					if lower(GetCollectionItemAttribute(i,"title")) == name then
+						matches = matches + 1
+						searchobject[e].definition_guid = GetCollectionItemGUID(i)
+					end
+				end
+				if matches > 1 then
+					searchobject[e].spawn_error = "Ambiguous collection title: " .. name
+				elseif matches == 1 then
+					local guid = searchobject[e].definition_guid
+					if type(guid) ~= "string" or #guid ~= 36 or guid == "00000000-0000-0000-0000-000000000000" then
+						searchobject[e].spawn_error = "Invalid collection definition: " .. name
+					end
+				else
+					-- Only noncollectible named objects may use the legacy clone path.
+					for a = 1, g_EntityElementMax do
+						if a ~= e and g_Entity[a] ~= nil and lower(GetEntityName(a)) == name then
+							if GetEntityCollectable(a) ~= 0 then
+								searchobject[e].spawn_error = "Collectible requires a collection definition: " .. name
+								break
+							elseif itemtoclone[e] == nil then
+								itemtoclone[e] = a
+							end
+						end
+					end
+					if not itemtoclone[e] and not searchobject[e].spawn_error then
+						searchobject[e].spawn_error = "Missing reward: " .. name
+					end
+					if itemtoclone[e] and not searchobject[e].spawn_error then
+						CollisionOff(itemtoclone[e])
+						Hide(itemtoclone[e])
 					end
 				end
 			end
@@ -143,7 +183,7 @@ function search_object_main(e)
 		stime[e] = searchobject[e].search_time * 5
 		status[e] = "sealed"
 	end
-	
+
 	local PlayerDist = GetPlayerDistance(e)
 	if PlayerDist < searchobject[e].use_range and status[e] == "sealed" then
 		--pinpoint select object--
@@ -187,7 +227,7 @@ function search_object_main(e)
 		end
 		----------------------------------------------------------------------------------------------------------------------------------------------------
 		if status[e] == "opened" then  --Opened
-			if searchobject[e].content == 1 then	--Ammo
+			if searchobject[e].content == 1 then    --Ammo
 				if searchobject[e].prompt_display == 1 then TextCenterOnX(50,55,1,searchobject[e].result_text.. " " ..searchobject[e].quantity..  " Ammo") end
 				if searchobject[e].prompt_display == 2 then PromptDuration(searchobject[e].result_text.. " " ..searchobject[e].quantity..  " Ammo",2000) end				
 				if doonce[e] == 0 then
@@ -204,8 +244,8 @@ function search_object_main(e)
 				status[e] = "searched"
 			end
 
-			if searchobject[e].content == 2 then	--Health
-				if searchobject[e].prompt_display == 1 then	TextCenterOnX(50,55,1,searchobject[e].result_text.. " " ..searchobject[e].quantity..  " Health") end
+			if searchobject[e].content == 2 then    --Health
+				if searchobject[e].prompt_display == 1 then     TextCenterOnX(50,55,1,searchobject[e].result_text.. " " ..searchobject[e].quantity..  " Health") end
 				if searchobject[e].prompt_display == 2 then PromptDuration(searchobject[e].result_text.. " " ..searchobject[e].quantity..  " Health",2000) end
 				if doonce[e] == 0 then
 					StopSound(e,0)
@@ -238,29 +278,41 @@ function search_object_main(e)
 				end
 				status[e] = "searched"
 			end
-			
+
 			if searchobject[e].content == 4 then -- Cloned Named Item
 				if doonce[e] == 0 then
 					StopSound(e, 0)
-					PlaySound(e, 1)
-					if itemtoclone[e] ~= nil then
-						local ox,oy,oz = U.Rotate3D( 0, 0, 50, math.rad( g_PlayerAngX ), math.rad( g_PlayerAngY ), math.rad( g_PlayerAngZ ) )
+					local guid = searchobject[e].definition_guid
+					local source = itemtoclone[e]
+					if not searchobject[e].spawn_error then
+						local ox,oy,oz = U.Rotate3D(0,0,50,math.rad(g_PlayerAngX),math.rad(g_PlayerAngY),math.rad(g_PlayerAngZ))
 						newposx[e], newposy[e], newposz[e] = g_PlayerPosX + ox, g_PlayerPosY + oy, g_PlayerPosZ + oz
 						terrainheight[e] = GetTerrainHeight(newposx[e],newposz[e])
 						surfaceheight[e] = GetSurfaceHeight(newposx[e],newposy[e],newposz[e])
-						if surfaceheight[e] > terrainheight[e] then
-							newposy[e] = surfaceheight[e] + math.random(5,10)
-						else
-							newposy[e] = terrainheight[e] + math.random(5,10)
+						newposy[e] = math.max(terrainheight[e],surfaceheight[e]) + math.random(5,10)
+						if guid then
+							newEntn[e] = SpawnCollectionEntity(guid,newposx[e],newposy[e],newposz[e])
+						elseif source and g_Entity[source] ~= nil and GetEntityCollectable(source) == 0 and lower(GetEntityName(source)) == searchobject[e].named_item then
+							newEntn[e] = SpawnNewEntity(source)
 						end
-						newEntn[e] = SpawnNewEntity(itemtoclone[e])
-						ResetPosition(newEntn[e],newposx[e],newposy[e],newposz[e])
-						Show(newEntn[e])
-						CollisionOn(newEntn[e])
-						GravityOn(newEntn[e])						
-						if searchobject[e].prompt_display == 1 then PromptLocal(e,searchobject[e].result_text.. " " ..searchobject[e].quantity.. " "..searchobject[e].named_item) end							
-						if searchobject[e].prompt_display == 2 then PromptDuration(searchobject[e].result_text.. " " ..searchobject[e].quantity.. " "..searchobject[e].named_item,2000) end
+						if type(newEntn[e]) ~= "number" or newEntn[e] <= 0 then
+							searchobject[e].spawn_error = "Reward creation failed: " .. searchobject[e].named_item
+						elseif not guid then
+							ResetPosition(newEntn[e],newposx[e],newposy[e],newposz[e])
+							Show(newEntn[e])
+							CollisionOn(newEntn[e])
+							GravityOn(newEntn[e])
+						end
 					end
+					if searchobject[e].spawn_error then
+						PromptDuration(searchobject[e].spawn_error,5000)
+						status[e] = "spawn_failed"
+						return
+					end
+					PlaySound(e,1)
+					-- Named rewards create one instance; quantity applies only to ammo/health.
+					if searchobject[e].prompt_display == 1 then PromptLocal(e,searchobject[e].result_text.. " "..searchobject[e].named_item) end
+					if searchobject[e].prompt_display == 2 then PromptDuration(searchobject[e].result_text.. " "..searchobject[e].named_item,2000) end
 					doonce[e] = 1
 				end
 				status[e] = "searched"
