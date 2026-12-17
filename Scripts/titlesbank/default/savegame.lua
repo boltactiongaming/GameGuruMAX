@@ -22,8 +22,27 @@ g_sprCursorPtrClick = 0
 
 g_strSlotNames = {}
 g_iGameNameNumber = 0
+local saveRejected = false
+
+local function saveSelectedSlot(slot)
+ -- The serialized header uses the game number; roll it back on rejection.
+ local previousNumber = g_iGameNameNumber
+ g_iGameNameNumber = (previousNumber or 0) + 1
+ local name = g_iGameNameNumber .. ": " .. os.date()
+ local data = require "titlesbank\\gamedata"
+ data.mode(0) -- numbered menu saves must not use a legacy level-cache mode
+ if data.save(slot,name) ~= 1 then
+  g_iGameNameNumber = previousNumber
+  saveRejected = true
+  return false
+ end
+ g_strSlotNames[slot] = name
+ saveRejected = false
+ return true
+end
 
 function savegame_init()
+ saveRejected = false
  -- determine style folder we are in
  file = io.open("titlesbank\\style.txt", "r")
  if file ~= nil then
@@ -123,17 +142,11 @@ function savegame_main()
  end
  if g_sprCursorPtrClick == 1 then
   if iHighlightButton>=SAVEGAME_SLOT_FIRST and iHighlightButton<=SAVEGAME_SLOT_LAST then
-   -- manage game number and name
-   g_iGameNameNumber = g_iGameNameNumber + 1
-   strNewSlotName = g_iGameNameNumber .. ": " .. os.date()
-   g_strSlotNames[iHighlightButton] = strNewSlotName
-   -- save slot file
-   gamedata = require "titlesbank\\gamedata"
-   gamedata.save(iHighlightButton,strNewSlotName)
-   -- back to game
-   ResetFade()
-   TriggerFadeIn()
-   ResumeGame()
+   if saveSelectedSlot(iHighlightButton) then
+    ResetFade()
+    TriggerFadeIn()
+    ResumeGame()
+   end
   end
   if iHighlightButton==SAVEGAME_BACK then
    SwitchPageBack()
@@ -150,21 +163,18 @@ function savegame_main()
    iHighlightButton = DisplayScreen("savegame.lua")  -- display storyboard screen.
    if iHighlightButton ~= nil then
     if iHighlightButton>=SAVEGAME_SLOT_FIRST and iHighlightButton<=SAVEGAME_SLOT_LAST then
-     -- manage game number and name
-     g_iGameNameNumber = g_iGameNameNumber + 1
-     strNewSlotName = g_iGameNameNumber .. ": " .. os.date()
-     g_strSlotNames[iHighlightButton] = strNewSlotName
-     -- save slot file
-     gamedata = require "titlesbank\\gamedata"
-     gamedata.save(iHighlightButton,strNewSlotName)
-     -- back to game
-     ResetFade()
-     TriggerFadeIn()
-     ResumeGame()
+     if saveSelectedSlot(iHighlightButton) then
+      ResetFade()
+      TriggerFadeIn()
+      ResumeGame()
+     end
     end
    end
  end
 
+ if saveRejected then
+  TextCenterOnX ( 50, 95, 3, "SAVE FAILED - choose another slot or check the log" )
+ end
  -- cursor
  PasteSprite ( g_sprCursor )
 end

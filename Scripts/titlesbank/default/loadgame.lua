@@ -78,6 +78,18 @@ function loadgame_init()
  fillgameslots.fill()
 end
 
+local function requestSlotLoad(slot)
+ if type(PersistentSlotEnabled) == "function" and PersistentSlotEnabled() == 1 then
+  -- Clear any previous legacy hint. GlobalLoop performs native preflight
+  -- after resuming/starting gameplay; only it may select the saved target.
+  RestoreGameFromSlot(0)
+  RestoreGameFromSlot(slot)
+ else
+  RestoreGameFromSlot(slot)
+  LevelFilenameToLoad(g_strLevelFilenames[slot])
+ end
+end
+
 function loadgame_main()
 
  cursorControl = require "titlesbank\\cursorcontrol"
@@ -116,9 +128,7 @@ function loadgame_main()
   if iHighlightButton>=LOADGAME_SLOT_FIRST and iHighlightButton<=LOADGAME_SLOT_LAST then
    if g_strSlotNames[iHighlightButton] ~= "EMPTY PROGRESS SLOT" then
     -- load slot file
-    RestoreGameFromSlot(iHighlightButton)
-	-- advance warning of level file in case load from MAIN MENU (before level loading step)
-	LevelFilenameToLoad(g_strLevelFilenames[iHighlightButton])
+    requestSlotLoad(iHighlightButton)
     -- back to game
 	StopGlobalSound ( 1 )
 	ResetFade()
@@ -145,9 +155,7 @@ function loadgame_main()
     if iHighlightButton>=LOADGAME_SLOT_FIRST and iHighlightButton<=LOADGAME_SLOT_LAST then
      if g_strSlotNames[iHighlightButton] ~= "EMPTY PROGRESS SLOT" then
       -- load slot file
-      RestoreGameFromSlot(iHighlightButton)
-	  -- advance warning of level file in case load from MAIN MENU (before level loading step)
-	  LevelFilenameToLoad(g_strLevelFilenames[iHighlightButton])
+      requestSlotLoad(iHighlightButton)
       -- back to game
 	  ResetFade()
 	  TriggerFadeIn()
