@@ -63,13 +63,13 @@ local nodeclearance	= {}
 local originalscale	= {}
 local wait			= {}
 
--- Temporary integration diagnostics: one message per resolution/spawn, not per frame.
-local function resource_node_diagnostic(message, visible)
-	message = "RESOURCE NODE F3.3: " .. message
+-- Report resource-node failures once; nearby players also receive the local error prompt.
+local function resource_node_failure(message)
+	message = "Resource node: " .. message
 	if type(PersistentCraftDiagnostic) == "function" then
 		pcall(PersistentCraftDiagnostic,message)
 	end
-	if visible and type(PromptDuration) == "function" then PromptDuration(message,5000) end
+	if type(PromptDuration) == "function" then PromptDuration(message,5000) end
 end
 
 -- GetObjectScales returns object-space factors; ScaleObject uses percentage
@@ -199,7 +199,7 @@ function resource_node_main(e)
 			end
 		end
 		if resnode[e].spawn_error then
-			resource_node_diagnostic("node="..e.." "..resnode[e].spawn_error,true)
+			resource_node_failure("node="..e.." "..resnode[e].spawn_error)
 			status[e] = "spawn_failed"
 			spawning[e] = 0
 			return
@@ -227,7 +227,6 @@ function resource_node_main(e)
 		if sx and sy and sz and sx > 0 and sy > 0 and sz > 0 then
 			originalscale[e] = {sx,sy,sz}
 		end
-		resource_node_diagnostic("node="..e.." name="..name.." path="..(resnode[e].definition_guid and "collection" or "generic").." definition="..tostring(resnode[e].definition_guid).." source="..resnode[e].resource_entity_no,false)
 		status[e] = "start"
 	end
 	
@@ -366,9 +365,9 @@ function resource_node_main(e)
 					newEntn[e] = -1
 				end
 			end
-			resource_node_diagnostic(string.format("node=%d path=%s result=%s def=%s previous_yield=%d/%d",e,guid and "collection" or "generic",tostring(newEntn[e]),tostring(guid),created[e],resnode[e].node_resource_quantity),true)
 			if type(newEntn[e]) ~= "number" or newEntn[e] <= 0 then
 				resnode[e].spawn_error = "Resource creation failed: " .. resnode[e].resource_entity_name
+				resource_node_failure("node="..e.." "..resnode[e].spawn_error)
 				status[e] = "spawn_failed"
 				spawning[e] = 0
 				return
