@@ -1626,7 +1626,7 @@ bool mapfile_begin_duplicate_identity(void)
             return false;
         for (int e = 1; e <= g.entityelementlist; ++e)
         {
-            const auto& entity = t.entityelement[e];
+            auto& entity = t.entityelement[e];
             if (entity.bankindex <= 0) continue;
             // Systemwide Lua markers are saved separately, not as map placements.
             if (entity.bankindex > g.entidmaster) return false;
