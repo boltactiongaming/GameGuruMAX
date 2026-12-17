@@ -9,6 +9,7 @@
 
 //Persistent GUID
 #include "PersistentGUID.h"
+#include <unordered_set>
 
 #include "GGTerrain\GGTerrainFile.h"
 #include "GGTerrain\GGTerrain.h"
@@ -1602,6 +1603,55 @@ void mapfile_loadlevelguid(void)
 {
     // Runtime never fabricates a durable identity for an unsaved or damaged level.
     ResolveLoadedLevelIdentity(false);
+}
+
+// Only an explicitly confirmed Storyboard duplicate receives new identities.
+// Stage all allocations before changing the live map or its undo history.
+bool mapfile_begin_duplicate_identity(void)
+{
+    if (IsPersistentGUIDEmpty(g_currentLevelGUID) || g.entityelementlist < 0 ||
+        (g.entityelementlist > 0 && static_cast<size_t>(g.entityelementlist) >= t.entityelement.size()))
+        return false;
+
+    GUID level = {};
+    std::vector<std::pair<int, GUID>> staged;
+    try
+    {
+        std::unordered_set<GUID, PersistentGUIDHash, PersistentGUIDEqual> used;
+        used.insert(g_currentLevelGUID);
+        for (int e = 1; e <= g.entityelementlist; ++e)
+            if (t.entityelement[e].bankindex > 0)
+                used.insert(t.entityelement[e].persistentGUID);
+        if (!GeneratePersistentGUID(level) || IsPersistentGUIDEmpty(level) || !used.insert(level).second)
+            return false;
+        for (int e = 1; e <= g.entityelementlist; ++e)
+        {
+            const auto& entity = t.entityelement[e];
+            if (entity.bankindex <= 0) continue;
+            // Systemwide Lua markers are saved separately, not as map placements.
+            if (entity.bankindex > g.entidmaster) return false;
+            if (*Storyboard.gamename && t.entityprofile[entity.bankindex].ismarker == 12 &&
+                entity.eleprof.aimain_s.Len() > 0 && entity.eleprof.systemwide_lua)
+                continue;
+            GUID fresh = {};
+            if (!GeneratePersistentGUID(fresh) || IsPersistentGUIDEmpty(fresh) || !used.insert(fresh).second)
+                return false;
+            staged.emplace_back(e, fresh);
+        }
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    // A deletion snapshot or extracted cursor may contain a source-map GUID.
+    editor_discard_entity_identity();
+    undosys_clearall();
+    g_levelIdentityHeaderBlocked = true; // source scratch header cannot authorize packaging
+    g_currentLevelGUID = level;
+    for (const auto& row : staged)
+        t.entityelement[row.first].persistentGUID = row.second;
+    return true;
 }
 
 void mapfile_newmap ( void )

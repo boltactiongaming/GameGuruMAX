@@ -9,6 +9,7 @@
 extern GUID g_currentLevelGUID;
 
 void mapfile_loadlevelguid(void);
+bool mapfile_begin_duplicate_identity(void);
 
 void mapfile_emptyebesfromtestmapfolder ( bool bIgnoreValidTextureFiles );
 void mapfile_emptyterrainfilesfromtestmapfolder(void);

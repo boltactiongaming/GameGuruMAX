@@ -13349,9 +13349,23 @@ void mapeditorexecutable_loop(void)
 						t.editorfreeflight.c.angx_f = 70.0f;
 						t.editorfreeflight.c.angy_f = -70.0f;
 					}
+					const bool duplicateSave = iLaunchAfterSyncAction == 12;
 					gridedit_save_map();
-					g.projectmodified = 0; gridedit_changemodifiedflag();
-					g.projectmodifiedstatic = 0;
+					if (duplicateSave) iLaunchAfterSyncAction = 0;
+					if (duplicateSave && !FileExist(g.projectfilename_s.Get()))
+					{
+						// Keep the independently identified copy in the editor for retry.
+						g.projectmodified = 1; gridedit_changemodifiedflag();
+						strcpy(cTriggerMessage, "Duplicate was not saved. Retry Save Level; original map retained.");
+						bTriggerMessage = true;
+						iMessageTimer = 0;
+						OutputDebugStringA("IG LEVEL GUID: duplicate save did not create destination FPM\n");
+					}
+					else
+					{
+						g.projectmodified = 0; gridedit_changemodifiedflag();
+						g.projectmodifiedstatic = 0;
+					}
 
 					bKeepWindowsResponding = false;
 					io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
@@ -24181,7 +24195,8 @@ void gridedit_save_map ( void )
 	if ( t.entityorsegmententrieschanged == 1 ) 
 	{
 		// 111115 - and if not exiting GG
-		if ( g.savenoreloadflag == 0 )
+		if ( g.savenoreloadflag == 0 &&
+			 (iLaunchAfterSyncAction != 12 || FileExist(g.projectfilename_s.Get())) )
 		{
 			gridedit_load_map ( );
 		}

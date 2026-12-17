@@ -18,6 +18,7 @@
 #include "ShlObj.h"
 #include "Nlohmann JSON/json.hpp"
 #include "M-RPG.h"
+#include "PersistentGUID.h"
 #include "M-Workshop.h"
 
 // for improved performance debug view
@@ -38768,21 +38769,47 @@ void process_storeboard(bool bInitOnly)
 				{
 					if (strlen(DuplicateLevelName) > 0)
 					{
-						char tmp[MAX_PATH];
-						strcpy(tmp, g.mysystem.mapbankAbs_s.Get());
-						//Relative.
-						char *find = (char *)pestrcasestr(tmp, "mapbank\\");
-						if (find && find != &tmp[0]) strcpy(&tmp[0], find);
-						strcat(tmp, DuplicateLevelName);
-
-						t.returnstring_s = tmp;
-
-						if (cstr(Lower(Right(t.returnstring_s.Get(), 4))) != ".fpm")  t.returnstring_s = t.returnstring_s + ".fpm";
-						g.projectfilename_s = t.returnstring_s;
-
-						bool oksave = true;
-						if (FileExist(g.projectfilename_s.Get())) {
-							oksave = overWriteFileBox(g.projectfilename_s.Get());
+						// Do not change the active path until the source, destination and identities are ready.
+						cstr duplicatePath = g.mysystem.mapbankAbs_s;
+						char* relative = (char*)pestrcasestr(duplicatePath.Get(), "mapbank\\");
+						if (relative) duplicatePath = cstr(relative);
+						duplicatePath = duplicatePath + DuplicateLevelName;
+						if (cstr(Lower(Right(duplicatePath.Get(), 4))) != ".fpm") duplicatePath = duplicatePath + ".fpm";
+						int iNextLevel = 0, levelname = -1, iFirstNodeFree = -1;
+						FindFreeLevelNode(iNextLevel, levelname, iFirstNodeFree);
+						bool destinationUsed = false;
+						for (int n = 0; n < STORYBOARD_MAXNODES; ++n)
+							if (Storyboard.Nodes[n].used && stricmp(Storyboard.Nodes[n].level_name, duplicatePath.Get()) == 0)
+								destinationUsed = true;
+						bool oksave = false;
+						if (iLaunchAfterSync != 0 || iSkibFramesBeforeLaunch != 0 || t.tloadsuccessfully != 1 ||
+							stricmp(Storyboard.Nodes[iDuplicateNode].level_name, g.projectfilename_s.Get()) != 0)
+							strcpy(DuplicateLevelError, "Error: Source level must finish loading before duplication.");
+						else if (iFirstNodeFree < 0)
+							strcpy(DuplicateLevelError, "Error: Maximum storyboard nodes reached.");
+						else if (strpbrk(DuplicateLevelName, "\\/:*?\"<>|") || duplicatePath.Len() >= MAX_PATH ||
+							duplicatePath.Len() >= sizeof(Storyboard.Nodes[0].level_name) || t.goverridefpmdestination_s != "")
+							strcpy(DuplicateLevelError, "Error: Enter a valid new level name.");
+						else
+						{
+							char resolved[MAX_PATH];
+							strcpy_s(resolved, MAX_PATH, duplicatePath.Get());
+							GG_GetRealPath(resolved, 1);
+							const DWORD attributes = GetFileAttributesA(resolved);
+							const DWORD pathError = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+							if (destinationUsed || FileExist(duplicatePath.Get()) || attributes != INVALID_FILE_ATTRIBUTES)
+								strcpy(DuplicateLevelError, "Error: Choose a new level name; duplication cannot overwrite an existing map.");
+							else if (pathError != ERROR_FILE_NOT_FOUND)
+								strcpy(DuplicateLevelError, "Error: Cannot verify the duplicate destination.");
+							else if (!mapfile_begin_duplicate_identity())
+								strcpy(DuplicateLevelError, "Error: Could not allocate independent level identities.");
+							else
+							{
+								g.projectfilename_s = duplicatePath;
+								OutputDebugStringA((std::string("IG LEVEL GUID: duplicate prepared guid=") +
+									PersistentGUIDToString(g_currentLevelGUID) + " map=" + duplicatePath.Get() + "\n").c_str());
+								oksave = true;
+							}
 						}
 						if (oksave)
 						{
@@ -38807,10 +38834,6 @@ void process_storeboard(bool bInitOnly)
 								else
 									strcpy(pref.last_open_files[firstempty], g.projectfilename_s.Get());
 							}
-
-							//PE: Find next level from nodes.
-							int iNextLevel = 0, levelname = -1, iFirstNodeFree = -1;
-							FindFreeLevelNode(iNextLevel, levelname, iFirstNodeFree);
 
 							if (iFirstNodeFree >= 0)
 							{
@@ -38858,6 +38881,7 @@ void process_storeboard(bool bInitOnly)
 
 
 								iLaunchAfterSync = 503; //Do the actualy save here.
+								iLaunchAfterSyncAction = 12; // Storyboard duplicate save
 								iSkibFramesBeforeLaunch = 3;
 								strcpy(cTriggerMessage, "Saving Level ...");
 								bTriggerMessage = true;
