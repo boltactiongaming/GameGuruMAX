@@ -1608,7 +1608,7 @@ static std::vector<unsigned char> ReadCollectionStageBytes(const char* path)
 
 // Read-only project audit. Use the committed TSV and ELE, not unsaved editor
 // rows or level-local bank indices. A name association is not spawn validation.
-static void AuditLegacyCollection(const std::string& owner)
+static void AuditLegacyCollection(const std::string& owner, bool previewRepairs = false)
 {
     const auto log = [](const std::string& line) {
         OutputDebugStringA(("IG COLLECTION AUDIT: " + line + "\n").c_str());
@@ -1637,8 +1637,10 @@ static void AuditLegacyCollection(const std::string& owner)
             return index;
         };
         const int tc = column("title"), pc = column("profile"), gc = column(RPG_DEFINITION_GUID_COLUMN);
+        const int sc = column("style");
+        if (previewRepairs && sc < 0) throw std::runtime_error("missing TSV style column");
         if (tc < 0 || pc < 0) throw std::runtime_error("missing TSV title or profile column");
-        struct Definition { std::string title, profile, guid; bool validGUID = false; };
+        struct Definition { std::string title, profile, guid, style; bool validGUID = false; };
         std::vector<Definition> definitions;
         auto ciLess = [](const std::string& a, const std::string& b) { return stricmp(a.c_str(), b.c_str()) < 0; };
         std::map<std::string, size_t, decltype(ciLess)> titleCounts(ciLess), guidCounts(ciLess);
@@ -1650,6 +1652,7 @@ static void AuditLegacyCollection(const std::string& owner)
                 throw std::runtime_error("invalid TSV row width or count");
             Definition d;
             d.title = fields[tc]; d.profile = fields[pc];
+            if (sc >= 0) d.style = fields[sc];
             if (gc >= 0) d.guid = fields[gc];
             GUID guid{};
             d.validGUID = PersistentGUIDFromString(d.guid, guid) && !IsPersistentGUIDEmpty(guid);
@@ -1659,7 +1662,119 @@ static void AuditLegacyCollection(const std::string& owner)
         }
         if (ferror(file.get())) throw std::runtime_error("TSV read failed");
         file.reset();
-        const auto records = DecodeShadowELE342(ReadCollectionStageBytes(owner.c_str()));
+        const auto diskBytes = ReadCollectionStageBytes(owner.c_str());
+        const auto records = DecodeShadowELE342(diskBytes);
+        // Preview only the active editor map. Hidden off-level collection
+        // proxies are not evidence of authored settings. No entity or file writes.
+        std::map<std::string, size_t> previewCounts;
+        auto preview = [&](const Definition& d, const std::string& status, size_t recordCount, size_t recordIndex) {
+            if (!previewRepairs || (status != "MISSING" && status != "UNSUPPORTED_DEFAULTS")) return;
+            std::string outcome, detail;
+            auto report = [&]() {
+                ++previewCounts[outcome];
+                log("REPAIR_PREVIEW " + outcome + " guid=" + d.guid + " title=" + d.title +
+                    " reason=" + status + detail);
+            };
+            if (g_shadowReading || g_shadowLegacyBootstrap || Storyboard.project_readonly != 0 ||
+                stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0) {
+                outcome = "BASELINE_UNAVAILABLE"; report(); return;
+            }
+            collectionItemType* item = nullptr;
+            size_t liveTitles = 0, liveGUIDs = 0;
+            for (auto& live : g_collectionList) {
+                if (live.collectionFields.empty()) continue;
+                if (stricmp(live.collectionFields[0].Get(), d.title.c_str()) == 0) ++liveTitles;
+                if (PersistentGUIDToString(live.definitionGUID) == d.guid) { ++liveGUIDs; item = &live; }
+            }
+            if (liveTitles != 1 || liveGUIDs != 1 || !item || item->collectionFields.size() <= 8 ||
+                stricmp(item->collectionFields[0].Get(), d.title.c_str()) != 0 ||
+                stricmp(item->collectionFields[1].Get(), d.profile.c_str()) != 0 ||
+                stricmp(item->collectionFields[8].Get(), d.style.c_str()) != 0) {
+                outcome = "LIVE_METADATA_DIFFERS"; report(); return;
+            }
+            const auto cached = g_shadowTemplates.find(d.guid);
+            if (recordCount == 1) {
+                const auto& rec = records[recordIndex];
+                if (cached == g_shadowTemplates.end() ||
+                    cached->second.serializedRecord.size() != rec.end - rec.begin ||
+                    memcmp(cached->second.serializedRecord.data(), diskBytes.data() + rec.begin, rec.end - rec.begin) != 0 ||
+                    stricmp(cached->second.assetPath.c_str(), d.profile.c_str()) != 0) {
+                    outcome = "UNTRUSTED_COMMITTED_RECORD"; report(); return;
+                }
+            } else if (cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty()) {
+                outcome = "BASELINE_CHANGED"; report(); return;
+            }
+            const bool weapon = strnicmp(d.style.c_str(), "weapon=", 7) == 0;
+            if (weapon) {
+                size_t sameWeapon = 0;
+                for (const auto& other : definitions)
+                    if (stricmp(other.style.c_str(), d.style.c_str()) == 0) ++sameWeapon;
+                size_t liveWeapon = 0;
+                for (auto& other : g_collectionList)
+                    if (other.collectionFields.size() > 8 && stricmp(other.collectionFields[8].Get(), d.style.c_str()) == 0) ++liveWeapon;
+                if (sameWeapon != 1 || liveWeapon != 1 || d.style.size() <= 7) {
+                    outcome = "AMBIGUOUS_WEAPON_IDENTITY"; report(); return;
+                }
+            }
+            std::vector<int> candidates, relocatedWeapons;
+            for (int e = 1; e <= g.entityelementlist && e < t.entityelement.size(); ++e) {
+                auto& source = t.entityelement[e];
+                const int bank = source.bankindex;
+                if (!source.maintype || bank <= 0 || bank > g.entidmaster ||
+                    bank >= t.entitybank_s.size() || bank >= t.entityprofile.size() ||
+                    source.iWasSpawnedInGame > 0 || source.iIsSmarkobjectDummyObj || source.specialentityloadflag ||
+                    (source.x == -99999 && source.y == -99999 && source.z == -99999)) continue;
+                const bool samePath = stricmp(t.entitybank_s[bank].Get(), d.profile.c_str()) == 0;
+                if (weapon) {
+                    if (stricmp(t.entityprofile[bank].isweapon_s.Get(), d.style.c_str() + 7) != 0) continue;
+                    if (samePath) candidates.push_back(e);
+                    else relocatedWeapons.push_back(e);
+                } else if (samePath && stricmp(source.eleprof.name_s.Get(), d.title.c_str()) == 0) {
+                    candidates.push_back(e);
+                }
+            }
+            // A relocated weapon is evidence for a possible explicit profile migration,
+            // not a valid source for the currently committed path. Never write here.
+            const bool relocated = weapon && candidates.empty() && !relocatedWeapons.empty();
+            if (relocated) candidates.swap(relocatedWeapons);
+            detail = " candidates=" + std::to_string(candidates.size());
+            if (candidates.size() != 1) {
+                outcome = candidates.empty() ? "NO_PLACED_SOURCE" : "MULTIPLE_PLACED_SOURCES";
+                report(); return;
+            }
+            const int e = candidates.front();
+            auto& source = t.entityelement[e];
+            const auto& asset = t.entityprofile[source.bankindex];
+            auto& p = source.eleprof;
+            const int collectible = weapon ? 1 : p.iscollectable;
+            detail += " entity=" + std::to_string(e) + " source_guid=" + PersistentGUIDToString(source.persistentGUID) +
+                " source_title=" + p.name_s.Get() + " collectable=" + std::to_string(collectible) +
+                " quantity=" + std::to_string(p.quantity) + " global=" + std::to_string(p.isProjectGlobal) +
+                " behavior=" + p.aimain_s.Get() +
+                " source_asset=" + t.entitybank_s[source.bankindex].Get();
+            if (IsPersistentGUIDEmpty(source.persistentGUID) || source.staticflag ||
+                asset.ismarker || asset.isebe || asset.groupreference > 0 || asset.ischildofgroup || asset.ischaracter ||
+                !std::isfinite(source.x) || !std::isfinite(source.y) || !std::isfinite(source.z) ||
+                !std::isfinite(source.scalex) || !std::isfinite(source.scaley) || !std::isfinite(source.scalez) ||
+                source.scalex <= -100 || source.scaley <= -100 || source.scalez <= -100 || p.systemwide_lua ||
+                (collectible != 1 && collectible != 2) || (collectible == 2 && (p.quantity == 0 || p.quantity < -1)) ||
+                (weapon && !relocated && !WeaponTemplateSourceMatches(*item, source)) || (!weapon && ShadowDefinition(source) != item)) {
+                outcome = "UNSUPPORTED_PLACED_SOURCE"; report(); return;
+            }
+            size_t identities = 0;
+            for (int i = 1; i <= g.entityelementlist && i < t.entityelement.size(); ++i)
+                if (t.entityelement[i].maintype && IsEqualGUID(t.entityelement[i].persistentGUID, source.persistentGUID)) ++identities;
+            if (identities != 1) { outcome = "AMBIGUOUS_SOURCE_GUID"; report(); return; }
+            // A matching gun identifier can prove the weapon association even
+            // when the authored name differs. Future staging must normalize the
+            // detached snapshot's title, never rename the actual entity.
+            if (weapon && stricmp(p.name_s.Get(), d.title.c_str()) != 0) detail += " normalize_snapshot_title=1";
+            if (relocated) {
+                outcome = "RELOCATED_WEAPON_SOURCE";
+                detail += " saved_asset=" + d.profile + " explicit_profile_migration_required=1";
+            } else outcome = recordCount ? "PROPOSE_REPLACE" : "PROPOSE_APPEND";
+            report();
+        };
         std::map<std::string, std::vector<size_t>, decltype(ciLess)> byTitle(ciLess);
         for (size_t i = 0; i < records.size(); ++i) byTitle[records[i].name_s].push_back(i);
         std::vector<bool> associated(records.size(), false);
@@ -1694,6 +1809,7 @@ static void AuditLegacyCollection(const std::string& owner)
             ++counts[status];
             log(status + " guid=" + d.guid + " title=" + d.title + " asset=" + d.profile +
                 " titles=" + std::to_string(titleCounts[d.title]) + " records=" + std::to_string(n) + detail);
+            preview(d, status, n, n == 1 ? it->second.front() : 0);
         }
         size_t unassociated = 0;
         for (size_t i = 0; i < records.size(); ++i)
@@ -1705,6 +1821,11 @@ static void AuditLegacyCollection(const std::string& owner)
         std::string summary = "END definitions=" + std::to_string(definitions.size()) +
             " physical_records=" + std::to_string(records.size()) + " unassociated_records=" + std::to_string(unassociated);
         for (const auto& c : counts) summary += " " + c.first + "=" + std::to_string(c.second);
+        if (previewRepairs) {
+            std::string result = "REPAIR_PREVIEW END scope=current_editor_map no_writes=1";
+            for (const auto& count : previewCounts) result += " " + count.first + "=" + std::to_string(count.second);
+            log(result);
+        }
         log(summary);
     }
     catch (const std::exception& e) { log(std::string("FAILED: ") + e.what()); }
@@ -2202,6 +2323,8 @@ void rpg_draw_custom_collection_defaults(int row, int e)
     // Temporary entry point for the read-only audit; the project-level repair UI follows.
     if (ImGui::StyleButton("Audit project collection")) AuditLegacyCollection(owner);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inspect committed collection files. Results are written to DebugView; no files are changed.");
+    if (ImGui::StyleButton("Preview repairs from current map")) AuditLegacyCollection(owner, true);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find unique placed sources for missing or unsupported defaults. No files or objects are changed. See DebugView.");
     if (ImGui::Checkbox("Use custom collection defaults", &armed)) result = 0;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this object's current settings as the collection defaults. Other placed objects are not changed.");
     if (armed)
