@@ -540,8 +540,9 @@ static collectionItemType* ShadowDiskDefinition(const ShadowDiskRecord& record)
 // record. Never use iEntityElementE, a placed object, or a saved bank number.
 bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& result)
 {
-    auto reject = [](const char* why) -> bool {
-        OutputDebugStringA((std::string("IG COLLECTION SPAWN: rejected: ") + why + "\n").c_str());
+    auto reject = [&definition](const char* why) -> bool {
+        OutputDebugStringA((std::string("IG COLLECTION SPAWN: rejected: ") + why +
+            " | definition=" + PersistentGUIDToString(definition) + "\n").c_str());
         return false;
     };
     try
@@ -595,7 +596,17 @@ bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& resu
             !std::isfinite(result.scalex) || !std::isfinite(result.scaley) || !std::isfinite(result.scalez) ||
             result.scalex <= -100 || result.scaley <= -100 || result.scalez <= -100 ||
             (p.iscollectable == 2 && (p.quantity == 0 || p.quantity < -1)))
+        {
+            OutputDebugStringA((std::string("D5 COLLECTION DEFAULTS: title=") + committed.title +
+                " definition=" + key + " asset=" + committed.assetPath +
+                " collectable=" + std::to_string(p.iscollectable) +
+                " systemwide_lua=" + std::to_string(p.systemwide_lua) +
+                " staticflag=" + std::to_string(result.staticflag) +
+                " scale=" + std::to_string(result.scalex) + "," +
+                std::to_string(result.scaley) + "," + std::to_string(result.scalez) +
+                " quantity=" + std::to_string(p.quantity) + "\n").c_str());
             return reject("unsupported physical collection defaults");
+        }
         // Older physical collection records legitimately store -1 (unset).
         // A newly minted stack needs a positive starting quantity.
         if (p.iscollectable == 2 && p.quantity == -1) p.quantity = 1;
@@ -1595,6 +1606,111 @@ static std::vector<unsigned char> ReadCollectionStageBytes(const char* path)
     return bytes;
 }
 
+// Read-only project audit. Use the committed TSV and ELE, not unsaved editor
+// rows or level-local bank indices. A name association is not spawn validation.
+static void AuditLegacyCollection(const std::string& owner)
+{
+    const auto log = [](const std::string& line) {
+        OutputDebugStringA(("IG COLLECTION AUDIT: " + line + "\n").c_str());
+    };
+    try
+    {
+        log("BEGIN owner=" + owner);
+        const std::string tsv = owner.substr(0, owner.size() - 3) + "tsv";
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(tsv.c_str(), "rb"), &fclose);
+        if (!file || fseek(file.get(), 0, SEEK_END) != 0)
+            throw std::runtime_error("cannot read committed TSV");
+        const long length = ftell(file.get());
+        if (length <= 0 || length > 64L * 1024 * 1024 || fseek(file.get(), 0, SEEK_SET) != 0)
+            throw std::runtime_error("invalid TSV length");
+        std::string line;
+        if (!ReadItemTSVLine(file.get(), line)) throw std::runtime_error("missing TSV header");
+        auto labels = SplitItemTSVLine(line);
+        if (!labels.empty() && labels[0].compare(0, 3, "\xEF\xBB\xBF") == 0) labels[0].erase(0, 3);
+        auto column = [&](const char* name) -> int {
+            int index = -1;
+            for (size_t i = 0; i < labels.size(); ++i)
+                if (stricmp(labels[i].c_str(), name) == 0) {
+                    if (index >= 0) throw std::runtime_error("duplicate TSV column");
+                    index = static_cast<int>(i);
+                }
+            return index;
+        };
+        const int tc = column("title"), pc = column("profile"), gc = column(RPG_DEFINITION_GUID_COLUMN);
+        if (tc < 0 || pc < 0) throw std::runtime_error("missing TSV title or profile column");
+        struct Definition { std::string title, profile, guid; bool validGUID = false; };
+        std::vector<Definition> definitions;
+        auto ciLess = [](const std::string& a, const std::string& b) { return stricmp(a.c_str(), b.c_str()) < 0; };
+        std::map<std::string, size_t, decltype(ciLess)> titleCounts(ciLess), guidCounts(ciLess);
+        while (ReadItemTSVLine(file.get(), line))
+        {
+            if (line.empty()) continue;
+            auto fields = SplitItemTSVLine(line);
+            if (fields.size() != labels.size() || definitions.size() >= 100000)
+                throw std::runtime_error("invalid TSV row width or count");
+            Definition d;
+            d.title = fields[tc]; d.profile = fields[pc];
+            if (gc >= 0) d.guid = fields[gc];
+            GUID guid{};
+            d.validGUID = PersistentGUIDFromString(d.guid, guid) && !IsPersistentGUIDEmpty(guid);
+            if (d.validGUID) { d.guid = PersistentGUIDToString(guid); ++guidCounts[d.guid]; }
+            ++titleCounts[d.title];
+            definitions.push_back(std::move(d));
+        }
+        if (ferror(file.get())) throw std::runtime_error("TSV read failed");
+        file.reset();
+        const auto records = DecodeShadowELE342(ReadCollectionStageBytes(owner.c_str()));
+        std::map<std::string, std::vector<size_t>, decltype(ciLess)> byTitle(ciLess);
+        for (size_t i = 0; i < records.size(); ++i) byTitle[records[i].name_s].push_back(i);
+        std::vector<bool> associated(records.size(), false);
+        std::map<std::string, size_t> counts;
+        for (const auto& d : definitions)
+        {
+            const auto it = byTitle.find(d.title);
+            const size_t n = it == byTitle.end() ? 0 : it->second.size();
+            const bool physical = !d.profile.empty() && stricmp(d.profile.c_str(), "none") != 0 &&
+                stricmp(d.profile.c_str(), "default") != 0;
+            std::string status, detail;
+            if (d.title.empty() || !d.validGUID || guidCounts[d.guid] != 1) status = "INVALID_IDENTITY";
+            else if (!physical) status = "NO_EXPLICIT_PHYSICAL_PROFILE";
+            else if (titleCounts[d.title] != 1 || n > 1) status = "AMBIGUOUS";
+            else if (!n) status = "MISSING";
+            else
+            {
+                const size_t i = it->second.front();
+                const auto& r = records[i];
+                if (r.maintype <= 0 || r.bankindex <= 0) status = "UNSUPPORTED_RECORD";
+                else
+                {
+                    associated[i] = true;
+                    status = (r.iscollectable != 1 && r.iscollectable != 2) ||
+                        (r.iscollectable == 2 && (r.quantity == 0 || r.quantity < -1)) ?
+                        "UNSUPPORTED_DEFAULTS" : "ASSOCIATED_NEEDS_RUNTIME_VALIDATION";
+                }
+                detail = " record=" + std::to_string(i + 1) + " collectable=" + std::to_string(r.iscollectable) +
+                    " quantity=" + std::to_string(r.quantity) + " global=" + std::to_string(r.isProjectGlobal) +
+                    " behavior=" + r.aimain_s;
+            }
+            ++counts[status];
+            log(status + " guid=" + d.guid + " title=" + d.title + " asset=" + d.profile +
+                " titles=" + std::to_string(titleCounts[d.title]) + " records=" + std::to_string(n) + detail);
+        }
+        size_t unassociated = 0;
+        for (size_t i = 0; i < records.size(); ++i)
+            if (!associated[i]) {
+                ++unassociated;
+                log("UNASSOCIATED_RECORD index=" + std::to_string(i + 1) + " title=" + records[i].name_s +
+                    " collectable=" + std::to_string(records[i].iscollectable) + " behavior=" + records[i].aimain_s);
+            }
+        std::string summary = "END definitions=" + std::to_string(definitions.size()) +
+            " physical_records=" + std::to_string(records.size()) + " unassociated_records=" + std::to_string(unassociated);
+        for (const auto& c : counts) summary += " " + c.first + "=" + std::to_string(c.second);
+        log(summary);
+    }
+    catch (const std::exception& e) { log(std::string("FAILED: ") + e.what()); }
+    catch (...) { log("FAILED: unexpected audit exception"); }
+}
+
 // The existing checked writer encodes the selected/new/legacy rows. Merge
 // those complete v342 records with committed bytes and validate the final file
 // BEFORE the existing paired publisher touches either destination.
@@ -1716,6 +1832,145 @@ static bool PublishCollectionFiles(const char* tsvPath, const char* tsvStage,
     return true;
 }
 
+// Repair one already-published definition without rewriting the rest of a legacy
+// collection. Keep every unrelated v342 record, including unresolved records,
+// byte-for-byte. The TSV is read-only in this operation.
+static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, int e)
+{
+    auto& item = g_collectionList[row];
+    if (item.collectionFields.size() < 2) return CollectionSaveError("invalid selected definition");
+    const char* title = item.collectionFields[0].Get();
+    if (e <= 0 || e > g.entityelementlist || e >= t.entityelement.size())
+        return CollectionSaveError("invalid selected entity", title);
+    auto& source = t.entityelement[e];
+    if (ShadowDefinition(source) != &item || IsPersistentGUIDEmpty(source.persistentGUID) || source.staticflag)
+        return CollectionSaveError("selected entity does not uniquely match definition", title);
+    const int bank = source.bankindex;
+    const auto& asset = t.entityprofile[bank];
+    if (asset.ismarker || asset.isebe || asset.groupreference > 0 || asset.ischildofgroup || asset.ischaracter)
+        return CollectionSaveError("unsupported selected asset", title);
+    const bool weapon = item.collectionFields.size() > 8 &&
+        strnicmp(item.collectionFields[8].Get(), "weapon=", 7) == 0;
+    if (weapon && !WeaponTemplateSourceMatches(item, source))
+        return CollectionSaveError("selected weapon does not match definition", title);
+    const std::string key = PersistentGUIDToString(item.definitionGUID);
+    const std::string tsv = owner.substr(0, owner.size() - 3) + "tsv";
+    // Check the actual published metadata, not an unsaved editor row or an
+    // implicit title-only reassignment. Do not publish metadata changes here.
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(tsv.c_str(), "rb"), &fclose);
+    std::string line;
+    if (!file || !ReadItemTSVLine(file.get(), line))
+        return CollectionSaveError("cannot read committed TSV", title);
+    auto labels = SplitItemTSVLine(line);
+    if (!labels.empty() && labels[0].compare(0, 3, "\xEF\xBB\xBF") == 0) labels[0].erase(0, 3);
+    auto column = [&](const char* name) -> int {
+        int found = -1;
+        for (size_t i = 0; i < labels.size(); ++i)
+            if (stricmp(labels[i].c_str(), name) == 0) {
+                if (found >= 0) return -1;
+                found = static_cast<int>(i);
+            }
+        return found;
+    };
+    int tc = column("title"), pc = column("profile"), gc = column(RPG_DEFINITION_GUID_COLUMN);
+    if (tc < 0 || pc < 0 || gc < 0) return CollectionSaveError("invalid committed TSV header", title);
+    size_t titles = 0, guids = 0, matches = 0;
+    while (ReadItemTSVLine(file.get(), line)) {
+        if (line.empty()) continue;
+        auto fields = SplitItemTSVLine(line);
+        if (tc >= fields.size() || pc >= fields.size() || gc >= fields.size())
+            return CollectionSaveError("incomplete committed TSV row", title);
+        const bool sameTitle = stricmp(fields[tc].c_str(), title) == 0;
+        const bool sameGUID = stricmp(fields[gc].c_str(), key.c_str()) == 0;
+        if (sameTitle) ++titles;
+        if (sameGUID) ++guids;
+        if (sameTitle && sameGUID && stricmp(fields[pc].c_str(), item.collectionFields[1].Get()) == 0) ++matches;
+    }
+    if (ferror(file.get()) || titles != 1 || guids != 1 || matches != 1)
+        return CollectionSaveError("selected definition is not uniquely committed in TSV", title);
+    file.reset();
+
+    const auto original = ReadCollectionStageBytes(owner.c_str());
+    const auto decoded = DecodeShadowELE342(original);
+    size_t matchingRecords = 0;
+    for (const auto& rec : decoded)
+        if (stricmp(rec.name_s.c_str(), title) == 0) ++matchingRecords;
+    if (matchingRecords > 1)
+        return CollectionSaveError("ambiguous legacy records require explicit migration", title);
+    const auto cached = g_shadowTemplates.find(key);
+    if (matchingRecords == 1 && (cached == g_shadowTemplates.end() || cached->second.serializedRecord.empty()))
+        return CollectionSaveError("existing physical record has no trusted association", title);
+    if (!matchingRecords && cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty())
+        return CollectionSaveError("committed physical record changed on disk; reload project", title);
+
+    std::vector<entitytype> records(1);
+    records.push_back(source);
+    auto& copy = records.back();
+    if (weapon) copy.eleprof.iscollectable = 1;
+    const int selectedCollectable = copy.eleprof.iscollectable;
+    ShadowStripReferences(copy.eleprof);
+    copy.creationOfGroupID = 0;
+    std::vector<std::vector<unsigned char>> retained;
+    retained.reserve(decoded.size()); // plan pointers remain stable
+    std::vector<CollectionELEWriteRow> plan;
+    plan.reserve(decoded.size() + 1);
+    auto addRepair = [&]() {
+        CollectionELEWriteRow entry;
+        entry.key = key; entry.title = title;
+        entry.physical = true; entry.explicitUpdate = true;
+        plan.push_back(std::move(entry));
+    };
+    for (const auto& rec : decoded) {
+        if (stricmp(rec.name_s.c_str(), title) == 0) {
+            if (cached->second.serializedRecord.size() != rec.end - rec.begin ||
+                memcmp(cached->second.serializedRecord.data(), original.data() + rec.begin, rec.end - rec.begin) != 0)
+                return CollectionSaveError("committed physical record changed on disk; reload project", title);
+            addRepair();
+        } else {
+            retained.emplace_back(original.begin() + rec.begin, original.begin() + rec.end);
+            CollectionELEWriteRow entry;
+            entry.title = rec.name_s; entry.preserved = &retained.back();
+            plan.push_back(std::move(entry)); // deliberately opaque, never bind by guessing
+        }
+    }
+    if (!matchingRecords) addRepair();
+    const std::string stage = owner + ".ig-repair-stage";
+    const std::string rollback = owner + ".ig-rollback";
+    if (stage.size() >= MAX_PATH || rollback.size() >= MAX_PATH ||
+        GetFileAttributesA(stage.c_str()) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND ||
+        GetFileAttributesA(rollback.c_str()) != INVALID_FILE_ATTRIBUTES || GetLastError() != ERROR_FILE_NOT_FOUND)
+        return CollectionSaveError("repair staging or rollback path already exists or cannot be checked", title);
+    struct StageCleanup { const std::string& path; ~StageCleanup() { DeleteFileA(path.c_str()); } } cleanup{stage};
+    ShadowTemplateMap prepared;
+    if (!AssembleCollectionELE(stage.c_str(), records, plan, prepared) || prepared.size() != 1 || !prepared.count(key))
+        return CollectionSaveError("single-definition assembly failed", title);
+    auto& next = prepared.find(key)->second;
+    entitytype verified;
+    if (!entity_decode_committed_collection_record(next.serializedRecord, bank, verified))
+        return CollectionSaveError("repaired record cannot be decoded", title);
+    auto& p = verified.eleprof;
+    if (p.iscollectable != selectedCollectable || p.iscollectable != next.audit.iscollectable ||
+        p.quantity != next.audit.quantity || p.isProjectGlobal != next.audit.isProjectGlobal ||
+        p.physics != next.audit.physics || p.strength != next.audit.strength ||
+        stricmp(p.name_s.Get(), title) != 0 || (p.iscollectable != 1 && p.iscollectable != 2) ||
+        p.systemwide_lua || verified.staticflag || !std::isfinite(verified.scalex) ||
+        !std::isfinite(verified.scaley) || !std::isfinite(verified.scalez) ||
+        verified.scalex <= -100 || verified.scaley <= -100 || verified.scalez <= -100 ||
+        (p.iscollectable == 2 && (p.quantity == 0 || p.quantity < -1)))
+        return CollectionSaveError("selected physical defaults are unsupported", title);
+    if (ReadCollectionStageBytes(owner.c_str()) != original)
+        return CollectionSaveError("collection changed during repair; reload project", title);
+    // Allocate the cache slot before publication; remove it if replacement fails.
+    auto inserted = g_shadowTemplates.emplace(key, ShadowCollectionTemplate{});
+    if (!MoveFileExA(stage.c_str(), owner.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (inserted.second) g_shadowTemplates.erase(inserted.first);
+        return CollectionSaveError("single-definition ELE replacement failed", title);
+    }
+    std::swap(inserted.first->second, next);
+    OutputDebugStringA("IG COLLECTION DEFAULTS: isolated explicit update committed; unrelated records and TSV retained\n");
+    return true;
+}
+
 static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
     int updateRow = -1, int updateEntity = 0)
 {
@@ -1746,6 +2001,10 @@ static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
     if (updateRow >= 0 && (!bIncludeELEFile || !activeOwner || g_shadowReading ||
         Storyboard.project_readonly != 0 || updateRow >= g_collectionList.size()))
         return CollectionSaveError("custom defaults require the active writable project");
+    // Existing v342 definitions can be repaired without a whole-collection save.
+    // Missing/older ELE files retain the existing bootstrap path.
+    if (updateRow >= 0 && !g_shadowLegacyBootstrap && !g_shadowProjectFile.empty())
+        return RepairCollectionDefaultsInPlace(owner, updateRow, updateEntity);
     // Preflight before opening or replacing either destination file.
     std::vector<entitytype> records;
     std::vector<CollectionELEWriteRow> plan;
@@ -1940,6 +2199,9 @@ void rpg_draw_custom_collection_defaults(int row, int e)
             ImGui::TextWrapped("Warning: Saved physical collection defaults are missing. If this object has the intended settings, use the custom defaults action below to repair them.");
         }
     }
+    // Temporary entry point for the read-only audit; the project-level repair UI follows.
+    if (ImGui::StyleButton("Audit project collection")) AuditLegacyCollection(owner);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inspect committed collection files. Results are written to DebugView; no files are changed.");
     if (ImGui::Checkbox("Use custom collection defaults", &armed)) result = 0;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this object's current settings as the collection defaults. Other placed objects are not changed.");
     if (armed)
