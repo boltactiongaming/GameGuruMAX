@@ -1608,10 +1608,22 @@ static std::vector<unsigned char> ReadCollectionStageBytes(const char* path)
 
 // Read-only project audit. Use the committed TSV and ELE, not unsaved editor
 // rows or level-local bank indices. A name association is not spawn validation.
+struct LegacyRepairCandidate
+{
+    int row = -1, entity = 0;
+    size_t recordIndex = 0; // original count is the append sentinel
+    size_t profileOffset = 0;
+    std::string key, title, oldProfile, newProfile, sourceGUID;
+    bool relocated = false;
+};
+
 static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs = false,
-    int relocationRow = -1, int relocationEntity = 0)
+    int relocationRow = -1, int relocationEntity = 0,
+    std::vector<LegacyRepairCandidate>* bulk = nullptr)
 {
     bool eligibleRelocation = false;
+    std::vector<LegacyRepairCandidate> discovered;
+    if (bulk) bulk->clear();
     const auto log = [](const std::string& line) {
         OutputDebugStringA(("IG COLLECTION AUDIT: " + line + "\n").c_str());
     };
@@ -1642,18 +1654,23 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
         const int sc = column("style");
         if (previewRepairs && sc < 0) throw std::runtime_error("missing TSV style column");
         if (tc < 0 || pc < 0) throw std::runtime_error("missing TSV title or profile column");
-        struct Definition { std::string title, profile, guid, style; bool validGUID = false; };
+        struct Definition { std::string title, profile, guid, style; size_t profileOffset = 0; bool validGUID = false; };
         std::vector<Definition> definitions;
         auto ciLess = [](const std::string& a, const std::string& b) { return stricmp(a.c_str(), b.c_str()) < 0; };
         std::map<std::string, size_t, decltype(ciLess)> titleCounts(ciLess), guidCounts(ciLess);
-        while (ReadItemTSVLine(file.get(), line))
+        for (;;)
         {
+            const long rowStart = ftell(file.get());
+            if (rowStart < 0) throw std::runtime_error("cannot locate committed TSV row");
+            if (!ReadItemTSVLine(file.get(), line)) break;
             if (line.empty()) continue;
             auto fields = SplitItemTSVLine(line);
             if (fields.size() != labels.size() || definitions.size() >= 100000)
                 throw std::runtime_error("invalid TSV row width or count");
             Definition d;
             d.title = fields[tc]; d.profile = fields[pc];
+            d.profileOffset = static_cast<size_t>(rowStart);
+            for (int i = 0; i < pc; ++i) d.profileOffset += fields[i].size() + 1;
             if (sc >= 0) d.style = fields[sc];
             if (gc >= 0) d.guid = fields[gc];
             GUID guid{};
@@ -1739,6 +1756,11 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
             // not a valid source for the currently committed path. Never write here.
             const bool relocated = weapon && candidates.empty() && !relocatedWeapons.empty();
             if (relocated) candidates.swap(relocatedWeapons);
+            else if (!relocatedWeapons.empty()) {
+                outcome = "MULTIPLE_PLACED_SOURCES";
+                detail = " candidates=" + std::to_string(candidates.size() + relocatedWeapons.size());
+                report(); return;
+            }
             detail = " candidates=" + std::to_string(candidates.size());
             if (candidates.size() != 1) {
                 outcome = candidates.empty() ? "NO_PLACED_SOURCE" : "MULTIPLE_PLACED_SOURCES";
@@ -1779,6 +1801,23 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
                     item == &g_collectionList[relocationRow] && e == relocationEntity)
                     eligibleRelocation = true;
             } else outcome = recordCount ? "PROPOSE_REPLACE" : "PROPOSE_APPEND";
+            // Automatic repair is stricter than the diagnostic preview: do not
+            // promote noncollectible weapons or relocate an existing record.
+            const bool batchEligible = (!relocated || (status == "MISSING" && recordCount == 0)) &&
+                (!weapon || p.iscollectable == 1) && ObjectExist(g.entitybankoffset + source.bankindex);
+            if (!batchEligible) detail += " batch_eligible=0";
+            if (bulk && batchEligible) {
+                LegacyRepairCandidate candidate;
+                candidate.row = static_cast<int>(item - g_collectionList.data());
+                candidate.entity = e;
+                candidate.recordIndex = recordCount ? recordIndex : records.size();
+                candidate.profileOffset = d.profileOffset;
+                candidate.key = d.guid; candidate.title = d.title; candidate.oldProfile = d.profile;
+                candidate.newProfile = relocated ? t.entitybank_s[source.bankindex].Get() : d.profile;
+                candidate.relocated = relocated;
+                candidate.sourceGUID = PersistentGUIDToString(source.persistentGUID);
+                discovered.push_back(std::move(candidate));
+            }
             report();
         };
         std::map<std::string, std::vector<size_t>, decltype(ciLess)> byTitle(ciLess);
@@ -1833,6 +1872,7 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
             log(result);
         }
         log(summary);
+        if (bulk) { bulk->swap(discovered); return true; }
         return eligibleRelocation;
     }
     catch (const std::exception& e) { log(std::string("FAILED: ") + e.what()); }
@@ -1958,6 +1998,25 @@ static bool PublishCollectionFiles(const char* tsvPath, const char* tsvStage,
     }
     if (hadELE && !DeleteFileA(rollback.c_str()))
         CollectionSaveError("files saved, but rollback copy remains; inspect before next save");
+    return true;
+}
+
+// Shared full-record validation for isolated and batch repairs.
+static bool ValidateRepairedCollectionRecord(ShadowCollectionTemplate& next, int bank,
+    const char* title, int selectedCollectable, entitytype& verified)
+{
+    if (!entity_decode_committed_collection_record(next.serializedRecord, bank, verified))
+        return CollectionSaveError("repaired record cannot be decoded", title);
+    auto& p = verified.eleprof;
+    if (p.iscollectable != selectedCollectable || p.iscollectable != next.audit.iscollectable ||
+        p.quantity != next.audit.quantity || p.isProjectGlobal != next.audit.isProjectGlobal ||
+        p.physics != next.audit.physics || p.strength != next.audit.strength ||
+        stricmp(p.name_s.Get(), title) != 0 || (p.iscollectable != 1 && p.iscollectable != 2) ||
+        p.systemwide_lua || verified.staticflag || !std::isfinite(verified.scalex) ||
+        !std::isfinite(verified.scaley) || !std::isfinite(verified.scalez) ||
+        verified.scalex <= -100 || verified.scaley <= -100 || verified.scalez <= -100 ||
+        (p.iscollectable == 2 && (p.quantity == 0 || p.quantity < -1)))
+        return CollectionSaveError("selected physical defaults are unsupported", title);
     return true;
 }
 
@@ -2136,18 +2195,8 @@ static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, i
         return CollectionSaveError("single-definition assembly failed", title);
     auto& next = prepared.find(key)->second;
     entitytype verified;
-    if (!entity_decode_committed_collection_record(next.serializedRecord, bank, verified))
-        return CollectionSaveError("repaired record cannot be decoded", title);
+    if (!ValidateRepairedCollectionRecord(next, bank, title, selectedCollectable, verified)) return false;
     auto& p = verified.eleprof;
-    if (p.iscollectable != selectedCollectable || p.iscollectable != next.audit.iscollectable ||
-        p.quantity != next.audit.quantity || p.isProjectGlobal != next.audit.isProjectGlobal ||
-        p.physics != next.audit.physics || p.strength != next.audit.strength ||
-        stricmp(p.name_s.Get(), title) != 0 || (p.iscollectable != 1 && p.iscollectable != 2) ||
-        p.systemwide_lua || verified.staticflag || !std::isfinite(verified.scalex) ||
-        !std::isfinite(verified.scaley) || !std::isfinite(verified.scalez) ||
-        verified.scalex <= -100 || verified.scaley <= -100 || verified.scalez <= -100 ||
-        (p.iscollectable == 2 && (p.quantity == 0 || p.quantity < -1)))
-        return CollectionSaveError("selected physical defaults are unsupported", title);
     if (ReadCollectionStageBytes(owner.c_str()) != original)
         return CollectionSaveError("collection changed during repair; reload project", title);
     if (relocateWeapon) {
@@ -2215,6 +2264,241 @@ static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, i
     }
     std::swap(inserted.first->second, next);
     OutputDebugStringA("IG COLLECTION DEFAULTS: isolated explicit update committed; unrelated records and TSV retained\n");
+    return true;
+}
+
+// Reuse the read-only discovery, checked ELE assembler and paired publisher.
+// The plan is scoped to the active map; no level loads or live entity edits.
+static bool RepairLegacyCollectionBatch(const std::string& owner)
+{
+    if (g_shadowReading || g_shadowLegacyBootstrap || Storyboard.project_readonly != 0 || owner.empty() ||
+        stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0 ||
+        stricmp(owner.c_str(), ShadowProjectFile(Storyboard.gamename).c_str()) != 0)
+        return CollectionSaveError("batch repair requires active writable project");
+    const std::string tsv = owner.substr(0, owner.size() - 3) + "tsv";
+    const auto original = ReadCollectionStageBytes(owner.c_str());
+    const auto originalTSV = ReadCollectionStageBytes(tsv.c_str());
+    const auto decoded = DecodeShadowELE342(original);
+    std::vector<LegacyRepairCandidate> candidates;
+    if (!AuditLegacyCollection(owner, true, -1, 0, &candidates) ||
+        ReadCollectionStageBytes(owner.c_str()) != original || ReadCollectionStageBytes(tsv.c_str()) != originalTSV)
+        return CollectionSaveError("batch discovery failed or baseline changed");
+    if (candidates.empty()) {
+        OutputDebugStringA("IG COLLECTION BATCH: NO_CHANGES eligible=0\n");
+        MessageBoxA(NULL, "No eligible repairs in this map. Unresolved entries were left unchanged.",
+            "Collection repair", MB_OK | MB_ICONINFORMATION);
+        return true;
+    }
+    size_t appended = 0, replaced = 0, relocated = 0;
+    std::set<int> usedSources, usedRows;
+    std::set<std::string> usedKeys;
+    // One candidate per original record; appended records are ordered by TSV.
+    std::map<size_t, size_t> replacements;
+    std::vector<size_t> appends;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
+        if (!usedSources.insert(c.entity).second || !usedRows.insert(c.row).second || !usedKeys.insert(c.key).second)
+            return CollectionSaveError("batch contains conflicting source or definition", c.title.c_str());
+        if (c.recordIndex == decoded.size()) { appends.push_back(i); ++appended; }
+        else if (c.recordIndex < decoded.size() && !c.relocated && replacements.emplace(c.recordIndex, i).second) ++replaced;
+        else return CollectionSaveError("batch contains conflicting record", c.title.c_str());
+        if (c.relocated) ++relocated;
+    }
+    const std::string prompt = "Repair " + std::to_string(candidates.size()) + " uniquely matched definitions in this map?\n\n" +
+        "Append defaults: " + std::to_string(appended) + "\nReplace defaults: " + std::to_string(replaced) +
+        "\nRelink weapon assets (included in appends): " + std::to_string(relocated) +
+        "\n\nExisting identities and unresolved records are retained. Backups will be created. See DebugView for the preview.";
+    if (MessageBoxA(NULL, prompt.c_str(), "Repair eligible collection defaults", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        OutputDebugStringA("IG COLLECTION BATCH: CANCELLED no_writes=1\n");
+        return true;
+    }
+    if (g_shadowReading || Storyboard.project_readonly != 0 ||
+        stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0 ||
+        stricmp(owner.c_str(), ShadowProjectFile(Storyboard.gamename).c_str()) != 0 ||
+        ReadCollectionStageBytes(owner.c_str()) != original || ReadCollectionStageBytes(tsv.c_str()) != originalTSV)
+        return CollectionSaveError("batch baseline changed after confirmation");
+    for (const auto& c : candidates) {
+        if (c.row < 0 || c.row >= g_collectionList.size() || c.entity <= 0 ||
+            c.entity > g.entityelementlist || c.entity >= t.entityelement.size() ||
+            PersistentGUIDToString(g_collectionList[c.row].definitionGUID) != c.key ||
+            PersistentGUIDToString(t.entityelement[c.entity].persistentGUID) != c.sourceGUID)
+            return CollectionSaveError("batch source changed after confirmation", c.title.c_str());
+    }
+    // Build detached records in the exact order consumed by the shared assembler.
+    std::vector<entitytype> records(1);
+    std::vector<CollectionELEWriteRow> plan;
+    std::vector<std::vector<unsigned char>> retained;
+    retained.reserve(decoded.size());
+    plan.reserve(decoded.size() + appended);
+    std::vector<size_t> finalIndices(candidates.size());
+    auto addRepair = [&](size_t i) {
+        const auto& c = candidates[i];
+        auto& source = t.entityelement[c.entity];
+        records.push_back(source);
+        auto& copy = records.back();
+        copy.eleprof.name_s = c.title.c_str();
+        ShadowStripReferences(copy.eleprof);
+        copy.creationOfGroupID = 0;
+        CollectionELEWriteRow row;
+        row.key = c.key; row.title = c.title; row.physical = true; row.explicitUpdate = true;
+        finalIndices[i] = plan.size();
+        plan.push_back(std::move(row));
+    };
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        const auto found = replacements.find(i);
+        if (found != replacements.end()) addRepair(found->second);
+        else {
+            const auto& rec = decoded[i];
+            retained.emplace_back(original.begin() + rec.begin, original.begin() + rec.end);
+            CollectionELEWriteRow row;
+            row.title = rec.name_s; row.preserved = &retained.back();
+            plan.push_back(std::move(row));
+        }
+    }
+    for (size_t i : appends) addRepair(i);
+    const std::string stage = owner + ".ig-repair-stage", tsvStage = tsv + ".ig-repair-stage";
+    const std::string rollback = owner + ".ig-rollback";
+    auto available = [](const std::string& path) {
+        return path.size() < MAX_PATH && GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND;
+    };
+    if (!available(stage) || !available(rollback) || (relocated && !available(tsvStage)))
+        return CollectionSaveError("batch staging or rollback path already exists or cannot be checked");
+    struct StageCleanup { const std::string& path; ~StageCleanup() { DeleteFileA(path.c_str()); } } cleanup{stage};
+    ShadowTemplateMap prepared;
+    if (!AssembleCollectionELE(stage.c_str(), records, plan, prepared) || prepared.size() != candidates.size())
+        return CollectionSaveError("batch ELE assembly failed");
+    const auto stagedELE = ReadCollectionStageBytes(stage.c_str());
+    const auto stagedRecords = DecodeShadowELE342(stagedELE);
+    if (stagedRecords.size() != decoded.size() + appended) return CollectionSaveError("batch ELE count mismatch");
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        if (replacements.count(i)) continue;
+        const auto& before = decoded[i]; const auto& after = stagedRecords[i];
+        if (before.end - before.begin != after.end - after.begin ||
+            memcmp(original.data() + before.begin, stagedELE.data() + after.begin, before.end - before.begin) != 0)
+            return CollectionSaveError("unrelated ELE record changed");
+    }
+    struct MetadataUpdate {
+        collectionItemType* live = nullptr;
+        collectionItemType* master = nullptr;
+        std::vector<cstr> liveFields, masterFields;
+        int bank = 0;
+    };
+    std::vector<MetadataUpdate> metadata;
+    metadata.reserve(relocated);
+    // Validate each full detached record using the same decoder as single repair.
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const auto& c = candidates[i];
+        auto& item = g_collectionList[c.row];
+        auto& source = t.entityelement[c.entity];
+        auto found = prepared.find(c.key);
+        if (found == prepared.end()) return CollectionSaveError("missing staged batch record", c.title.c_str());
+        auto& next = found->second;
+        const int bank = source.bankindex;
+        auto& live = source.eleprof;
+        entitytype verified;
+        if (!ValidateRepairedCollectionRecord(next, bank, c.title.c_str(), live.iscollectable, verified)) return false;
+        auto& p = verified.eleprof;
+        const auto& rec = stagedRecords[finalIndices[i]];
+        if (next.serializedRecord.size() != rec.end - rec.begin ||
+            memcmp(next.serializedRecord.data(), stagedELE.data() + rec.begin, rec.end - rec.begin) != 0 ||
+            stricmp(p.aimain_s.Get(), live.aimain_s.Get()) != 0 || p.quantity != live.quantity ||
+            p.isProjectGlobal != live.isProjectGlobal || p.physics != live.physics || p.strength != live.strength)
+            return CollectionSaveError("batch snapshot differs from authored defaults", c.title.c_str());
+        if (!c.relocated) continue;
+        if (!IsValidItemTSVField(c.newProfile) || c.newProfile.empty() ||
+            stricmp(c.newProfile.c_str(), c.oldProfile.c_str()) == 0 ||
+            stricmp(c.newProfile.c_str(), t.entitybank_s[bank].Get()) != 0)
+            return CollectionSaveError("invalid relocated profile", c.title.c_str());
+        MetadataUpdate update;
+        update.live = &item; update.bank = bank;
+        for (auto& master : g_collectionMasterList) {
+            if (!IsEqualGUID(master.definitionGUID, item.definitionGUID)) continue;
+            if (update.master || master.collectionFields.size() <= 8 ||
+                stricmp(master.collectionFields[0].Get(), c.title.c_str()) != 0 ||
+                stricmp(master.collectionFields[1].Get(), c.oldProfile.c_str()) != 0 ||
+                stricmp(master.collectionFields[8].Get(), item.collectionFields[8].Get()) != 0)
+                return CollectionSaveError("master definition differs; reload project", c.title.c_str());
+            update.master = &master;
+        }
+        if (!update.master) return CollectionSaveError("missing master definition; reload project", c.title.c_str());
+        update.liveFields = item.collectionFields; update.masterFields = update.master->collectionFields;
+        update.liveFields[1] = c.newProfile.c_str(); update.masterFields[1] = c.newProfile.c_str();
+        metadata.push_back(std::move(update));
+        next.assetPath = c.newProfile;
+        next.provenance = "explicit batch relocated weapon repair";
+    }
+    // Offsets refer to the original binary TSV. Apply in reverse row order so
+    // a longer replacement cannot shift a later edit; all other bytes survive.
+    auto revisedTSV = originalTSV;
+    size_t lastOffset = originalTSV.size();
+    for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+        const auto& c = *it;
+        if (!c.relocated) continue;
+        const size_t offset = c.profileOffset;
+        if (offset >= lastOffset || c.oldProfile.size() > lastOffset - offset ||
+            memcmp(originalTSV.data() + offset, c.oldProfile.data(), c.oldProfile.size()) != 0)
+            return CollectionSaveError("committed TSV profile offset changed", c.title.c_str());
+        lastOffset = offset;
+        revisedTSV.erase(revisedTSV.begin() + offset, revisedTSV.begin() + offset + c.oldProfile.size());
+        revisedTSV.insert(revisedTSV.begin() + offset, c.newProfile.begin(), c.newProfile.end());
+        if (revisedTSV.size() > 64u * 1024 * 1024) return CollectionSaveError("batch TSV exceeds size limit");
+    }
+    // The TSV is staged only if an asset path changes. The ordinary publisher
+    // handles paired replacement and ELE rollback, as for the single repair.
+    struct OptionalStageCleanup { const std::string& path; bool created = false;
+        ~OptionalStageCleanup() { if (created) DeleteFileA(path.c_str()); } } cleanTSV{tsvStage};
+    if (relocated) {
+        HANDLE handle = CreateFileA(tsvStage.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (handle == INVALID_HANDLE_VALUE) return CollectionSaveError("cannot create batch TSV stage");
+        cleanTSV.created = true;
+        DWORD written = 0;
+        bool ok = WriteFile(handle, revisedTSV.data(), static_cast<DWORD>(revisedTSV.size()), &written, NULL) != FALSE && written == revisedTSV.size();
+        if (ok && !FlushFileBuffers(handle)) ok = false;
+        if (!CloseHandle(handle)) ok = false;
+        if (!ok || ReadCollectionStageBytes(tsvStage.c_str()) != revisedTSV)
+            return CollectionSaveError("batch TSV staging failed");
+    }
+    if (ReadCollectionStageBytes(owner.c_str()) != original || ReadCollectionStageBytes(tsv.c_str()) != originalTSV)
+        return CollectionSaveError("collection changed during batch staging; reload project");
+    GUID backupGUID{};
+    if (!GeneratePersistentGUID(backupGUID)) return CollectionSaveError("cannot generate batch backup ID");
+    const std::string suffix = ".ig-before-batch-" + PersistentGUIDToString(backupGUID);
+    const std::string eleBackup = owner + suffix, tsvBackup = tsv + suffix;
+    if (eleBackup.size() >= MAX_PATH || tsvBackup.size() >= MAX_PATH || !CopyFileA(owner.c_str(), eleBackup.c_str(), TRUE))
+        return CollectionSaveError("cannot protect original batch ELE");
+    if (!CopyFileA(tsv.c_str(), tsvBackup.c_str(), TRUE)) {
+        DeleteFileA(eleBackup.c_str());
+        return CollectionSaveError("cannot protect original batch TSV");
+    }
+    if (ReadCollectionStageBytes(eleBackup.c_str()) != original || ReadCollectionStageBytes(tsvBackup.c_str()) != originalTSV ||
+        ReadCollectionStageBytes(owner.c_str()) != original || ReadCollectionStageBytes(tsv.c_str()) != originalTSV)
+        return CollectionSaveError("batch backups or baselines changed; inspect before retry");
+    // Preallocate cache slots; on failure remove only slots created here.
+    struct CacheSlots {
+        std::vector<ShadowTemplateMap::iterator> inserted;
+        bool committed = false;
+        ~CacheSlots() { if (!committed) for (auto slot : inserted) g_shadowTemplates.erase(slot); }
+    } slots;
+    slots.inserted.reserve(prepared.size());
+    for (const auto& row : prepared) {
+        auto result = g_shadowTemplates.emplace(row.first, ShadowCollectionTemplate{});
+        if (result.second) slots.inserted.push_back(result.first);
+    }
+    const std::string result = "IG COLLECTION BATCH: COMMITTED appended=" + std::to_string(appended) +
+        " replaced=" + std::to_string(replaced) + " relocated=" + std::to_string(relocated) +
+        " backup_suffix=" + suffix + "\n";
+    const bool published = relocated ? PublishCollectionFiles(tsv.c_str(), tsvStage.c_str(), owner.c_str(), stage.c_str()) :
+        MoveFileExA(stage.c_str(), owner.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+    if (!published) return CollectionSaveError("batch publication failed; inspect rollback and backups");
+    for (auto& update : metadata) {
+        update.live->collectionFields.swap(update.liveFields);
+        update.master->collectionFields.swap(update.masterFields);
+        update.live->iEntityID = update.bank; update.live->iEntityElementE = 0;
+    }
+    for (auto& row : prepared) std::swap(g_shadowTemplates.find(row.first)->second, row.second);
+    slots.committed = true;
+    OutputDebugStringA(result.c_str());
+    MessageBoxA(NULL, "Eligible repairs committed. Close and reopen the project before testing.", "Collection repair", MB_OK | MB_ICONINFORMATION);
     return true;
 }
 
@@ -2451,6 +2735,14 @@ void rpg_draw_custom_collection_defaults(int row, int e)
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inspect committed collection files. Results are written to DebugView; no files are changed.");
     if (ImGui::StyleButton("Preview repairs from current map")) AuditLegacyCollection(owner, true);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find unique placed sources for missing or unsupported defaults. No files or objects are changed. See DebugView.");
+    if (ImGui::StyleButton("Repair eligible defaults from current map")) {
+        bool ok = false;
+        try { ok = RepairLegacyCollectionBatch(owner); }
+        catch (...) { CollectionSaveError("batch repair exception; inspect diagnostics and backups"); }
+        if (!ok) MessageBoxA(NULL, "Batch repair failed. Check diagnostics and any backup or rollback files before retrying.",
+            "Collection repair", MB_OK | MB_ICONWARNING);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Review and repair uniquely matched placed collectibles in this map. Unresolved definitions are retained. Backups are created before publication.");
     if (ImGui::Checkbox("Use custom collection defaults", &armed)) result = 0;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this object's current settings as the collection defaults. Other placed objects are not changed.");
     if (armed)
