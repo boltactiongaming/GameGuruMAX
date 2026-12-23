@@ -1608,8 +1608,10 @@ static std::vector<unsigned char> ReadCollectionStageBytes(const char* path)
 
 // Read-only project audit. Use the committed TSV and ELE, not unsaved editor
 // rows or level-local bank indices. A name association is not spawn validation.
-static void AuditLegacyCollection(const std::string& owner, bool previewRepairs = false)
+static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs = false,
+    int relocationRow = -1, int relocationEntity = 0)
 {
+    bool eligibleRelocation = false;
     const auto log = [](const std::string& line) {
         OutputDebugStringA(("IG COLLECTION AUDIT: " + line + "\n").c_str());
     };
@@ -1772,6 +1774,10 @@ static void AuditLegacyCollection(const std::string& owner, bool previewRepairs 
             if (relocated) {
                 outcome = "RELOCATED_WEAPON_SOURCE";
                 detail += " saved_asset=" + d.profile + " explicit_profile_migration_required=1";
+                if (status == "MISSING" && recordCount == 0 && p.iscollectable == 1 &&
+                    relocationRow >= 0 && relocationRow < g_collectionList.size() &&
+                    item == &g_collectionList[relocationRow] && e == relocationEntity)
+                    eligibleRelocation = true;
             } else outcome = recordCount ? "PROPOSE_REPLACE" : "PROPOSE_APPEND";
             report();
         };
@@ -1827,9 +1833,11 @@ static void AuditLegacyCollection(const std::string& owner, bool previewRepairs 
             log(result);
         }
         log(summary);
+        return eligibleRelocation;
     }
     catch (const std::exception& e) { log(std::string("FAILED: ") + e.what()); }
     catch (...) { log("FAILED: unexpected audit exception"); }
+    return false;
 }
 
 // The existing checked writer encodes the selected/new/legacy rows. Merge
@@ -1955,29 +1963,51 @@ static bool PublishCollectionFiles(const char* tsvPath, const char* tsvStage,
 
 // Repair one already-published definition without rewriting the rest of a legacy
 // collection. Keep every unrelated v342 record, including unresolved records,
-// byte-for-byte. The TSV is read-only in this operation.
-static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, int e)
+// byte-for-byte. A confirmed missing weapon relocation additionally stages
+// exactly one TSV profile field and uses the existing paired publisher.
+static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, int e,
+    bool relocateWeapon = false)
 {
+    if (row < 0 || row >= g_collectionList.size() || g_shadowReading ||
+        Storyboard.project_readonly != 0 || g_shadowLegacyBootstrap || owner.empty() ||
+        stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0 ||
+        stricmp(owner.c_str(), ShadowProjectFile(Storyboard.gamename).c_str()) != 0)
+        return CollectionSaveError("repair requires active writable project");
     auto& item = g_collectionList[row];
     if (item.collectionFields.size() < 2) return CollectionSaveError("invalid selected definition");
     const char* title = item.collectionFields[0].Get();
     if (e <= 0 || e > g.entityelementlist || e >= t.entityelement.size())
         return CollectionSaveError("invalid selected entity", title);
     auto& source = t.entityelement[e];
-    if (ShadowDefinition(source) != &item || IsPersistentGUIDEmpty(source.persistentGUID) || source.staticflag)
+    if ((!relocateWeapon && ShadowDefinition(source) != &item) ||
+        IsPersistentGUIDEmpty(source.persistentGUID) || source.staticflag)
         return CollectionSaveError("selected entity does not uniquely match definition", title);
     const int bank = source.bankindex;
-    const auto& asset = t.entityprofile[bank];
+    if (bank <= 0 || bank > g.entidmaster || bank >= t.entitybank_s.size() || bank >= t.entityprofile.size())
+        return CollectionSaveError("selected asset is not loaded", title);
+    auto& asset = t.entityprofile[bank];
     if (asset.ismarker || asset.isebe || asset.groupreference > 0 || asset.ischildofgroup || asset.ischaracter)
         return CollectionSaveError("unsupported selected asset", title);
     const bool weapon = item.collectionFields.size() > 8 &&
         strnicmp(item.collectionFields[8].Get(), "weapon=", 7) == 0;
-    if (weapon && !WeaponTemplateSourceMatches(item, source))
+    if (weapon && !relocateWeapon && !WeaponTemplateSourceMatches(item, source))
         return CollectionSaveError("selected weapon does not match definition", title);
+    const std::string newProfile = relocateWeapon ? t.entitybank_s[bank].Get() : "";
+    const std::string oldProfile = item.collectionFields[1].Get();
     const std::string key = PersistentGUIDToString(item.definitionGUID);
     const std::string tsv = owner.substr(0, owner.size() - 3) + "tsv";
+    // Capture both baselines before re-running the read-only eligibility audit.
+    // No live field is changed until both staged files have been published.
+    const auto originalTSV = relocateWeapon ? ReadCollectionStageBytes(tsv.c_str()) : std::vector<unsigned char>{};
+    const auto original = ReadCollectionStageBytes(owner.c_str());
+    if (relocateWeapon && (!weapon || !IsValidItemTSVField(newProfile) || newProfile.empty() ||
+        stricmp(newProfile.c_str(), oldProfile.c_str()) == 0 ||
+        stricmp(asset.isweapon_s.Get(), item.collectionFields[8].Get() + 7) != 0 ||
+        !ObjectExist(g.entitybankoffset + bank) ||
+        !AuditLegacyCollection(owner, true, row, e)))
+        return CollectionSaveError("relocation requires one eligible authored weapon with missing defaults", title);
     // Check the actual published metadata, not an unsaved editor row or an
-    // implicit title-only reassignment. Do not publish metadata changes here.
+    // implicit title-only reassignment. Preserve all other TSV bytes.
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(tsv.c_str(), "rb"), &fclose);
     std::string line;
     if (!file || !ReadItemTSVLine(file.get(), line))
@@ -1994,9 +2024,14 @@ static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, i
         return found;
     };
     int tc = column("title"), pc = column("profile"), gc = column(RPG_DEFINITION_GUID_COLUMN);
-    if (tc < 0 || pc < 0 || gc < 0) return CollectionSaveError("invalid committed TSV header", title);
-    size_t titles = 0, guids = 0, matches = 0;
-    while (ReadItemTSVLine(file.get(), line)) {
+    const int sc = column("style");
+    if (tc < 0 || pc < 0 || gc < 0 || (relocateWeapon && sc < 0))
+        return CollectionSaveError("invalid committed TSV header", title);
+    size_t titles = 0, guids = 0, matches = 0, styles = 0, profileOffset = 0;
+    for (;;) {
+        const long rowStart = ftell(file.get());
+        if (rowStart < 0) return CollectionSaveError("cannot locate committed TSV row", title);
+        if (!ReadItemTSVLine(file.get(), line)) break;
         if (line.empty()) continue;
         auto fields = SplitItemTSVLine(line);
         if (tc >= fields.size() || pc >= fields.size() || gc >= fields.size())
@@ -2005,19 +2040,52 @@ static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, i
         const bool sameGUID = stricmp(fields[gc].c_str(), key.c_str()) == 0;
         if (sameTitle) ++titles;
         if (sameGUID) ++guids;
-        if (sameTitle && sameGUID && stricmp(fields[pc].c_str(), item.collectionFields[1].Get()) == 0) ++matches;
+        if (relocateWeapon && fields.size() != labels.size())
+            return CollectionSaveError("invalid committed TSV row width", title);
+        const bool sameStyle = relocateWeapon && stricmp(fields[sc].c_str(), item.collectionFields[8].Get()) == 0;
+        if (sameStyle) ++styles;
+        if (sameTitle && sameGUID && stricmp(fields[pc].c_str(), oldProfile.c_str()) == 0 &&
+            (!relocateWeapon || (sameStyle && fields[pc] == oldProfile))) {
+            ++matches;
+            profileOffset = static_cast<size_t>(rowStart);
+            for (int i = 0; i < pc; ++i) profileOffset += fields[i].size() + 1;
+        }
     }
-    if (ferror(file.get()) || titles != 1 || guids != 1 || matches != 1)
+    if (ferror(file.get()) || titles != 1 || guids != 1 || matches != 1 || (relocateWeapon && styles != 1))
         return CollectionSaveError("selected definition is not uniquely committed in TSV", title);
     file.reset();
+    std::vector<unsigned char> revisedTSV;
+    // Prepare live and master metadata copies in advance, so no allocation is
+    // required to update the in-memory profile after successful publication.
+    std::vector<cstr> liveFields, masterFields;
+    collectionItemType* master = nullptr;
+    if (relocateWeapon) {
+        if (profileOffset > originalTSV.size() || oldProfile.size() > originalTSV.size() - profileOffset ||
+            memcmp(originalTSV.data() + profileOffset, oldProfile.data(), oldProfile.size()) != 0)
+            return CollectionSaveError("committed TSV profile changed during repair", title);
+        revisedTSV = originalTSV;
+        revisedTSV.erase(revisedTSV.begin() + profileOffset, revisedTSV.begin() + profileOffset + oldProfile.size());
+        revisedTSV.insert(revisedTSV.begin() + profileOffset, newProfile.begin(), newProfile.end());
+        for (auto& candidate : g_collectionMasterList) {
+            if (!IsEqualGUID(candidate.definitionGUID, item.definitionGUID)) continue;
+            if (master || candidate.collectionFields.size() <= 8 ||
+                stricmp(candidate.collectionFields[0].Get(), title) != 0 ||
+                stricmp(candidate.collectionFields[1].Get(), oldProfile.c_str()) != 0 ||
+                stricmp(candidate.collectionFields[8].Get(), item.collectionFields[8].Get()) != 0)
+                return CollectionSaveError("master definition differs; reload project", title);
+            master = &candidate;
+        }
+        if (!master) return CollectionSaveError("missing master definition; reload project", title);
+        liveFields = item.collectionFields; masterFields = master->collectionFields;
+        liveFields[1] = newProfile.c_str(); masterFields[1] = newProfile.c_str();
+    }
 
-    const auto original = ReadCollectionStageBytes(owner.c_str());
     const auto decoded = DecodeShadowELE342(original);
     size_t matchingRecords = 0;
     for (const auto& rec : decoded)
         if (stricmp(rec.name_s.c_str(), title) == 0) ++matchingRecords;
-    if (matchingRecords > 1)
-        return CollectionSaveError("ambiguous legacy records require explicit migration", title);
+    if (matchingRecords > 1 || (relocateWeapon && matchingRecords != 0))
+        return CollectionSaveError("ambiguous or existing legacy records require explicit migration", title);
     const auto cached = g_shadowTemplates.find(key);
     if (matchingRecords == 1 && (cached == g_shadowTemplates.end() || cached->second.serializedRecord.empty()))
         return CollectionSaveError("existing physical record has no trusted association", title);
@@ -2028,6 +2096,7 @@ static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, i
     records.push_back(source);
     auto& copy = records.back();
     if (weapon) copy.eleprof.iscollectable = 1;
+    if (relocateWeapon) copy.eleprof.name_s = title;
     const int selectedCollectable = copy.eleprof.iscollectable;
     ShadowStripReferences(copy.eleprof);
     copy.creationOfGroupID = 0;
@@ -2081,6 +2150,63 @@ static bool RepairCollectionDefaultsInPlace(const std::string& owner, int row, i
         return CollectionSaveError("selected physical defaults are unsupported", title);
     if (ReadCollectionStageBytes(owner.c_str()) != original)
         return CollectionSaveError("collection changed during repair; reload project", title);
+    if (relocateWeapon) {
+        if (stricmp(p.aimain_s.Get(), source.eleprof.aimain_s.Get()) != 0 ||
+            p.quantity != source.eleprof.quantity || p.isProjectGlobal != source.eleprof.isProjectGlobal)
+            return CollectionSaveError("relocated snapshot differs from authored settings", title);
+        const auto stagedELE = ReadCollectionStageBytes(stage.c_str());
+        const auto stagedRecords = DecodeShadowELE342(stagedELE);
+        if (stagedRecords.size() != decoded.size() + 1)
+            return CollectionSaveError("relocated staging count mismatch", title);
+        for (size_t i = 0; i < decoded.size(); ++i) {
+            const auto& before = decoded[i]; const auto& after = stagedRecords[i];
+            if (before.end - before.begin != after.end - after.begin ||
+                memcmp(original.data() + before.begin, stagedELE.data() + after.begin, before.end - before.begin) != 0)
+                return CollectionSaveError("unrelated ELE record changed", title);
+        }
+        next.assetPath = newProfile;
+        next.provenance = "explicit relocated weapon repair";
+        const std::string tsvStage = tsv + ".ig-repair-stage";
+        const std::string eleBackup = owner + ".ig-before-" + key;
+        const std::string tsvBackup = tsv + ".ig-before-" + key;
+        if (tsvStage.size() >= MAX_PATH || eleBackup.size() >= MAX_PATH || tsvBackup.size() >= MAX_PATH)
+            return CollectionSaveError("migration staging or backup path too long", title);
+        HANDLE handle = CreateFileA(tsvStage.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (handle == INVALID_HANDLE_VALUE) return CollectionSaveError("cannot create migration TSV stage", title);
+        StageCleanup cleanTSV{tsvStage};
+        DWORD written = 0;
+        bool ok = WriteFile(handle, revisedTSV.data(), static_cast<DWORD>(revisedTSV.size()), &written, NULL) != FALSE &&
+            written == revisedTSV.size();
+        if (ok && !FlushFileBuffers(handle)) ok = false;
+        if (!CloseHandle(handle)) ok = false;
+        if (!ok || ReadCollectionStageBytes(tsvStage.c_str()) != revisedTSV ||
+            ReadCollectionStageBytes(tsv.c_str()) != originalTSV || ReadCollectionStageBytes(owner.c_str()) != original)
+            return CollectionSaveError("migration staging failed or collection changed on disk", title);
+        // Keep explicit pre-migration backups; never overwrite a previous one.
+        if (!CopyFileA(owner.c_str(), eleBackup.c_str(), TRUE))
+            return CollectionSaveError("cannot protect original migration ELE", title);
+        if (!CopyFileA(tsv.c_str(), tsvBackup.c_str(), TRUE)) {
+            DeleteFileA(eleBackup.c_str());
+            return CollectionSaveError("cannot protect original migration TSV", title);
+        }
+        if (ReadCollectionStageBytes(eleBackup.c_str()) != original ||
+            ReadCollectionStageBytes(tsvBackup.c_str()) != originalTSV ||
+            ReadCollectionStageBytes(owner.c_str()) != original || ReadCollectionStageBytes(tsv.c_str()) != originalTSV)
+            return CollectionSaveError("migration backups or baselines changed; inspect before retry", title);
+        // Allocate the cache slot before publication, then use the existing
+        // paired publisher with ordinary rename-failure rollback.
+        auto inserted = g_shadowTemplates.emplace(key, ShadowCollectionTemplate{});
+        if (!PublishCollectionFiles(tsv.c_str(), tsvStage.c_str(), owner.c_str(), stage.c_str())) {
+            if (inserted.second) g_shadowTemplates.erase(inserted.first);
+            return CollectionSaveError("migration publication failed; inspect rollback and backups", title);
+        }
+        item.collectionFields.swap(liveFields);
+        master->collectionFields.swap(masterFields);
+        item.iEntityID = bank; item.iEntityElementE = 0;
+        std::swap(inserted.first->second, next);
+        OutputDebugStringA("IG COLLECTION MIGRATION: relocated weapon committed; existing identity and unrelated records retained\n");
+        return true;
+    }
     // Allocate the cache slot before publication; remove it if replacement fails.
     auto inserted = g_shadowTemplates.emplace(key, ShadowCollectionTemplate{});
     if (!MoveFileExA(stage.c_str(), owner.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -2381,6 +2507,26 @@ void rpg_draw_missing_weapon_defaults(int e)
     if (cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty()) return;
     const int source = item.iEntityElementE;
     ImGui::TextWrapped("Missing saved weapon defaults: %s", item.collectionFields[0].Get());
+    if (bank < t.entitybank_s.size() && t.entityelement[e].eleprof.iscollectable == 1 &&
+        stricmp(t.entityprofile[bank].isweapon_s.Get(), weapon) == 0 &&
+        stricmp(t.entitybank_s[bank].Get(), item.collectionFields[1].Get()) != 0) {
+        ImGui::TextWrapped("Saved asset: %s", item.collectionFields[1].Get());
+        ImGui::TextWrapped("Current asset: %s", t.entitybank_s[bank].Get());
+        ImGui::PushID(key.c_str());
+        if (ImGui::StyleButton("Repair relocated weapon defaults")) {
+            if (MessageBoxA(NULL, "Verify the selected weapon, update its saved asset path and reconstruct missing defaults? The existing collection identity and other definitions will be retained. Backups will be created. Reload the project after success.",
+                "Repair relocated collection weapon", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES) {
+                bool ok = false;
+                try { ok = RepairCollectionDefaultsInPlace(owner, row, e, true); }
+                catch (...) { CollectionSaveError("relocation repair exception; inspect backups and diagnostics"); }
+                MessageBoxA(NULL, ok ? "Relocated weapon repaired. Close and reopen the project before testing." :
+                    "Relocation repair failed. Check diagnostics and any backup or rollback files before retrying.",
+                    "Collection weapon migration", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
+            }
+        }
+        ImGui::PopID();
+        return;
+    }
     if (source <= 0 || source > g.entityelementlist || source >= t.entityelement.size() ||
         !WeaponTemplateSourceMatches(item, t.entityelement[source]) ||
         ShadowDefinition(t.entityelement[source]) != &item ||
