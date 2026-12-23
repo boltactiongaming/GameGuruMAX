@@ -1461,9 +1461,9 @@ static bool CollectionSaveError(const char* reason, const char* title = nullptr)
     return false;
 }
 
-// A full save is assembled in TSV order from immutable committed records and
-// only the live records that actually need encoding. No live bank/slot is
-// required for a committed physical definition (the loader resolves by title).
+// A full save is assembled from immutable committed records and only the live
+// records that actually need encoding. Current-format saves retain disk order;
+// the bootstrap path uses TSV order (the loader resolves by title).
 struct CollectionELEWriteRow
 {
     std::string key, title;
@@ -1493,7 +1493,8 @@ static bool ValidateCommittedCollectionBindings()
 }
 
 static bool BuildCollectionELERecords(std::vector<entitytype>& records,
-    std::vector<CollectionELEWriteRow>& plan, int updateRow, int updateEntity)
+    std::vector<CollectionELEWriteRow>& plan, int updateRow, int updateEntity,
+    const std::set<std::string>* alreadyCommitted = nullptr)
 {
     records.clear();
     records.resize(1); // ELE indices are one-based; slot zero is never written.
@@ -1504,6 +1505,7 @@ static bool BuildCollectionELERecords(std::vector<entitytype>& records,
     {
         auto& item = g_collectionList[row];
         if (item.collectionFields.empty()) continue;
+        if (alreadyCommitted && alreadyCommitted->count(PersistentGUIDToString(item.definitionGUID))) continue;
         const char* title = item.collectionFields[0].Get();
         if (!*title || item.collectionFields.size() < 2)
             return CollectionSaveError("invalid title or profile field", title);
@@ -1604,6 +1606,195 @@ static std::vector<unsigned char> ReadCollectionStageBytes(const char* path)
     if (fread(bytes.data(), 1, bytes.size(), file.get()) != bytes.size() || ferror(file.get()) ||
         fgetc(file.get()) != EOF || ferror(file.get())) throw std::runtime_error("short/changed staged ELE");
     return bytes;
+}
+
+
+// Current-format normal saves retain the actual disk records, including orphaned
+// and ambiguous rows. Only uniquely associated committed definitions may retire
+// a record; new definitions cannot claim a historical title by accident.
+// No implicit repair or GUID migration is performed here.
+struct CurrentCollectionSaveBaseline
+{
+    std::vector<unsigned char> ele, tsv;
+    std::vector<std::vector<unsigned char>> retained;
+    std::set<std::string> initialDefinitions;
+    size_t unresolvedRecords = 0;
+};
+
+static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeELE,
+    CurrentCollectionSaveBaseline& baseline, std::vector<entitytype>& records,
+    std::vector<CollectionELEWriteRow>& plan)
+{
+    const std::string tsvPath = owner.substr(0, owner.size() - 3) + "tsv";
+    baseline.ele = ReadCollectionStageBytes(owner.c_str());
+    baseline.tsv = ReadCollectionStageBytes(tsvPath.c_str());
+    const auto diskRecords = DecodeShadowELE342(baseline.ele);
+    struct Definition { std::string title, profile, style; };
+    auto ciLess = [](const std::string& a, const std::string& b) { return stricmp(a.c_str(), b.c_str()) < 0; };
+    auto equal = [](const std::string& a, const std::string& b) { return stricmp(a.c_str(), b.c_str()) == 0; };
+    auto physical = [&](const std::string& profile) { return !profile.empty() && !equal(profile, "none") && !equal(profile, "default"); };
+    std::map<std::string, Definition> disk;
+    std::map<std::string, std::vector<std::string>, decltype(ciLess)> titles(ciLess);
+    std::map<std::string, size_t, decltype(ciLess)> recordCounts(ciLess);
+    for (const auto& rec : diskRecords) ++recordCounts[rec.name_s];
+
+    const std::string text(baseline.tsv.begin(), baseline.tsv.end());
+    size_t offset = 0;
+    std::vector<std::string> labels;
+    int tc = -1, pc = -1, sc = -1, gc = -1;
+    while (offset < text.size())
+    {
+        const size_t end = text.find('\n', offset);
+        std::string line = text.substr(offset, end == std::string::npos ? end : end - offset);
+        offset = end == std::string::npos ? text.size() : end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line.find('\0') != std::string::npos || line.find('\r') != std::string::npos)
+            return CollectionSaveError("invalid committed TSV line");
+        auto fields = SplitItemTSVLine(line);
+        if (labels.empty())
+        {
+            labels = std::move(fields);
+            if (labels[0].compare(0, 3, "\xEF\xBB\xBF") == 0) labels[0].erase(0, 3);
+            std::set<std::string, decltype(ciLess)> seen(ciLess);
+            for (size_t i = 0; i < labels.size(); ++i)
+            {
+                if (labels[i].empty() || !seen.insert(labels[i]).second)
+                    return CollectionSaveError("invalid committed TSV columns");
+                if (equal(labels[i], "title")) tc = static_cast<int>(i);
+                if (equal(labels[i], "profile")) pc = static_cast<int>(i);
+                if (equal(labels[i], "style")) sc = static_cast<int>(i);
+                if (equal(labels[i], RPG_DEFINITION_GUID_COLUMN)) gc = static_cast<int>(i);
+            }
+            if (tc < 0 || pc < 0 || sc < 0 || gc < 0)
+                return CollectionSaveError("current collection save requires committed identities and binding columns");
+            continue;
+        }
+        if (fields.size() != labels.size() || disk.size() >= 100000)
+            return CollectionSaveError("invalid committed TSV row width or count");
+        GUID guid{};
+        if (!PersistentGUIDFromString(fields[gc], guid) || IsPersistentGUIDEmpty(guid))
+            return CollectionSaveError("collection identity must be migrated before saving", fields[tc].c_str());
+        const std::string key = PersistentGUIDToString(guid);
+        if (!disk.emplace(key, Definition{fields[tc], fields[pc], fields[sc]}).second)
+            return CollectionSaveError("duplicate committed collection identity", fields[tc].c_str());
+        titles[fields[tc]].push_back(key);
+    }
+    if (labels.empty()) return CollectionSaveError("missing committed collection header");
+
+    // A live row may change ordinary metadata, but not its saved binding. A
+    // metadata-only weapon may acquire its first physical record through the
+    // existing validated new-template path, only if no historical record exists.
+    std::map<std::string, collectionItemType*> live;
+    std::set<std::string> alreadyCommitted;
+    std::map<std::string, size_t, decltype(ciLess)> liveTitles(ciLess);
+    for (auto& item : g_collectionList)
+    {
+        if (item.collectionFields.empty()) continue;
+        if (item.collectionFields.size() <= 8) return CollectionSaveError("incomplete collection binding");
+        const std::string key = PersistentGUIDToString(item.definitionGUID);
+        live.emplace(key, &item);
+        ++liveTitles[item.collectionFields[0].Get()];
+        if (!MetadataOnlyWeapon(item)) baseline.initialDefinitions.insert(key);
+    }
+    for (const auto& pair : live)
+    {
+        const auto& key = pair.first;
+        auto& item = *pair.second;
+        const std::string title = item.collectionFields[0].Get(), profile = item.collectionFields[1].Get(), style = item.collectionFields[8].Get();
+        const auto old = disk.find(key);
+        if (old == disk.end())
+        {
+            if (titles.count(title) || recordCounts.count(title) || liveTitles[title] != 1 ||
+                g_shadowInitialDefinitions.count(key) ||
+                (g_shadowTemplates.count(key) && !g_shadowTemplates.at(key).serializedRecord.empty()))
+                return CollectionSaveError("new definition conflicts with historical collection data", title.c_str());
+            if (!includeELE && physical(profile))
+                return CollectionSaveError("new physical definition requires a paired collection save", title.c_str());
+            continue;
+        }
+        const auto& d = old->second;
+        const bool metadataOnlyEdit = equal(d.profile, "none") && equal(profile, "none") &&
+            !recordCounts.count(d.title) && !recordCounts.count(title) && titles[d.title].size() == 1 &&
+            liveTitles[title] == 1 && (equal(title, d.title) || !titles.count(title));
+        if (metadataOnlyEdit) { alreadyCommitted.insert(key); continue; }
+        if (!equal(title, d.title) || !equal(style, d.style))
+            return CollectionSaveError("saved collection title or style changed; repair explicitly", title.c_str());
+        if (!equal(profile, d.profile))
+        {
+            const bool promotion = includeELE && equal(d.profile, "none") &&
+                strnicmp(d.style.c_str(), "weapon=", 7) == 0 && d.style.size() > 7 && physical(profile) &&
+                titles[d.title].size() == 1 && liveTitles[title] == 1 && !recordCounts.count(title);
+            if (!promotion) return CollectionSaveError("saved collection asset changed; repair explicitly", title.c_str());
+            continue;
+        }
+        alreadyCommitted.insert(key);
+    }
+
+    // Retiring an unresolved definition is an explicit maintenance operation
+    // (D6.3d), not an incidental consequence of a normal collection save.
+    for (const auto& pair : disk)
+    {
+        if (live.count(pair.first)) continue;
+        const auto& d = pair.second;
+        const auto cached = g_shadowTemplates.find(pair.first);
+        const size_t count = recordCounts.count(d.title) ? recordCounts.at(d.title) : 0;
+        const bool resolved = physical(d.profile) && titles[d.title].size() == 1 && count == 1 &&
+            cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty() &&
+            equal(d.title, cached->second.title) && equal(d.profile, cached->second.assetPath);
+        if (!resolved && (physical(d.profile) || count || titles[d.title].size() != 1 || !equal(d.profile, "none")))
+            return CollectionSaveError("unresolved collection item removal requires explicit maintenance", d.title.c_str());
+        if (!includeELE && resolved)
+            return CollectionSaveError("physical collection removal requires a paired collection save", d.title.c_str());
+    }
+
+    // Match only uniquely identified disk records to the existing authoritative
+    // cache. An unmatched record stays raw and never becomes a spawn template.
+    baseline.retained.reserve(diskRecords.size());
+    std::set<std::string> verifiedCacheKeys;
+    std::vector<CollectionELEWriteRow> preserved;
+    preserved.reserve(diskRecords.size());
+    for (const auto& rec : diskRecords)
+    {
+        CollectionELEWriteRow row;
+        row.title = rec.name_s;
+        const auto group = titles.find(rec.name_s);
+        if (group != titles.end() && group->second.size() == 1 && recordCounts.at(rec.name_s) == 1)
+        {
+            const auto& key = group->second.front();
+            const auto& d = disk.at(key);
+            const auto cached = g_shadowTemplates.find(key);
+            if (physical(d.profile) && cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty())
+            {
+                const auto& saved = cached->second;
+                if (!equal(d.title, saved.title) || !equal(d.profile, saved.assetPath) ||
+                    saved.serializedRecord.size() != rec.end - rec.begin ||
+                    memcmp(saved.serializedRecord.data(), baseline.ele.data() + rec.begin, rec.end - rec.begin) != 0)
+                    return CollectionSaveError("committed physical baseline changed; reload project", d.title.c_str());
+                verifiedCacheKeys.insert(key);
+                if (!live.count(key)) continue; // unique explicit retirement, full save only
+                row.key = key;
+                row.physical = true;
+            }
+        }
+        if (!row.physical) ++baseline.unresolvedRecords;
+        baseline.retained.emplace_back(baseline.ele.begin() + rec.begin, baseline.ele.begin() + rec.end);
+        row.preserved = &baseline.retained.back();
+        preserved.push_back(std::move(row));
+    }
+    // A previously authoritative record must not silently disappear from the
+    // on-disk baseline even if the current edit is unrelated.
+    for (const auto& cached : g_shadowTemplates)
+    {
+        if (cached.second.serializedRecord.empty()) continue;
+        if (!verifiedCacheKeys.count(cached.first))
+            return CollectionSaveError("committed physical record no longer uniquely present; reload project", cached.second.title.c_str());
+    }
+    if (!includeELE) return true;
+    if (!BuildCollectionELERecords(records, plan, -1, 0, &alreadyCommitted)) return false;
+    preserved.insert(preserved.end(), plan.begin(), plan.end());
+    plan.swap(preserved);
+    return true;
 }
 
 // Read-only project audit. Use the committed TSV and ELE, not unsaved editor
@@ -2540,7 +2731,14 @@ static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
     std::vector<entitytype> records;
     std::vector<CollectionELEWriteRow> plan;
     ShadowTemplateMap prepared;
-    if (bIncludeELEFile && !BuildCollectionELERecords(records, plan, updateRow, updateEntity)) return false;
+    CurrentCollectionSaveBaseline baseline;
+    const bool preserveCurrent = activeOwner && !g_shadowProjectFile.empty() && !g_shadowLegacyBootstrap &&
+        updateRow < 0 && !g_shadowReading;
+    if (preserveCurrent)
+    {
+        if (!PrepareCurrentCollectionSave(owner, bIncludeELEFile, baseline, records, plan)) return false;
+    }
+    else if (bIncludeELEFile && !BuildCollectionELERecords(records, plan, updateRow, updateEntity)) return false;
 
     char collectionfilename[MAX_PATH];
     int pathLength = snprintf(collectionfilename, sizeof(collectionfilename),
@@ -2590,6 +2788,20 @@ static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
             return CollectionSaveError("ELE write failed; previous files retained");
         }
     }
+    if (preserveCurrent)
+    {
+        bool unchanged = false;
+        try {
+            unchanged = ReadCollectionStageBytes(owner.c_str()) == baseline.ele &&
+                ReadCollectionStageBytes((owner.substr(0, owner.size() - 3) + "tsv").c_str()) == baseline.tsv;
+        } catch (...) { }
+        if (!unchanged)
+        {
+            DeleteFileA(tempFilename.c_str());
+            if (bIncludeELEFile) DeleteFileA(eleStage.c_str());
+            return CollectionSaveError("collection files changed during staging; reload project");
+        }
+    }
     const bool published = PublishCollectionFiles(collectionfilename, tempFilename.c_str(),
         bIncludeELEFile ? collectionELEfilename : nullptr,
         bIncludeELEFile ? eleStage.c_str() : nullptr);
@@ -2618,7 +2830,17 @@ static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
         if (g_shadowProjectFile.empty()) g_shadowProjectFile.swap(owner);
         g_shadowPending.clear(); g_shadowAmbiguous.clear();
         g_shadowLegacyBootstrap = false;
-        for (auto it = g_shadowInitialDefinitions.begin(); it != g_shadowInitialDefinitions.end(); )
+        if (preserveCurrent)
+        {
+            // Includes missing definitions that have no ELE plan row at all.
+            // Never let an unrelated successful save remove their quarantine.
+            g_shadowInitialDefinitions.swap(baseline.initialDefinitions);
+            char retainedMessage[160];
+            snprintf(retainedMessage, sizeof(retainedMessage),
+                "IG COLLECTION SAVE: legacy-safe committed unresolved_records_retained=%zu\n", baseline.unresolvedRecords);
+            OutputDebugStringA(retainedMessage);
+        }
+        else for (auto it = g_shadowInitialDefinitions.begin(); it != g_shadowInitialDefinitions.end(); )
         {
             bool present = false;
             for (const auto& row : plan) if (row.key == *it) { present = true; break; }
