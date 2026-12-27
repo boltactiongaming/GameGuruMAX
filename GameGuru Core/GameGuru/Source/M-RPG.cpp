@@ -283,6 +283,26 @@ static std::vector<ShadowDiskRecord> DecodeShadowELE342(const std::vector<unsign
     return records;
 }
 
+// Exact serialized equality only. The independent decoder establishes record
+// boundaries; no omitted fields or title-only comparisons certify equivalence.
+static bool ShadowRecordBytesEqual(const std::vector<unsigned char>& bytes,
+    const ShadowDiskRecord& a, const ShadowDiskRecord& b)
+{
+    return a.end - a.begin == b.end - b.begin &&
+        memcmp(bytes.data() + a.begin, bytes.data() + b.begin, a.end - a.begin) == 0;
+}
+
+static bool ShadowEquivalentDiskGroup(const std::vector<unsigned char>& bytes,
+    const std::vector<ShadowDiskRecord>& records, const std::vector<size_t>& indices)
+{
+    if (indices.empty()) return false;
+    const auto& first = records[indices.front()];
+    if (first.maintype <= 0 || first.bankindex <= 0 || first.name_s.empty()) return false;
+    for (size_t i : indices)
+        if (!ShadowRecordBytesEqual(bytes, first, records[i])) return false;
+    return true;
+}
+
 struct ShadowCollectionTemplate
 {
     std::string title, assetPath;
@@ -291,6 +311,9 @@ struct ShadowCollectionTemplate
     // disk observations retain original bytes instead, not invented defaults.
     std::unique_ptr<entityeleproftype> profile;
     std::vector<unsigned char> serializedRecord;
+    // Multiple exact copies may establish one unique definition's defaults,
+    // but do not establish a unique writable record. Retain every copy.
+    size_t equivalentRecordCount = 1;
     std::string provenance;
 };
 using ShadowTemplateMap = std::map<std::string, ShadowCollectionTemplate>;
@@ -629,24 +652,44 @@ static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes)
 {
     // Entire structural decode must succeed before any candidate is staged.
     auto records = DecodeShadowELE342(bytes);
-    size_t unresolved = 0;
-    for (auto& record : records)
+    size_t unresolved = 0, equivalent = 0;
+    auto ciLess = [](const std::string& a, const std::string& b) { return stricmp(a.c_str(), b.c_str()) < 0; };
+    std::map<std::string, std::vector<size_t>, decltype(ciLess)> byTitle(ciLess);
+    for (size_t i = 0; i < records.size(); ++i) byTitle[records[i].name_s].push_back(i);
+    for (const auto& group : byTitle)
     {
+        const auto& indices = group.second;
+        const auto& record = records[indices.front()];
         auto* item = ShadowDiskDefinition(record);
-        if (!item) { ++unresolved; continue; }
+        if (!item) { unresolved += indices.size(); continue; }
         std::string key = PersistentGUIDToString(item->definitionGUID);
+        if (!ShadowEquivalentDiskGroup(bytes, records, indices))
+        {
+            g_shadowAmbiguous.insert(key);
+            ShadowLog("conflicting disk candidates rejected " + key);
+            continue;
+        }
         if (!ShadowAcceptCandidate(key)) continue;
         ShadowCollectionTemplate candidate;
         candidate.title = item->collectionFields[0].Get();
         candidate.assetPath = item->collectionFields[1].Get();
         candidate.audit = record;
         candidate.serializedRecord.assign(bytes.begin() + record.begin, bytes.begin() + record.end);
-        candidate.provenance = "independent ELE v342 (TSV-title matched)";
+        candidate.equivalentRecordCount = indices.size();
+        candidate.provenance = indices.size() > 1 ? "independent ELE v342 (equivalent copies)" :
+            "independent ELE v342 (TSV-title matched)";
+        if (indices.size() > 1)
+        {
+            ++equivalent;
+            ShadowLog("equivalent saved defaults guid=" + key + " title=" + candidate.title +
+                " records=" + std::to_string(indices.size()));
+        }
         g_shadowPending.emplace(key, std::move(candidate));
     }
     ShadowLog("independent disk records=" + std::to_string(records.size()) +
         " unmatched=" + std::to_string(unresolved) +
         " ambiguous=" + std::to_string(g_shadowAmbiguous.size()) +
+        " equivalent_unique_definitions=" + std::to_string(equivalent) +
         " candidates=" + std::to_string(g_shadowPending.size()));
     ShadowFinish(true, "independent disk load");
 }
@@ -1470,6 +1513,7 @@ struct CollectionELEWriteRow
     const std::vector<unsigned char>* preserved = nullptr;
     bool physical = false;
     bool explicitUpdate = false;
+    size_t equivalentRecordCount = 1;
 };
 
 static bool ValidateCommittedCollectionBindings()
@@ -1531,6 +1575,8 @@ static bool BuildCollectionELERecords(std::vector<entitytype>& records,
             return CollectionSaveError("ambiguous template title; previous files retained", title);
         if (!update && cached != g_shadowTemplates.end() && !cached->second.serializedRecord.empty())
         {
+            if (cached->second.equivalentRecordCount != 1)
+                return CollectionSaveError("equivalent saved copies require current-format preservation", title);
             entry.preserved = &cached->second.serializedRecord;
             plan.push_back(std::move(entry));
             continue;
@@ -1618,7 +1664,7 @@ struct CurrentCollectionSaveBaseline
     std::vector<unsigned char> ele, tsv;
     std::vector<std::vector<unsigned char>> retained;
     std::set<std::string> initialDefinitions;
-    size_t unresolvedRecords = 0;
+    size_t unresolvedRecords = 0, equivalentRedundantRecords = 0;
 };
 
 static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeELE,
@@ -1748,8 +1794,9 @@ static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeE
             return CollectionSaveError("physical collection removal requires a paired collection save", d.title.c_str());
     }
 
-    // Match only uniquely identified disk records to the existing authoritative
-    // cache. An unmatched record stays raw and never becomes a spawn template.
+    // Match unique definitions to their exact committed bytes. An equivalent
+    // group contributes one cache representative, never a writable association
+    // for each copy. All redundant and unmatched records remain raw.
     baseline.retained.reserve(diskRecords.size());
     std::set<std::string> verifiedCacheKeys;
     std::vector<CollectionELEWriteRow> preserved;
@@ -1757,9 +1804,10 @@ static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeE
     for (const auto& rec : diskRecords)
     {
         CollectionELEWriteRow row;
+        bool redundant = false;
         row.title = rec.name_s;
         const auto group = titles.find(rec.name_s);
-        if (group != titles.end() && group->second.size() == 1 && recordCounts.at(rec.name_s) == 1)
+        if (group != titles.end() && group->second.size() == 1)
         {
             const auto& key = group->second.front();
             const auto& d = disk.at(key);
@@ -1768,16 +1816,23 @@ static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeE
             {
                 const auto& saved = cached->second;
                 if (!equal(d.title, saved.title) || !equal(d.profile, saved.assetPath) ||
+                    saved.equivalentRecordCount != recordCounts.at(rec.name_s) ||
                     saved.serializedRecord.size() != rec.end - rec.begin ||
                     memcmp(saved.serializedRecord.data(), baseline.ele.data() + rec.begin, rec.end - rec.begin) != 0)
                     return CollectionSaveError("committed physical baseline changed; reload project", d.title.c_str());
-                verifiedCacheKeys.insert(key);
-                if (!live.count(key)) continue; // unique explicit retirement, full save only
-                row.key = key;
-                row.physical = true;
+                const bool representative = verifiedCacheKeys.insert(key).second;
+                if (!live.count(key)) continue; // only unique explicit retirement passed preflight
+                if (representative)
+                {
+                    row.key = key;
+                    row.physical = true;
+                    row.equivalentRecordCount = saved.equivalentRecordCount;
+                }
+                else redundant = true;
             }
         }
-        if (!row.physical) ++baseline.unresolvedRecords;
+        if (redundant) ++baseline.equivalentRedundantRecords;
+        else if (!row.physical) ++baseline.unresolvedRecords;
         baseline.retained.emplace_back(baseline.ele.begin() + rec.begin, baseline.ele.begin() + rec.end);
         row.preserved = &baseline.retained.back();
         preserved.push_back(std::move(row));
@@ -2024,7 +2079,8 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
             std::string status, detail;
             if (d.title.empty() || !d.validGUID || guidCounts[d.guid] != 1) status = "INVALID_IDENTITY";
             else if (!physical) status = "NO_EXPLICIT_PHYSICAL_PROFILE";
-            else if (titleCounts[d.title] != 1 || n > 1) status = "AMBIGUOUS";
+            else if (titleCounts[d.title] != 1 ||
+                (n > 1 && !ShadowEquivalentDiskGroup(diskBytes, records, it->second))) status = "AMBIGUOUS";
             else if (!n) status = "MISSING";
             else
             {
@@ -2033,10 +2089,14 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
                 if (r.maintype <= 0 || r.bankindex <= 0) status = "UNSUPPORTED_RECORD";
                 else
                 {
-                    associated[i] = true;
-                    status = (r.iscollectable != 1 && r.iscollectable != 2) ||
-                        (r.iscollectable == 2 && (r.quantity == 0 || r.quantity < -1)) ?
-                        "UNSUPPORTED_DEFAULTS" : "ASSOCIATED_NEEDS_RUNTIME_VALIDATION";
+                    for (size_t index : it->second) associated[index] = true;
+                    const bool unsupported = (r.iscollectable != 1 && r.iscollectable != 2) ||
+                        (r.iscollectable == 2 && (r.quantity == 0 || r.quantity < -1));
+                    // Redundant records are readable but cannot be replaced by
+                    // the existing single-record repair transaction.
+                    status = n > 1 ? (unsupported ? "EQUIVALENT_UNSUPPORTED_DEFAULTS" :
+                        "EQUIVALENT_NEEDS_RUNTIME_VALIDATION") : (unsupported ?
+                        "UNSUPPORTED_DEFAULTS" : "ASSOCIATED_NEEDS_RUNTIME_VALIDATION");
                 }
                 detail = " record=" + std::to_string(i + 1) + " collectable=" + std::to_string(r.iscollectable) +
                     " quantity=" + std::to_string(r.quantity) + " global=" + std::to_string(r.isProjectGlobal) +
@@ -2126,6 +2186,7 @@ static bool AssembleCollectionELE(const char* stage, std::vector<entitytype>& re
             entry.assetPath = item->collectionFields[1].Get();
             entry.audit = rec;
             entry.serializedRecord.assign(assembled.begin() + rec.begin, assembled.begin() + rec.end);
+            entry.equivalentRecordCount = row.equivalentRecordCount;
             entry.provenance = row.explicitUpdate ? "explicit custom defaults" :
                 (row.preserved ? "retained committed ELE" : "first successful collection save");
             if (!prepared.emplace(row.key, std::move(entry)).second) return false;
@@ -2835,9 +2896,10 @@ static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
             // Includes missing definitions that have no ELE plan row at all.
             // Never let an unrelated successful save remove their quarantine.
             g_shadowInitialDefinitions.swap(baseline.initialDefinitions);
-            char retainedMessage[160];
+            char retainedMessage[200];
             snprintf(retainedMessage, sizeof(retainedMessage),
-                "IG COLLECTION SAVE: legacy-safe committed unresolved_records_retained=%zu\n", baseline.unresolvedRecords);
+                "IG COLLECTION SAVE: legacy-safe committed unresolved_records_retained=%zu equivalent_redundant_records_retained=%zu\n",
+                baseline.unresolvedRecords, baseline.equivalentRedundantRecords);
             OutputDebugStringA(retainedMessage);
         }
         else for (auto it = g_shadowInitialDefinitions.begin(); it != g_shadowInitialDefinitions.end(); )
