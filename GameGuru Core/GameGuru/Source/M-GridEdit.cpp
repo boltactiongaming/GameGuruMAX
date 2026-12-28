@@ -19103,6 +19103,30 @@ void editor_constructionselection ( void )
 					t.grideleprof.isProjectGlobal = false;
 
 					t.entid = t.sentid;
+                    // This is the fresh library cursor, not an extracted entity,
+                    // pasted group, undo restoration or runtime allocation.
+                    if (g.entityrubberbandlist.empty() &&
+                        gridedit_is_writable_project_level(g.projectfilename_s.Get()))
+                    {
+                        entitytype defaults{};
+                        if (rpg_offer_editor_collection_defaults(t.gridentity,
+                            t.grideleprof.name_s.Get(), defaults))
+                        {
+                            t.grideleprof = defaults.eleprof;
+                            t.gridentitystaticmode = t.ttrygridentitystaticmode = 0;
+                            // ELE stores deltas; the editor cursor uses percentages.
+                            t.gridentityscalex_f = 100.0f + defaults.scalex;
+                            t.gridentityscaley_f = 100.0f + defaults.scaley;
+                            t.gridentityscalez_f = 100.0f + defaults.scalez;
+                            // Retain the cursor's position and orientation. No
+                            // authored instance identity or map-local references.
+                            t.gridentityhasparent = 0;
+                            t.gridedit.autoflatten = 0;
+                            t.grideleprof.respawnOnLevelLoad = 0;
+                            t.grideleprof.isInvulnerable = 0;
+                            g_bSelectedNewObjectToAddToLevel = true;
+                        }
+                    }
 				}
 				t.grideleproflastname_s=t.grideleprof.name_s;
 				//  marker types?

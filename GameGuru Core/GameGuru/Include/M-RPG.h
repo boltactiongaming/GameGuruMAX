@@ -53,6 +53,8 @@ int find_rpg_collectionindex (char* pName);
 struct entitytype;
 bool entity_decode_committed_collection_record(const std::vector<unsigned char>& bytes, int bank, entitytype& result);
 bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& result);
+// Fresh library selection only; true means the user chose a validated detached profile.
+bool rpg_offer_editor_collection_defaults(int bank, const char* assetTitle, entitytype& result);
 int entity_spawn_committed_collection(entitytype& record, float x, float y, float z);
 // IG-C3d4: low-level identity-preserving allocation and guarded registry restore.
 int entity_restore_committed_collection(entitytype& record, const GUID& identity,

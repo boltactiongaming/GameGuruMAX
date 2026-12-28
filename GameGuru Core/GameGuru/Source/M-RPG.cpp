@@ -760,6 +760,114 @@ bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& resu
     catch (...) { return reject("committed definition decode failed"); }
 }
 
+// Resolve fresh editor selections by explicit asset path. Prefer a unique
+// matching title, or a sole path match (the dialog names that definition).
+// Do not guess a GUID for same-title shared records: the authored map stores
+// an instance GUID and title, not a selected collection definition GUID.
+static collectionItemType* ShadowEditorPlacementDefinition(const char* path, const char* assetTitle,
+    bool& hasMatch)
+{
+    hasMatch = false;
+    collectionItemType* solePath = nullptr;
+    collectionItemType* exactTitle = nullptr;
+    size_t pathCount = 0, exactCount = 0;
+    for (auto& item : g_collectionList)
+    {
+        if (item.collectionFields.size() < 2 ||
+            !ShadowExplicitProfile(item.collectionFields[1].Get()) ||
+            stricmp(item.collectionFields[1].Get(), path) != 0) continue;
+        hasMatch = true;
+        ++pathCount; solePath = &item;
+        if (assetTitle && *assetTitle && stricmp(item.collectionFields[0].Get(), assetTitle) == 0)
+        {
+            ++exactCount; exactTitle = &item;
+        }
+    }
+    collectionItemType* match = exactCount == 1 ? exactTitle :
+        (exactCount == 0 && pathCount == 1 ? solePath : nullptr);
+    if (!match || match->collectionFields.size() <= 8 ||
+        !match->collectionFields[0].Len() || IsPersistentGUIDEmpty(match->definitionGUID)) return nullptr;
+    // A title or GUID must still be unique across the entire collection.
+    for (auto& item : g_collectionList)
+    {
+        if (&item == match || item.collectionFields.empty()) continue;
+        if (stricmp(item.collectionFields[0].Get(), match->collectionFields[0].Get()) == 0 ||
+            IsEqualGUID(item.definitionGUID, match->definitionGUID)) return nullptr;
+    }
+    return match;
+}
+
+bool rpg_offer_editor_collection_defaults(int bank, const char* assetTitle, entitytype& result)
+{
+    // No file writes, live element changes, or bank mutations here. Normal
+    // placement will continue to allocate its own persistent identity.
+    try
+    {
+        const std::string owner = ShadowProjectFile(Storyboard.gamename);
+        if (Storyboard.project_readonly != 0 || owner.empty() || g_shadowReading ||
+            stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0 ||
+            bank <= 0 || bank > g.entidmaster || bank >= t.entitybank_s.size() ||
+            bank >= t.entityprofile.size() || !ObjectExist(g.entitybankoffset + bank)) return false;
+        auto& asset = t.entityprofile[bank];
+        // Weapons retain the existing authoring path, which can propagate gun
+        // settings to other instances. Also exclude non-ordinary placements.
+        if (asset.ismarker || asset.isebe || asset.groupreference > 0 ||
+            asset.ischildofgroup || asset.ischaracter || asset.isweapon_s.Len() ||
+            asset.hasweapon_s.Len()) return false;
+        const char* path = t.entitybank_s[bank].Get();
+        if (!ShadowExplicitProfile(path)) return false;
+        bool hasMatch = false;
+        auto* item = ShadowEditorPlacementDefinition(path, assetTitle, hasMatch);
+        if (!hasMatch) return false;
+
+        auto unavailable = [](const char* reason, const char* message) -> bool
+        {
+            OutputDebugStringA((std::string("IG COLLECTION PLACEMENT: asset defaults retained: ") +
+                reason + "\n").c_str());
+            MessageBoxA(NULL, message, "Collection defaults unavailable", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+            return false;
+        };
+        if (!item)
+            return unavailable("ambiguous or invalid identity",
+                "This asset matches more than one collection definition, or its identity is unresolved. "
+                "Original asset defaults will be used. No collection settings will be changed.");
+        if (strnicmp(item->collectionFields[8].Get(), "weapon=", 7) == 0) return false;
+
+        const auto cached = g_shadowTemplates.find(PersistentGUIDToString(item->definitionGUID));
+        if (cached == g_shadowTemplates.end() || cached->second.serializedRecord.empty() ||
+            cached->second.equivalentDefinitionCount != 1 ||
+            !rpg_get_committed_collection_spawn(item->definitionGUID, result) ||
+            result.bankindex != bank || result.eleprof.hasweapon_s.Len())
+            return unavailable("no safe committed defaults",
+                "This collection item's saved physical settings are missing or cannot be safely loaded. "
+                "Original asset defaults will be used. No collection settings will be changed.");
+
+        const std::string title = item->collectionFields[0].Get();
+        const std::string prompt = "Collection item: " + title +
+            "\n\nUse its saved collection defaults for this placement?\n\n"
+            "Yes - Use collection defaults (behavior, physics, scale and item settings).\n"
+            "No - Use original asset defaults.\n\n"
+            "This will not change the saved collection definition.";
+        if (MessageBoxA(NULL, prompt.c_str(), "Choose object defaults",
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST) != IDYES)
+        {
+            OutputDebugStringA("IG COLLECTION PLACEMENT: asset defaults selected\n");
+            return false;
+        }
+        // Preserve the authored quantity (-1 is a legitimate unset default);
+        // the runtime spawn helper normalizes it only for newly minted stacks.
+        result.eleprof.quantity = cached->second.audit.quantity;
+        OutputDebugStringA((std::string("IG COLLECTION PLACEMENT: collection defaults selected | title=") +
+            title + " | definition=" + PersistentGUIDToString(item->definitionGUID) + "\n").c_str());
+        return true;
+    }
+    catch (...)
+    {
+        OutputDebugStringA("IG COLLECTION PLACEMENT: validation failed; asset defaults retained\n");
+        return false;
+    }
+}
+
 static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes,
     const std::set<std::string>& uncommittedIdentities = {})
 {
