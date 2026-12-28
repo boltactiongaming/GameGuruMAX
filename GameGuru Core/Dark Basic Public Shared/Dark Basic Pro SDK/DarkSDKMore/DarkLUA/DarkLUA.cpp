@@ -51,6 +51,8 @@ static bool RejectLegacyTransitionItemWrite()
 
 // DarkLUA needs access to the T global (but could be in two locations)
 #include "..\..\..\..\GameGuru\Include\gameguru.h"
+// Shared groups have explicit identity, not an inferred title-to-GUID binding.
+extern int rpg_resolve_shared_collection_identity(const GUID& definition, entitytype& entity);
 
 // Control of NAVMESH
 #include "..\..\..\..\Guru-WickedMAX\GGRecastDetour\GGRecastDetour.h"
@@ -2377,8 +2379,9 @@ static int LUA_GETTOP(lua_State* L)
     }
 
     // Ordinary pickup is not an ownership transfer from another inventory.
-    // Unregistered creation and forced restoration retain their existing paths.
+    // Legacy unique-definition creation and forced restoration retain their existing paths.
     const PersistentItemInstance* pickupRecord = nullptr;
+    int sharedPickupRow = 0;
     int existingOwner = -1, existingSlot = -1;
     if (!bForceMode && iCollectState > 0 && iEntityIndex > 0)
     {
@@ -2401,6 +2404,13 @@ static int LUA_GETTOP(lua_State* L)
         }
         if (pickupRecord)
         {
+            sharedPickupRow = rpg_resolve_shared_collection_identity(
+                pickupRecord->definitionGUID, t.entityelement[iEntityIndex]);
+            if (sharedPickupRow < 0)
+            {
+                OutputDebugStringA("IG COLLECTION IDENTITY: shared pickup validation failed\n");
+                return result(-1, false);
+            }
             if (existingOwner >= 0)
             {
                 if (!ValidatePersistentResourceOwner(iEntityIndex, *pickupRecord))
@@ -2491,8 +2501,11 @@ static int LUA_GETTOP(lua_State* L)
 						item.e = iEntityIndex;
 						item.collectionID = -1;
 
-						// find collection ID by matching object name with collection name (cannot use index as user may add to list!)
-						if (iEntityIndex > 0)
+                        // Registered shared items keep their exact definition GUID;
+                        // neither the first matching name nor an optional index can override it.
+                        if (sharedPickupRow > 0) item.collectionID = sharedPickupRow;
+						// Legacy unique definitions retain their existing lookup.
+						else if (iEntityIndex > 0)
 						{
 							int entid = t.entityelement[iEntityIndex].bankindex;
 							if (t.entityprofile[entid].isweapon > 0)
@@ -2528,6 +2541,17 @@ static int LUA_GETTOP(lua_State* L)
 						if (pickupRecord && (item.collectionID <= 0 || item.collectionID > g_collectionList.size() ||
                             !IsEqualGUID(g_collectionList[item.collectionID - 1].definitionGUID,
                                 pickupRecord->definitionGUID))) return result(-1, false);
+                        // No authoritative instance exists for this legacy pickup.
+                        // Do not infer a member of a committed shared group by title.
+                        if (!bForceMode && !pickupRecord && iEntityIndex > 0 &&
+                            item.collectionID > 0 && item.collectionID <= g_collectionList.size() &&
+                            rpg_resolve_shared_collection_identity(
+                                g_collectionList[item.collectionID-1].definitionGUID,
+                                t.entityelement[iEntityIndex]) != 0)
+                        {
+                            OutputDebugStringA("IG COLLECTION IDENTITY: unregistered shared pickup deferred\n");
+                            return result(-1, false);
+                        }
                         int resourceQuantity = 0;
 						// if resource and no slot specified (collected in game), merge with any existing
 						if (iEntityIndex > 0)
@@ -4495,10 +4519,12 @@ static int TransferPersistentResourceQuantity(lua_State* L)
  int DeleteNewEntity(lua_State* L);
  static void DeleteRuntimeEntityRepresentation(int iEntityIndex);
 
- // Until inventory lookup is definition-GUID based, ensure the existing
- // pickup resolver will choose the same definition we are about to register.
+ // Explicit shared identities must agree with committed group membership and
+ // the physical representation. Retain the old pickup rule for unique rows.
  static bool CollectionSpawnMatchesPickupDefinition(entitytype& entity, const GUID& definition)
  {
+     const int shared = rpg_resolve_shared_collection_identity(definition, entity);
+     if (shared != 0) return shared > 0;
      const int bank = entity.bankindex;
      if (bank <= 0 || bank > g.entidmaster || bank >= t.entityprofile.size()) return false;
      int collection = 0;
@@ -4544,6 +4570,8 @@ static int TransferPersistentResourceQuantity(lua_State* L)
          if (collection<=0) collection=find_rpg_collectionindex(ent.eleprof.name_s.Get());
          if (collection<=0 || collection>g_collectionList.size()) return fail("missing collection definition");
          const GUID definition=g_collectionList[collection-1].definitionGUID;
+         if (rpg_resolve_shared_collection_identity(definition, ent) != 0)
+             return fail("shared weapon requires explicit definition identity");
          auto record=std::make_unique<entitytype>();
          if (IsPersistentGUIDEmpty(definition) || !rpg_get_committed_collection_spawn(definition,*record) ||
              record->eleprof.iscollectable!=1 || record->bankindex!=bank ||
@@ -14733,6 +14761,8 @@ static int CommitPersistentCraft(lua_State* L)
     if (collection<=0 || collection>g_collectionList.size()) return reject("Missing output definition");
     const GUID definition=g_collectionList[collection-1].definitionGUID;
     if (IsPersistentGUIDEmpty(definition)) return reject("Missing definition GUID");
+    if (rpg_resolve_shared_collection_identity(definition, t.entityelement[templateE]) != 0)
+        return reject("Shared output requires explicit definition identity");
     // Physical outputs are new instances, not clones of mutable map objects.
     // Metadata-only definitions retain their previous output path.
     auto& definitionRow = g_collectionList[collection-1];

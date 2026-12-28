@@ -314,6 +314,9 @@ struct ShadowCollectionTemplate
     // Multiple exact copies may establish one unique definition's defaults,
     // but do not establish a unique writable record. Retain every copy.
     size_t equivalentRecordCount = 1;
+    // Shared read-only defaults, never a GUID-to-physical-row assignment.
+    size_t equivalentDefinitionCount = 1;
+    std::string sharedStyle;
     std::string provenance;
 };
 using ShadowTemplateMap = std::map<std::string, ShadowCollectionTemplate>;
@@ -469,6 +472,11 @@ static void ShadowStage(entitytype& source, const char* provenance, bool allowNe
     if (!item) return;
     std::string key = PersistentGUIDToString(item->definitionGUID);
     if ((!allowNew || g_shadowInitialDefinitions.count(key)) && !g_shadowTemplates.count(key)) return;
+    const auto committed = g_shadowTemplates.find(key);
+    // The independent byte decoder already validated this redundant group.
+    // The legacy slot observer cannot establish additional authority for it.
+    if (committed != g_shadowTemplates.end() && committed->second.equivalentRecordCount > 1 &&
+        !committed->second.serializedRecord.empty()) return;
     if (!ShadowAcceptCandidate(key)) return;
     ShadowCollectionTemplate candidate;
     candidate.title = item->collectionFields[0].Get();
@@ -540,6 +548,20 @@ static void ShadowDisableAfterError() noexcept
     g_shadowPending.clear(); g_shadowAmbiguous.clear(); g_shadowReading = false;
     OutputDebugStringA("IG TEMPLATE SHADOW: observer exception; baseline retained, legacy path unchanged\n");
 }
+// Multiple definitions can share immutable defaults only when their complete
+// explicit physical binding agrees. Metadata (cost, description, etc.) is
+// deliberately not part of this comparison.
+static bool ShadowExplicitProfile(const char* path)
+{
+    return *path && stricmp(path, "none") != 0 && stricmp(path, "default") != 0;
+}
+static bool ShadowSamePhysicalBinding(const char* path, const char* style,
+    const char* otherPath, const char* otherStyle)
+{
+    return ShadowExplicitProfile(path) && ShadowExplicitProfile(otherPath) &&
+        *style && *otherStyle && stricmp(path, otherPath) == 0 && stricmp(style, otherStyle) == 0;
+}
+
 // Resolve against the freshly loaded TSV, not level-local banks or live
 // entities. ELE v342 contains no definition GUID or asset path of its own.
 static collectionItemType* ShadowDiskDefinition(const ShadowDiskRecord& record)
@@ -559,6 +581,87 @@ static collectionItemType* ShadowDiskDefinition(const ShadowDiskRecord& record)
         if (&item != match && !item.collectionFields.empty() && IsEqualGUID(item.definitionGUID, match->definitionGUID)) return nullptr;
     return match;
 }
+// All same-title definitions must have distinct, valid GUIDs and exactly the
+// same physical binding. A subset must never be accepted in isolation.
+static std::vector<collectionItemType*> ShadowSharedDiskDefinitions(const std::string& title)
+{
+    std::vector<collectionItemType*> group;
+    if (title.empty()) return group;
+    std::map<std::string, size_t> guidCounts;
+    for (auto& item : g_collectionList)
+    {
+        if (item.collectionFields.empty()) continue;
+        if (!IsPersistentGUIDEmpty(item.definitionGUID)) ++guidCounts[PersistentGUIDToString(item.definitionGUID)];
+        if (stricmp(item.collectionFields[0].Get(), title.c_str()) == 0) group.push_back(&item);
+    }
+    if (group.size() < 2) return {};
+    auto& first = *group.front();
+    if (first.collectionFields.size() <= 8) return {};
+    for (auto* item : group)
+        if (item->collectionFields.size() <= 8 || IsPersistentGUIDEmpty(item->definitionGUID) ||
+            guidCounts[PersistentGUIDToString(item->definitionGUID)] != 1 ||
+            !ShadowSamePhysicalBinding(first.collectionFields[1].Get(), first.collectionFields[8].Get(),
+                item->collectionFields[1].Get(), item->collectionFields[8].Get())) return {};
+    return group;
+}
+
+// Revalidate membership and binding against the committed cache. A newly
+// added same-title GUID cannot inherit defaults just by matching the name.
+static bool ShadowCommittedSharedGroup(const ShadowCollectionTemplate& saved,
+    const std::vector<collectionItemType*>& group)
+{
+    if (saved.equivalentDefinitionCount < 2 || group.size() != saved.equivalentDefinitionCount ||
+        saved.equivalentRecordCount != group.size() || saved.serializedRecord.empty()) return false;
+    for (auto* item : group)
+    {
+        auto found = g_shadowTemplates.find(PersistentGUIDToString(item->definitionGUID));
+        if (found == g_shadowTemplates.end()) return false;
+        const auto& peer = found->second;
+        if (peer.equivalentDefinitionCount != saved.equivalentDefinitionCount ||
+            peer.equivalentRecordCount != saved.equivalentRecordCount ||
+            stricmp(peer.title.c_str(), item->collectionFields[0].Get()) != 0 ||
+            !ShadowSamePhysicalBinding(saved.assetPath.c_str(), saved.sharedStyle.c_str(),
+                item->collectionFields[1].Get(), item->collectionFields[8].Get()) ||
+            !ShadowSamePhysicalBinding(peer.assetPath.c_str(), peer.sharedStyle.c_str(),
+                item->collectionFields[1].Get(), item->collectionFields[8].Get()) ||
+            peer.serializedRecord != saved.serializedRecord) return false;
+    }
+    return true;
+}
+// Return a one-based row only for an explicitly identified, still-valid
+// shared committed group. Zero means the legacy unique-definition path;
+// negative means a shared identity was found but failed validation.
+int rpg_resolve_shared_collection_identity(const GUID& definition, entitytype& entity)
+{
+    try
+    {
+        const auto found = g_shadowTemplates.find(PersistentGUIDToString(definition));
+        if (found == g_shadowTemplates.end() || found->second.equivalentDefinitionCount < 2)
+            return 0;
+        const auto& saved = found->second;
+        const std::string owner = ShadowProjectFile(Storyboard.gamename);
+        if (owner.empty() || g_shadowReading || stricmp(owner.c_str(), g_shadowProjectFile.c_str()) != 0)
+            return -1;
+        const auto group = ShadowSharedDiskDefinitions(saved.title);
+        if (!ShadowCommittedSharedGroup(saved, group)) return -1;
+
+        const int bank = entity.bankindex;
+        if (bank <= 0 || bank > g.entidmaster || bank >= t.entitybank_s.size() ||
+            bank >= t.entityprofile.size() ||
+            stricmp(t.entitybank_s[bank].Get(), saved.assetPath.c_str()) != 0 ||
+            stricmp(entity.eleprof.name_s.Get(), saved.title.c_str()) != 0 ||
+            (saved.audit.iscollectable != 1 && saved.audit.iscollectable != 2) ||
+            entity.eleprof.iscollectable != saved.audit.iscollectable ||
+            entity.staticflag || entity.eleprof.systemwide_lua)
+            return -1;
+        for (auto* member : group)
+            if (IsEqualGUID(member->definitionGUID, definition))
+                return static_cast<int>(member - g_collectionList.data()) + 1;
+        return -1;
+    }
+    catch (...) { return -1; }
+}
+
 // IG-C3d2: GUID -> committed definition -> current asset bank -> detached
 // record. Never use iEntityElementE, a placed object, or a saved bank number.
 bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& result)
@@ -585,7 +688,16 @@ bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& resu
         ShadowDiskRecord audit = DecodeShadowELE342Record(cursor);
         if (cursor.Remaining() || stricmp(audit.name_s.c_str(), committed.title.c_str()) != 0)
             return reject("invalid committed record");
-        auto* item = ShadowDiskDefinition(audit);
+        collectionItemType* item = nullptr;
+        if (committed.equivalentDefinitionCount > 1)
+        {
+            const auto group = ShadowSharedDiskDefinitions(audit.name_s);
+            if (!ShadowCommittedSharedGroup(committed, group))
+                return reject("shared committed definition group changed");
+            for (auto* member : group)
+                if (IsEqualGUID(member->definitionGUID, definition)) item = member;
+        }
+        else item = ShadowDiskDefinition(audit);
         if (!item || !IsEqualGUID(item->definitionGUID, definition) ||
             stricmp(item->collectionFields[1].Get(), committed.assetPath.c_str()) != 0)
             return reject("ambiguous or changed definition association");
@@ -648,11 +760,12 @@ bool rpg_get_committed_collection_spawn(const GUID& definition, entitytype& resu
     catch (...) { return reject("committed definition decode failed"); }
 }
 
-static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes)
+static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes,
+    const std::set<std::string>& uncommittedIdentities = {})
 {
     // Entire structural decode must succeed before any candidate is staged.
     auto records = DecodeShadowELE342(bytes);
-    size_t unresolved = 0, equivalent = 0;
+    size_t unresolved = 0, equivalent = 0, shared = 0;
     auto ciLess = [](const std::string& a, const std::string& b) { return stricmp(a.c_str(), b.c_str()) < 0; };
     std::map<std::string, std::vector<size_t>, decltype(ciLess)> byTitle(ciLess);
     for (size_t i = 0; i < records.size(); ++i) byTitle[records[i].name_s].push_back(i);
@@ -660,36 +773,81 @@ static void ShadowSeedDiskBytes(const std::vector<unsigned char>& bytes)
     {
         const auto& indices = group.second;
         const auto& record = records[indices.front()];
-        auto* item = ShadowDiskDefinition(record);
-        if (!item) { unresolved += indices.size(); continue; }
-        std::string key = PersistentGUIDToString(item->definitionGUID);
+        auto* unique = ShadowDiskDefinition(record);
+        std::vector<collectionItemType*> items;
+        if (unique) items.push_back(unique);
+        else if (indices.size() > 1)
+        {
+            items = ShadowSharedDiskDefinitions(record.name_s);
+            // Conservative legacy rule: one physical record per definition in
+            // aggregate. Do not infer missing/extra records or assign by order.
+            if (items.size() != indices.size()) items.clear();
+            bool committedIdentities = true;
+            for (auto* item : items)
+                if (uncommittedIdentities.count(PersistentGUIDToString(item->definitionGUID))) committedIdentities = false;
+            if (!committedIdentities) items.clear();
+        }
+        if (items.empty()) { unresolved += indices.size(); continue; }
         if (!ShadowEquivalentDiskGroup(bytes, records, indices))
         {
-            g_shadowAmbiguous.insert(key);
-            ShadowLog("conflicting disk candidates rejected " + key);
+            for (auto* item : items)
+            {
+                const auto key = PersistentGUIDToString(item->definitionGUID);
+                g_shadowAmbiguous.insert(key);
+                ShadowLog("conflicting disk candidates rejected " + key);
+            }
             continue;
         }
-        if (!ShadowAcceptCandidate(key)) continue;
-        ShadowCollectionTemplate candidate;
-        candidate.title = item->collectionFields[0].Get();
-        candidate.assetPath = item->collectionFields[1].Get();
-        candidate.audit = record;
-        candidate.serializedRecord.assign(bytes.begin() + record.begin, bytes.begin() + record.end);
-        candidate.equivalentRecordCount = indices.size();
-        candidate.provenance = indices.size() > 1 ? "independent ELE v342 (equivalent copies)" :
-            "independent ELE v342 (TSV-title matched)";
-        if (indices.size() > 1)
+        if (items.size() > 1)
         {
-            ++equivalent;
-            ShadowLog("equivalent saved defaults guid=" + key + " title=" + candidate.title +
-                " records=" + std::to_string(indices.size()));
+            // All-or-nothing admission; never seed part of a shared group.
+            bool available = true;
+            for (auto* item : items)
+            {
+                const auto key = PersistentGUIDToString(item->definitionGUID);
+                if (g_shadowAmbiguous.count(key) || g_shadowPending.count(key)) available = false;
+            }
+            if (!available) { unresolved += indices.size(); continue; }
         }
-        g_shadowPending.emplace(key, std::move(candidate));
+        for (auto* item : items)
+        {
+            const auto key = PersistentGUIDToString(item->definitionGUID);
+            if (!ShadowAcceptCandidate(key)) continue;
+            ShadowCollectionTemplate candidate;
+            candidate.title = item->collectionFields[0].Get();
+            candidate.assetPath = item->collectionFields[1].Get();
+            candidate.audit = record;
+            candidate.serializedRecord.assign(bytes.begin() + record.begin, bytes.begin() + record.end);
+            candidate.equivalentRecordCount = indices.size();
+            candidate.equivalentDefinitionCount = items.size();
+            if (items.size() > 1)
+            {
+                candidate.sharedStyle = item->collectionFields[8].Get();
+                candidate.provenance = "independent ELE v342 (shared equivalent defaults)";
+                ++shared;
+            }
+            else
+            {
+                candidate.provenance = indices.size() > 1 ? "independent ELE v342 (equivalent copies)" :
+                    "independent ELE v342 (TSV-title matched)";
+                if (indices.size() > 1)
+                {
+                    ++equivalent;
+                    ShadowLog("equivalent saved defaults guid=" + key + " title=" + candidate.title +
+                        " records=" + std::to_string(indices.size()));
+                }
+            }
+            g_shadowPending.emplace(key, std::move(candidate));
+        }
+        if (items.size() > 1)
+            ShadowLog("shared equivalent saved defaults title=" + group.first + " definitions=" +
+                std::to_string(items.size()) + " records=" + std::to_string(indices.size()));
     }
     ShadowLog("independent disk records=" + std::to_string(records.size()) +
         " unmatched=" + std::to_string(unresolved) +
         " ambiguous=" + std::to_string(g_shadowAmbiguous.size()) +
         " equivalent_unique_definitions=" + std::to_string(equivalent) +
+        " equivalent_shared_definitions=" + std::to_string(shared) +
         " candidates=" + std::to_string(g_shadowPending.size()));
     ShadowFinish(true, "independent disk load");
 }
@@ -715,7 +873,7 @@ static bool WeaponTemplateSourceMatches(collectionItemType& item, entitytype& so
         stricmp(t.entitybank_s[bank].Get(), item.collectionFields[1].Get()) == 0;
 }
 
-static void ShadowInitializeDisk(const char* name)
+static void ShadowInitializeDisk(const char* name, const std::set<std::string>& uncommittedIdentities)
 {
     if (!name || !*name) return;
     try
@@ -770,7 +928,7 @@ static void ShadowInitializeDisk(const char* name)
             ShadowLog("legacy ELE version; validated live sources may initialize current-format defaults");
             return;
         }
-        ShadowSeedDiskBytes(bytes);
+        ShadowSeedDiskBytes(bytes, uncommittedIdentities);
     }
     catch (const std::exception& error)
     {
@@ -1305,9 +1463,12 @@ bool load_rpg_system_items(char* name)
 		}
 	}
 
-	// Assign identities to legacy definitions.
+	// Assign identities to legacy definitions. Newly generated identities are
+    // not evidence of a committed shared definition group until migration.
+    std::set<std::string> uncommittedIdentities;
 	for (auto& item : loadedItems)
 	{
+        const bool generated = IsPersistentGUIDEmpty(item.definitionGUID);
 		if (!EnsurePersistentGUID(item.definitionGUID))
 		{
 			OutputDebugStringA(
@@ -1315,13 +1476,14 @@ bool load_rpg_system_items(char* name)
 
 			return false;
 		}
+        if (generated) uncommittedIdentities.insert(PersistentGUIDToString(item.definitionGUID));
 	}
 
 	g_collectionMasterList.swap(loadedItems);
 	g_collectionList = g_collectionMasterList;
 
     // Capture the saved template baseline before map reconciliation can alter it.
-    ShadowInitializeDisk(name);
+    ShadowInitializeDisk(name, uncommittedIdentities);
 
 	timestampactivity(0, "loading collection complete");
 
@@ -1514,10 +1676,14 @@ struct CollectionELEWriteRow
     bool physical = false;
     bool explicitUpdate = false;
     size_t equivalentRecordCount = 1;
+    // One retained representative certifies all these GUIDs. Other physical
+    // rows remain raw; no arbitrary record-to-GUID pairing is introduced.
+    std::vector<std::string> sharedKeys;
 };
 
 static bool ValidateCommittedCollectionBindings()
 {
+    std::set<std::string> checkedSharedKeys;
     for (auto& item : g_collectionList)
     {
         if (item.collectionFields.empty()) continue;
@@ -1528,7 +1694,15 @@ static bool ValidateCommittedCollectionBindings()
             stricmp(item.collectionFields[1].Get(), cached->second.assetPath.c_str()) != 0)
             return CollectionSaveError("committed definition title or asset changed; recreate the definition explicitly",
                 item.collectionFields[0].Get());
-        for (auto& other : g_collectionList)
+        if (cached->second.equivalentDefinitionCount > 1)
+        {
+            if (checkedSharedKeys.count(cached->first)) continue;
+            const auto group = ShadowSharedDiskDefinitions(cached->second.title);
+            if (!ShadowCommittedSharedGroup(cached->second, group))
+                return CollectionSaveError("shared committed definition group changed; repair explicitly", item.collectionFields[0].Get());
+            for (auto* member : group) checkedSharedKeys.insert(PersistentGUIDToString(member->definitionGUID));
+        }
+        else for (auto& other : g_collectionList)
             if (&other != &item && !other.collectionFields.empty() &&
                 stricmp(item.collectionFields[0].Get(), other.collectionFields[0].Get()) == 0)
                 return CollectionSaveError("ambiguous committed template title", item.collectionFields[0].Get());
@@ -1664,7 +1838,7 @@ struct CurrentCollectionSaveBaseline
     std::vector<unsigned char> ele, tsv;
     std::vector<std::vector<unsigned char>> retained;
     std::set<std::string> initialDefinitions;
-    size_t unresolvedRecords = 0, equivalentRedundantRecords = 0;
+    size_t unresolvedRecords = 0, equivalentRedundantRecords = 0, sharedEquivalentRecords = 0;
 };
 
 static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeELE,
@@ -1804,10 +1978,51 @@ static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeE
     for (const auto& rec : diskRecords)
     {
         CollectionELEWriteRow row;
-        bool redundant = false;
+        bool redundant = false, shared = false;
         row.title = rec.name_s;
         const auto group = titles.find(rec.name_s);
-        if (group != titles.end() && group->second.size() == 1)
+        if (group != titles.end() && group->second.size() > 1)
+        {
+            const auto& keys = group->second;
+            // Unresolved groups remain raw. A cached group must match every
+            // committed GUID, binding and physical byte before any save.
+            auto cached = g_shadowTemplates.find(keys.front());
+            if (cached != g_shadowTemplates.end() && cached->second.equivalentDefinitionCount > 1)
+            {
+                const auto& saved = cached->second;
+                if (saved.equivalentDefinitionCount != keys.size() ||
+                    saved.equivalentRecordCount != recordCounts.at(rec.name_s) ||
+                    saved.equivalentRecordCount != keys.size() ||
+                    saved.serializedRecord.size() != rec.end - rec.begin ||
+                    memcmp(saved.serializedRecord.data(), baseline.ele.data() + rec.begin, rec.end - rec.begin) != 0)
+                    return CollectionSaveError("shared physical baseline changed; reload project", rec.name_s.c_str());
+                if (!verifiedCacheKeys.count(keys.front()))
+                {
+                    for (const auto& key : keys)
+                    {
+                        const auto& d = disk.at(key);
+                        const auto peer = g_shadowTemplates.find(key);
+                        if (!live.count(key) || peer == g_shadowTemplates.end() ||
+                            peer->second.equivalentDefinitionCount != keys.size() ||
+                            peer->second.equivalentRecordCount != keys.size() ||
+                            !equal(d.title, peer->second.title) ||
+                            !ShadowSamePhysicalBinding(d.profile.c_str(), d.style.c_str(),
+                                peer->second.assetPath.c_str(), peer->second.sharedStyle.c_str()) ||
+                            !ShadowSamePhysicalBinding(d.profile.c_str(), d.style.c_str(),
+                                saved.assetPath.c_str(), saved.sharedStyle.c_str()) ||
+                            peer->second.serializedRecord != saved.serializedRecord)
+                            return CollectionSaveError("shared committed definition changed; reload project", rec.name_s.c_str());
+                        verifiedCacheKeys.insert(key);
+                    }
+                    row.key = keys.front();
+                    row.sharedKeys = keys;
+                    row.physical = true;
+                    row.equivalentRecordCount = keys.size();
+                }
+                shared = true;
+            }
+        }
+        else if (group != titles.end() && group->second.size() == 1)
         {
             const auto& key = group->second.front();
             const auto& d = disk.at(key);
@@ -1816,6 +2031,7 @@ static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeE
             {
                 const auto& saved = cached->second;
                 if (!equal(d.title, saved.title) || !equal(d.profile, saved.assetPath) ||
+                    saved.equivalentDefinitionCount != 1 ||
                     saved.equivalentRecordCount != recordCounts.at(rec.name_s) ||
                     saved.serializedRecord.size() != rec.end - rec.begin ||
                     memcmp(saved.serializedRecord.data(), baseline.ele.data() + rec.begin, rec.end - rec.begin) != 0)
@@ -1831,7 +2047,8 @@ static bool PrepareCurrentCollectionSave(const std::string& owner, bool includeE
                 else redundant = true;
             }
         }
-        if (redundant) ++baseline.equivalentRedundantRecords;
+        if (shared) ++baseline.sharedEquivalentRecords;
+        else if (redundant) ++baseline.equivalentRedundantRecords;
         else if (!row.physical) ++baseline.unresolvedRecords;
         baseline.retained.emplace_back(baseline.ele.begin() + rec.begin, baseline.ele.begin() + rec.end);
         row.preserved = &baseline.retained.back();
@@ -2068,6 +2285,23 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
         };
         std::map<std::string, std::vector<size_t>, decltype(ciLess)> byTitle(ciLess);
         for (size_t i = 0; i < records.size(); ++i) byTitle[records[i].name_s].push_back(i);
+        std::map<std::string, std::vector<const Definition*>, decltype(ciLess)> definitionGroups(ciLess);
+        for (const auto& d : definitions) definitionGroups[d.title].push_back(&d);
+        std::set<std::string, decltype(ciLess)> sharedTitles(ciLess);
+        for (const auto& group : definitionGroups)
+        {
+            const auto& members = group.second;
+            const auto rec = byTitle.find(group.first);
+            if (members.size() < 2 || group.first.empty() || rec == byTitle.end() ||
+                rec->second.size() != members.size() || !ShadowEquivalentDiskGroup(diskBytes, records, rec->second)) continue;
+            const auto& first = *members.front();
+            bool valid = true;
+            for (const auto* d : members)
+                if (!d->validGUID || guidCounts[d->guid] != 1 ||
+                    !ShadowSamePhysicalBinding(first.profile.c_str(), first.style.c_str(), d->profile.c_str(), d->style.c_str()))
+                    valid = false;
+            if (valid) sharedTitles.insert(group.first);
+        }
         std::vector<bool> associated(records.size(), false);
         std::map<std::string, size_t> counts;
         for (const auto& d : definitions)
@@ -2079,8 +2313,8 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
             std::string status, detail;
             if (d.title.empty() || !d.validGUID || guidCounts[d.guid] != 1) status = "INVALID_IDENTITY";
             else if (!physical) status = "NO_EXPLICIT_PHYSICAL_PROFILE";
-            else if (titleCounts[d.title] != 1 ||
-                (n > 1 && !ShadowEquivalentDiskGroup(diskBytes, records, it->second))) status = "AMBIGUOUS";
+            else if ((titleCounts[d.title] != 1 && !sharedTitles.count(d.title)) ||
+                (titleCounts[d.title] == 1 && n > 1 && !ShadowEquivalentDiskGroup(diskBytes, records, it->second))) status = "AMBIGUOUS";
             else if (!n) status = "MISSING";
             else
             {
@@ -2094,11 +2328,12 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
                         (r.iscollectable == 2 && (r.quantity == 0 || r.quantity < -1));
                     // Redundant records are readable but cannot be replaced by
                     // the existing single-record repair transaction.
-                    status = n > 1 ? (unsupported ? "EQUIVALENT_UNSUPPORTED_DEFAULTS" :
+                    status = sharedTitles.count(d.title) ? (unsupported ? "SHARED_EQUIVALENT_UNSUPPORTED_DEFAULTS" :
+                        "SHARED_EQUIVALENT_NEEDS_RUNTIME_VALIDATION") : n > 1 ? (unsupported ? "EQUIVALENT_UNSUPPORTED_DEFAULTS" :
                         "EQUIVALENT_NEEDS_RUNTIME_VALIDATION") : (unsupported ?
                         "UNSUPPORTED_DEFAULTS" : "ASSOCIATED_NEEDS_RUNTIME_VALIDATION");
                 }
-                detail = " record=" + std::to_string(i + 1) + " collectable=" + std::to_string(r.iscollectable) +
+                detail = std::string(sharedTitles.count(d.title) ? " representative_record=" : " record=") + std::to_string(i + 1) + " collectable=" + std::to_string(r.iscollectable) +
                     " quantity=" + std::to_string(r.quantity) + " global=" + std::to_string(r.isProjectGlobal) +
                     " behavior=" + r.aimain_s;
             }
@@ -2179,6 +2414,41 @@ static bool AssembleCollectionELE(const char* stage, std::vector<entitytype>& re
             const auto& row = plan[i]; const auto& rec = finalRecords[i];
             if (stricmp(row.title.c_str(), rec.name_s.c_str()) != 0) return false;
             if (!row.physical) continue;
+            if (!row.sharedKeys.empty())
+            {
+                if (row.explicitUpdate || !row.preserved || row.sharedKeys.size() != row.equivalentRecordCount) return false;
+                auto saved = g_shadowTemplates.find(row.key);
+                const auto group = ShadowSharedDiskDefinitions(rec.name_s);
+                if (saved == g_shadowTemplates.end() || !ShadowCommittedSharedGroup(saved->second, group)) return false;
+                std::set<std::string> keys(row.sharedKeys.begin(), row.sharedKeys.end());
+                if (keys.size() != group.size() || !keys.count(row.key)) return false;
+                size_t physicalCount = 0;
+                for (const auto& copy : finalRecords)
+                    if (stricmp(copy.name_s.c_str(), rec.name_s.c_str()) == 0)
+                    {
+                        ++physicalCount;
+                        if (!ShadowRecordBytesEqual(assembled, rec, copy)) return false;
+                    }
+                if (physicalCount != row.equivalentRecordCount ||
+                    saved->second.serializedRecord.size() != rec.end - rec.begin ||
+                    memcmp(saved->second.serializedRecord.data(), assembled.data() + rec.begin, rec.end - rec.begin) != 0) return false;
+                for (auto* item : group)
+                {
+                    const auto key = PersistentGUIDToString(item->definitionGUID);
+                    if (!keys.count(key)) return false;
+                    ShadowCollectionTemplate entry;
+                    entry.title = item->collectionFields[0].Get();
+                    entry.assetPath = item->collectionFields[1].Get();
+                    entry.audit = rec;
+                    entry.serializedRecord = saved->second.serializedRecord;
+                    entry.equivalentRecordCount = row.equivalentRecordCount;
+                    entry.equivalentDefinitionCount = group.size();
+                    entry.sharedStyle = item->collectionFields[8].Get();
+                    entry.provenance = "retained committed shared equivalent ELE";
+                    if (!prepared.emplace(key, std::move(entry)).second) return false;
+                }
+                continue;
+            }
             auto* item = ShadowDiskDefinition(rec);
             if (!item || PersistentGUIDToString(item->definitionGUID) != row.key) return false;
             ShadowCollectionTemplate entry;
@@ -2882,7 +3152,7 @@ static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
         {
             if (!row.physical) continue;
             if (row.explicitUpdate) ++updated;
-            else if (row.preserved) ++retained;
+            else if (row.preserved) retained += row.sharedKeys.empty() ? 1 : row.sharedKeys.size();
             else ++seeded;
         }
         for (const auto& row : g_shadowTemplates)
@@ -2896,10 +3166,10 @@ static bool SaveCollectionItemsInternal(char* name, bool bIncludeELEFile,
             // Includes missing definitions that have no ELE plan row at all.
             // Never let an unrelated successful save remove their quarantine.
             g_shadowInitialDefinitions.swap(baseline.initialDefinitions);
-            char retainedMessage[200];
+            char retainedMessage[256];
             snprintf(retainedMessage, sizeof(retainedMessage),
-                "IG COLLECTION SAVE: legacy-safe committed unresolved_records_retained=%zu equivalent_redundant_records_retained=%zu\n",
-                baseline.unresolvedRecords, baseline.equivalentRedundantRecords);
+                "IG COLLECTION SAVE: legacy-safe committed unresolved_records_retained=%zu equivalent_redundant_records_retained=%zu shared_equivalent_records_retained=%zu\n",
+                baseline.unresolvedRecords, baseline.equivalentRedundantRecords, baseline.sharedEquivalentRecords);
             OutputDebugStringA(retainedMessage);
         }
         else for (auto it = g_shadowInitialDefinitions.begin(); it != g_shadowInitialDefinitions.end(); )
@@ -3645,6 +3915,24 @@ bool refresh_collection_from_entities(bool bLoadingLevel)
 	char pRefreshLogCount[MAX_PATH];
 	sprintf(pRefreshLogCount, "Refresh Collection From Entities: %d", g.entityelementmax);
 	timestampactivity(0, pRefreshLogCount);
+    // Automatic discovery must not add to or pick an arbitrary member of a
+    // committed shared-title group. Only explicit resolution can change it.
+    const bool sharedDiscoveryOwner = !g_shadowProjectFile.empty() &&
+        stricmp(ShadowProjectFile(Storyboard.gamename).c_str(), g_shadowProjectFile.c_str()) == 0;
+    std::set<std::string> deferredSharedTitles;
+    auto deferSharedWeapon = [&](const char* title, const char* weapon) {
+        if (!sharedDiscoveryOwner || !title || !*title) return false;
+        for (const auto& row : g_shadowTemplates)
+        {
+            const auto& saved = row.second;
+            if (saved.equivalentDefinitionCount < 2 || stricmp(saved.title.c_str(), title) != 0) continue;
+            if (deferredSharedTitles.insert(saved.title).second)
+                OutputDebugStringA((std::string("IG COLLECTION: shared weapon discovery deferred; explicit resolution required | title=") +
+                    saved.title + " | weapon=" + weapon + "\n").c_str());
+            return true;
+        }
+        return false;
+    };
 	for (int e = 1; e <= g.entityelementlist && e < t.entityelement.size(); e++)
 	{
         const auto& source = t.entityelement[e];
@@ -3709,6 +3997,8 @@ bool refresh_collection_from_entities(bool bLoadingLevel)
 					// have the weapon, but if is not connected to a real inlevel object, can assign this now
 					if (iCollectionListIndex != -1)
 					{
+                        if (deferSharedWeapon(g_collectionList[iCollectionListIndex].collectionFields[0].Get(), pThisWeaponName))
+                            continue;
 						// can assign this now if the entity found is the actual weapon
 						if (bHoldingWeaponOnly == false)
 						{
@@ -3749,6 +4039,10 @@ bool refresh_collection_from_entities(bool bLoadingLevel)
 						}
 						if (bValid && collectionitem.collectionFields.size() > 8)
 						{
+                            // The new item's authored title can differ from
+                            // gun_names_tonormal(), which was used for lookup.
+                            if (deferSharedWeapon(collectionitem.collectionFields[0].Get(), pThisWeaponName))
+                                continue;
 							g_collectionList.push_back(collectionitem);
                             OutputDebugStringA((std::string("IG COLLECTION: discovered weapon=") +
                                 pThisWeaponName + " title=" + collectionitem.collectionFields[0].Get() + "\n").c_str());
