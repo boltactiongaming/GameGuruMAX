@@ -2078,7 +2078,54 @@ struct LegacyRepairCandidate
     size_t profileOffset = 0;
     std::string key, title, oldProfile, newProfile, sourceGUID;
     bool relocated = false;
+    // Nonempty only for a proven equivalent group of same-path placements.
+    std::vector<std::string> equivalentSourceGUIDs;
+    std::vector<unsigned char> equivalentRecord;
 };
+
+// Use exactly the existing detached-repair normalization, plus placement pose
+// for groups. Scale, script parameters, physics, materials and other serialized
+// defaults remain in the comparison. Do not infer equivalence from audit fields.
+static void PrepareBatchRepairSnapshot(entitytype& copy, const char* title, bool equivalent)
+{
+    copy.eleprof.name_s = title;
+    ShadowStripReferences(copy.eleprof);
+    copy.creationOfGroupID = 0;
+    if (equivalent)
+    {
+        copy.x = copy.y = copy.z = 0;
+        copy.rx = copy.ry = copy.rz = 0;
+        copy.quatmode = 0;
+        copy.quatx = copy.quaty = copy.quatz = 0;
+        copy.quatw = 1;
+    }
+}
+
+static bool EncodeEquivalentPlacedRecord(entitytype& source, const char* title,
+    std::vector<unsigned char>& result)
+{
+    // One detached record at a time bounds workspace memory. The serializer
+    // already omits authored GUID and respawn/invulnerability placement policy.
+    std::vector<entitytype> snapshot(1);
+    snapshot.push_back(source);
+    PrepareBatchRepairSnapshot(snapshot.back(), title, true);
+    std::vector<unsigned char> encoded;
+    if (!entity_encodecollectionelementsdata(snapshot, encoded)) return false;
+    const auto decoded = DecodeShadowELE342(encoded);
+    if (decoded.size() != 1 || decoded[0].maintype <= 0 ||
+        decoded[0].bankindex != source.bankindex || decoded[0].name_s != title) return false;
+    result.assign(encoded.begin() + decoded[0].begin, encoded.begin() + decoded[0].end);
+    return true;
+}
+
+static bool SameConfirmedRepair(const LegacyRepairCandidate& a, const LegacyRepairCandidate& b)
+{
+    return a.row == b.row && a.entity == b.entity && a.recordIndex == b.recordIndex &&
+        a.profileOffset == b.profileOffset && a.key == b.key && a.title == b.title &&
+        a.oldProfile == b.oldProfile && a.newProfile == b.newProfile &&
+        a.sourceGUID == b.sourceGUID && a.relocated == b.relocated &&
+        a.equivalentSourceGUIDs == b.equivalentSourceGUIDs && a.equivalentRecord == b.equivalentRecord;
+}
 
 static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs = false,
     int relocationRow = -1, int relocationEntity = 0,
@@ -2225,13 +2272,53 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
                 report(); return;
             }
             detail = " candidates=" + std::to_string(candidates.size());
-            if (candidates.size() != 1) {
+            if (candidates.empty() || (relocated && candidates.size() != 1)) {
                 outcome = candidates.empty() ? "NO_PLACED_SOURCE" : "MULTIPLE_PLACED_SOURCES";
                 report(); return;
             }
+            const bool equivalent = candidates.size() > 1;
+            std::vector<std::string> equivalentGUIDs;
+            std::vector<unsigned char> equivalentRecord;
+            // Every matching placement must pass the same eligibility checks.
+            // Never discard a conflicting or invalid candidate to manufacture
+            // a unique/equivalent source. Relocations remain single-source only.
+            for (int candidateEntity : candidates) {
+                auto& source = t.entityelement[candidateEntity];
+                const auto& asset = t.entityprofile[source.bankindex];
+                auto& p = source.eleprof;
+                const int collectible = weapon ? 1 : p.iscollectable;
+                if (IsPersistentGUIDEmpty(source.persistentGUID) || source.staticflag ||
+                    asset.ismarker || asset.isebe || asset.groupreference > 0 || asset.ischildofgroup || asset.ischaracter ||
+                    !std::isfinite(source.x) || !std::isfinite(source.y) || !std::isfinite(source.z) ||
+                    !std::isfinite(source.scalex) || !std::isfinite(source.scaley) || !std::isfinite(source.scalez) ||
+                    source.scalex <= -100 || source.scaley <= -100 || source.scalez <= -100 || p.systemwide_lua ||
+                    (collectible != 1 && collectible != 2) || (collectible == 2 && (p.quantity == 0 || p.quantity < -1)) ||
+                    (weapon && !relocated && !WeaponTemplateSourceMatches(*item, source)) || (!weapon && ShadowDefinition(source) != item) ||
+                    (equivalent && (source.iHasParentIndex > 0 || source.creationOfGroupID > 0 ||
+                        (weapon && p.iscollectable != 1) || !ObjectExist(g.entitybankoffset + source.bankindex)))) {
+                    outcome = "UNSUPPORTED_PLACED_SOURCE";
+                    detail += " invalid_entity=" + std::to_string(candidateEntity);
+                    report(); return;
+                }
+                size_t identities = 0;
+                for (int i = 1; i <= g.entityelementlist && i < t.entityelement.size(); ++i)
+                    if (t.entityelement[i].maintype && IsEqualGUID(t.entityelement[i].persistentGUID, source.persistentGUID)) ++identities;
+                if (identities != 1) { outcome = "AMBIGUOUS_SOURCE_GUID"; report(); return; }
+                if (!equivalent) continue;
+                std::vector<unsigned char> encoded;
+                if (!EncodeEquivalentPlacedRecord(source, d.title.c_str(), encoded)) {
+                    outcome = "PLACED_SOURCE_ENCODING_FAILED"; report(); return;
+                }
+                if (equivalentGUIDs.empty()) equivalentRecord.swap(encoded);
+                else if (equivalentRecord != encoded) {
+                    outcome = "CONFLICTING_PLACED_DEFAULTS";
+                    detail += " conflicting_entity=" + std::to_string(candidateEntity);
+                    report(); return;
+                }
+                equivalentGUIDs.push_back(PersistentGUIDToString(source.persistentGUID));
+            }
             const int e = candidates.front();
             auto& source = t.entityelement[e];
-            const auto& asset = t.entityprofile[source.bankindex];
             auto& p = source.eleprof;
             const int collectible = weapon ? 1 : p.iscollectable;
             detail += " entity=" + std::to_string(e) + " source_guid=" + PersistentGUIDToString(source.persistentGUID) +
@@ -2239,19 +2326,6 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
                 " quantity=" + std::to_string(p.quantity) + " global=" + std::to_string(p.isProjectGlobal) +
                 " behavior=" + p.aimain_s.Get() +
                 " source_asset=" + t.entitybank_s[source.bankindex].Get();
-            if (IsPersistentGUIDEmpty(source.persistentGUID) || source.staticflag ||
-                asset.ismarker || asset.isebe || asset.groupreference > 0 || asset.ischildofgroup || asset.ischaracter ||
-                !std::isfinite(source.x) || !std::isfinite(source.y) || !std::isfinite(source.z) ||
-                !std::isfinite(source.scalex) || !std::isfinite(source.scaley) || !std::isfinite(source.scalez) ||
-                source.scalex <= -100 || source.scaley <= -100 || source.scalez <= -100 || p.systemwide_lua ||
-                (collectible != 1 && collectible != 2) || (collectible == 2 && (p.quantity == 0 || p.quantity < -1)) ||
-                (weapon && !relocated && !WeaponTemplateSourceMatches(*item, source)) || (!weapon && ShadowDefinition(source) != item)) {
-                outcome = "UNSUPPORTED_PLACED_SOURCE"; report(); return;
-            }
-            size_t identities = 0;
-            for (int i = 1; i <= g.entityelementlist && i < t.entityelement.size(); ++i)
-                if (t.entityelement[i].maintype && IsEqualGUID(t.entityelement[i].persistentGUID, source.persistentGUID)) ++identities;
-            if (identities != 1) { outcome = "AMBIGUOUS_SOURCE_GUID"; report(); return; }
             // A matching gun identifier can prove the weapon association even
             // when the authored name differs. Future staging must normalize the
             // detached snapshot's title, never rename the actual entity.
@@ -2263,6 +2337,9 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
                     relocationRow >= 0 && relocationRow < g_collectionList.size() &&
                     item == &g_collectionList[relocationRow] && e == relocationEntity)
                     eligibleRelocation = true;
+            } else if (equivalent) {
+                outcome = recordCount ? "PROPOSE_EQUIVALENT_REPLACE" : "PROPOSE_EQUIVALENT_APPEND";
+                detail += " normalized_record_bytes=" + std::to_string(equivalentRecord.size());
             } else outcome = recordCount ? "PROPOSE_REPLACE" : "PROPOSE_APPEND";
             // Automatic repair is stricter than the diagnostic preview: do not
             // promote noncollectible weapons or relocate an existing record.
@@ -2279,6 +2356,8 @@ static bool AuditLegacyCollection(const std::string& owner, bool previewRepairs 
                 candidate.newProfile = relocated ? t.entitybank_s[source.bankindex].Get() : d.profile;
                 candidate.relocated = relocated;
                 candidate.sourceGUID = PersistentGUIDToString(source.persistentGUID);
+                candidate.equivalentSourceGUIDs.swap(equivalentGUIDs);
+                candidate.equivalentRecord.swap(equivalentRecord);
                 discovered.push_back(std::move(candidate));
             }
             report();
@@ -2811,9 +2890,9 @@ static bool RepairLegacyCollectionBatch(const std::string& owner)
             "Collection repair", MB_OK | MB_ICONINFORMATION);
         return true;
     }
-    size_t appended = 0, replaced = 0, relocated = 0;
+    size_t appended = 0, replaced = 0, relocated = 0, equivalent = 0;
     std::set<int> usedSources, usedRows;
-    std::set<std::string> usedKeys;
+    std::set<std::string> usedKeys, usedSourceGUIDs;
     // One candidate per original record; appended records are ordered by TSV.
     std::map<size_t, size_t> replacements;
     std::vector<size_t> appends;
@@ -2821,14 +2900,26 @@ static bool RepairLegacyCollectionBatch(const std::string& owner)
         const auto& c = candidates[i];
         if (!usedSources.insert(c.entity).second || !usedRows.insert(c.row).second || !usedKeys.insert(c.key).second)
             return CollectionSaveError("batch contains conflicting source or definition", c.title.c_str());
+        // A non-representative member may not also be a source for another
+        // definition in this batch (including a title/weapon overlap).
+        if (c.equivalentSourceGUIDs.empty()) {
+            if (!usedSourceGUIDs.insert(c.sourceGUID).second)
+                return CollectionSaveError("batch contains reused source identity", c.title.c_str());
+        } else {
+            for (const auto& guid : c.equivalentSourceGUIDs)
+                if (!usedSourceGUIDs.insert(guid).second)
+                    return CollectionSaveError("batch contains reused equivalent source identity", c.title.c_str());
+        }
         if (c.recordIndex == decoded.size()) { appends.push_back(i); ++appended; }
         else if (c.recordIndex < decoded.size() && !c.relocated && replacements.emplace(c.recordIndex, i).second) ++replaced;
         else return CollectionSaveError("batch contains conflicting record", c.title.c_str());
         if (c.relocated) ++relocated;
+        if (!c.equivalentSourceGUIDs.empty()) ++equivalent;
     }
-    const std::string prompt = "Repair " + std::to_string(candidates.size()) + " uniquely matched definitions in this map?\n\n" +
+    const std::string prompt = "Repair " + std::to_string(candidates.size()) + " eligible definitions in this map?\n\n" +
         "Append defaults: " + std::to_string(appended) + "\nReplace defaults: " + std::to_string(replaced) +
         "\nRelink weapon assets (included in appends): " + std::to_string(relocated) +
+        "\nIdentical placed defaults (included above): " + std::to_string(equivalent) +
         "\n\nExisting identities and unresolved records are retained. Backups will be created. See DebugView for the preview.";
     if (MessageBoxA(NULL, prompt.c_str(), "Repair eligible collection defaults", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
         OutputDebugStringA("IG COLLECTION BATCH: CANCELLED no_writes=1\n");
@@ -2839,6 +2930,19 @@ static bool RepairLegacyCollectionBatch(const std::string& owner)
         stricmp(owner.c_str(), ShadowProjectFile(Storyboard.gamename).c_str()) != 0 ||
         ReadCollectionStageBytes(owner.c_str()) != original || ReadCollectionStageBytes(tsv.c_str()) != originalTSV)
         return CollectionSaveError("batch baseline changed after confirmation");
+    if (equivalent)
+    {
+        // Recheck the complete candidate membership and exact normalized bytes
+        // after confirmation, not just the chosen representative's GUID.
+        std::vector<LegacyRepairCandidate> confirmed;
+        if (!AuditLegacyCollection(owner, true, -1, 0, &confirmed) ||
+            confirmed.size() != candidates.size() ||
+            ReadCollectionStageBytes(owner.c_str()) != original || ReadCollectionStageBytes(tsv.c_str()) != originalTSV)
+            return CollectionSaveError("equivalent placed-source plan changed after confirmation");
+        for (size_t i = 0; i < candidates.size(); ++i)
+            if (!SameConfirmedRepair(candidates[i], confirmed[i]))
+                return CollectionSaveError("equivalent placed-source plan changed after confirmation", candidates[i].title.c_str());
+    }
     for (const auto& c : candidates) {
         if (c.row < 0 || c.row >= g_collectionList.size() || c.entity <= 0 ||
             c.entity > g.entityelementlist || c.entity >= t.entityelement.size() ||
@@ -2858,9 +2962,7 @@ static bool RepairLegacyCollectionBatch(const std::string& owner)
         auto& source = t.entityelement[c.entity];
         records.push_back(source);
         auto& copy = records.back();
-        copy.eleprof.name_s = c.title.c_str();
-        ShadowStripReferences(copy.eleprof);
-        copy.creationOfGroupID = 0;
+        PrepareBatchRepairSnapshot(copy, c.title.c_str(), !c.equivalentSourceGUIDs.empty());
         CollectionELEWriteRow row;
         row.key = c.key; row.title = c.title; row.physical = true; row.explicitUpdate = true;
         finalIndices[i] = plan.size();
@@ -2915,6 +3017,8 @@ static bool RepairLegacyCollectionBatch(const std::string& owner)
         auto found = prepared.find(c.key);
         if (found == prepared.end()) return CollectionSaveError("missing staged batch record", c.title.c_str());
         auto& next = found->second;
+        if (!c.equivalentSourceGUIDs.empty() && next.serializedRecord != c.equivalentRecord)
+            return CollectionSaveError("staged equivalent record differs from confirmed defaults", c.title.c_str());
         const int bank = source.bankindex;
         auto& live = source.eleprof;
         entitytype verified;
@@ -3008,6 +3112,7 @@ static bool RepairLegacyCollectionBatch(const std::string& owner)
     }
     const std::string result = "IG COLLECTION BATCH: COMMITTED appended=" + std::to_string(appended) +
         " replaced=" + std::to_string(replaced) + " relocated=" + std::to_string(relocated) +
+        " equivalent_placed=" + std::to_string(equivalent) +
         " backup_suffix=" + suffix + "\n";
     const bool published = relocated ? PublishCollectionFiles(tsv.c_str(), tsvStage.c_str(), owner.c_str(), stage.c_str()) :
         MoveFileExA(stage.c_str(), owner.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
@@ -3288,7 +3393,7 @@ void rpg_draw_custom_collection_defaults(int row, int e)
     if (ImGui::StyleButton("Audit project collection")) AuditLegacyCollection(owner);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inspect committed collection files. Results are written to DebugView; no files are changed.");
     if (ImGui::StyleButton("Preview repairs from current map")) AuditLegacyCollection(owner, true);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find unique placed sources for missing or unsupported defaults. No files or objects are changed. See DebugView.");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find unique or identical placed defaults. Conflicting defaults are left unchanged. Results appear in DebugView.");
     if (ImGui::StyleButton("Repair eligible defaults from current map")) {
         bool ok = false;
         try { ok = RepairLegacyCollectionBatch(owner); }
@@ -3296,7 +3401,7 @@ void rpg_draw_custom_collection_defaults(int row, int e)
         if (!ok) MessageBoxA(NULL, "Batch repair failed. Check diagnostics and any backup or rollback files before retrying.",
             "Collection repair", MB_OK | MB_ICONWARNING);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Review and repair uniquely matched placed collectibles in this map. Unresolved definitions are retained. Backups are created before publication.");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Review and repair unique or identical placed defaults in this map. Conflicting and unresolved definitions are retained. Backups are created before publication.");
     if (ImGui::Checkbox("Use custom collection defaults", &armed)) result = 0;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this object's current settings as the collection defaults. Other placed objects are not changed.");
     if (armed)

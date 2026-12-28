@@ -24,6 +24,9 @@ void entity_saveelementsdata ( bool bForCollectionELE );
 // Writes a staged collection ELE from an independent, 1-based record array.
 bool entity_writecollectionelementsdata(const char* stagingPath,
     std::vector<entitytype>& records);
+// Encode the same v342 collection records in memory, without file or map writes.
+bool entity_encodecollectionelementsdata(std::vector<entitytype>& records,
+    std::vector<unsigned char>& bytes);
 void entity_savebank ( void );
 void entity_savebank_ebe ( void );
 void entity_loadbank ( void );

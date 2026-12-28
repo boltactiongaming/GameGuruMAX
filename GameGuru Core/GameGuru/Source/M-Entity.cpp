@@ -6883,11 +6883,13 @@ static bool WriteCollectionELEBuffer(const char* path, EntityWriter& writer)
 }
 
 static bool entity_saveelementsdata_internal(bool bForCollectionELE,
-    const char* checkedCollectionPath)
+    const char* checkedCollectionPath, std::vector<unsigned char>* collectionBytes = nullptr)
 {
-	DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.BeforeELE" : "Save.Map.BeforeELE");
+    if (collectionBytes && (!bForCollectionELE || checkedCollectionPath)) return false;
+    if (!collectionBytes)
+        DumpEntityIntegritySnapshot(bForCollectionELE ? "Save.Template.BeforeELE" : "Save.Map.BeforeELE");
 	//  Uses elementfilename$
-	if ( t.elementsfilename_s == ""  )  t.elementsfilename_s = g.mysystem.levelBankTestMap_s+"map.ele";
+	if (!collectionBytes && t.elementsfilename_s == "" )  t.elementsfilename_s = g.mysystem.levelBankTestMap_s+"map.ele";
 
 	//  Reduce list size if later elements blank
 	int temp = g.entityelementlist;
@@ -7517,12 +7519,23 @@ static bool entity_saveelementsdata_internal(bool bForCollectionELE,
 				}
 			}
 		} 
-		if ( pass == 0 ) writer.AllocateDataForWrite();
+        if (pass == 0)
+        {
+            if (collectionBytes && writer.GetDataSize() > 64u * 1024 * 1024) return false;
+            writer.AllocateDataForWrite();
+        }
 	} // pass loop
 
     // Write the same ELE format, using a checked file operation only for the
     // staged collection save. The existing map writer is deliberately unchanged.
     bool ok = true;
+    if (collectionBytes)
+    {
+        const size_t size = writer.GetDataSize();
+        if (size < 2 * sizeof(int) || size > 64u * 1024 * 1024) return false;
+        collectionBytes->assign(writer.GetData(), writer.GetData() + size);
+        return true; // no file writer or map integrity checkpoint during preview
+    }
     if (checkedCollectionPath)
         ok = WriteCollectionELEBuffer(checkedCollectionPath, writer);
     else
@@ -7555,7 +7568,7 @@ public:
           oldCount(g.entityelementlist), oldMax(g.entityelementmax),
           oldVersion(t.versionnumbersave)
     {
-        t.elementsfilename_s = (char*)path;
+        if (path) t.elementsfilename_s = (char*)path;
         t.entityelement.swap(records);
         g.entityelementlist = g.entityelementmax = (int)t.entityelement.size() - 1;
     }
@@ -7583,6 +7596,24 @@ bool entity_writecollectionelementsdata(const char* stagingPath,
     }
     DumpEntityIntegritySnapshot("Save.Collection.AfterRestore");
     return ok;
+}
+
+// The existing serializer is shared, including its reference and identity
+// handling. Only detached records are swapped in; RAII restores engine state
+// even if encoding or allocation fails. No temporary file is needed.
+bool entity_encodecollectionelementsdata(std::vector<entitytype>& records,
+    std::vector<unsigned char>& bytes)
+{
+    if (records.size() < 2 || records.size() > 100001) return false;
+    try
+    {
+        std::vector<unsigned char> encoded;
+        ScopedCollectionELEView view(records, nullptr);
+        if (!entity_saveelementsdata_internal(true, nullptr, &encoded)) return false;
+        bytes.swap(encoded);
+        return true;
+    }
+    catch (...) { return false; }
 }
 
 void entity_savebank ( void )
