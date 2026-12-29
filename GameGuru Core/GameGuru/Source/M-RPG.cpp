@@ -3421,6 +3421,43 @@ bool save_rpg_system_items(char* name, bool bIncludeELEFile)
     catch (...) { return CollectionSaveError("collection save exception; inspect diagnostics"); }
 }
 
+// Project-level maintenance, independent of the selected entity. The level
+// editor checks the active map before entering this menu.
+void rpg_draw_project_collection_menu(bool writableProjectLevel)
+{
+    if (!ImGui::BeginMenu("Project Collection Maintenance")) return;
+
+    const std::string owner = writableProjectLevel && Storyboard.project_readonly == 0 &&
+        *Storyboard.gamename && !g_shadowReading ? ShadowProjectFile(Storyboard.gamename) : "";
+    const bool ready = !owner.empty() &&
+        stricmp(owner.c_str(), g_shadowProjectFile.c_str()) == 0;
+
+    if (!ready)
+        ImGui::TextDisabled("Open a saved, writable project level first.");
+
+    if (ImGui::MenuItem("Audit Project Collection (Report in DebugView)", nullptr, false, ready))
+        AuditLegacyCollection(owner);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inspect committed collection files. No files are changed.");
+    if (ImGui::MenuItem("Preview Repairs from Current Map (Report in DebugView)", nullptr, false, ready))
+        AuditLegacyCollection(owner, true);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find unique or identical placed defaults. No files are changed.");
+
+    if (ImGui::MenuItem("Repair Eligible Defaults from Current Map...", nullptr, false,
+        ready && !g_shadowLegacyBootstrap))
+    {
+        bool ok = false;
+        try { ok = RepairLegacyCollectionBatch(owner); }
+        catch (...) { CollectionSaveError("batch repair exception; inspect diagnostics and backups"); }
+        if (!ok) MessageBoxA(NULL, "Batch repair failed. Check DebugView and any backup or rollback files before retrying.",
+            "Collection repair", MB_OK | MB_ICONWARNING);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Review and repair unique or identical placed defaults in this map. Conflicting and unresolved definitions are retained. Backups are created before publication.");
+    if (ready && g_shadowLegacyBootstrap)
+        ImGui::TextDisabled("Save the collection defaults before running repairs.");
+
+    ImGui::EndMenu();
+}
+
 // One-shot, synchronous authoring action. No selection index survives this
 // call. On rejection the old committed defaults and live entity stay intact.
 void rpg_draw_custom_collection_defaults(int row, int e)
@@ -3497,19 +3534,6 @@ void rpg_draw_custom_collection_defaults(int row, int e)
             ImGui::TextWrapped("Warning: Saved physical collection defaults are missing. If this object has the intended settings, use the custom defaults action below to repair them.");
         }
     }
-    // Temporary entry point for the read-only audit; the project-level repair UI follows.
-    if (ImGui::StyleButton("Audit project collection")) AuditLegacyCollection(owner);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Inspect committed collection files. Results are written to DebugView; no files are changed.");
-    if (ImGui::StyleButton("Preview repairs from current map")) AuditLegacyCollection(owner, true);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Find unique or identical placed defaults. Conflicting defaults are left unchanged. Results appear in DebugView.");
-    if (ImGui::StyleButton("Repair eligible defaults from current map")) {
-        bool ok = false;
-        try { ok = RepairLegacyCollectionBatch(owner); }
-        catch (...) { CollectionSaveError("batch repair exception; inspect diagnostics and backups"); }
-        if (!ok) MessageBoxA(NULL, "Batch repair failed. Check diagnostics and any backup or rollback files before retrying.",
-            "Collection repair", MB_OK | MB_ICONWARNING);
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Review and repair unique or identical placed defaults in this map. Conflicting and unresolved definitions are retained. Backups are created before publication.");
     if (ImGui::Checkbox("Use custom collection defaults", &armed)) result = 0;
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Use this object's current settings as the collection defaults. Other placed objects are not changed.");
     if (armed)

@@ -37,6 +37,7 @@ bool save_rpg_system(char* name, bool bIncludeELEFile);
 extern bool g_bChangedGameCollectionList;
 void rpg_save_pending_collection_edits(char* name);
 void rpg_draw_custom_collection_defaults(int collectionRow, int entityIndex);
+void rpg_draw_project_collection_menu(bool writableProjectLevel);
 // Save As: prepare collection files against an explicit destination owner, then rekey after publication.
 bool rpg_stage_local_save_as(const char* sourceName, const char* destinationOwner,
     const char* stageDirectory, std::string& preparedOwner);

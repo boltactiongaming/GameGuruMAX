@@ -3412,6 +3412,8 @@ void mapeditorexecutable_loop(void)
 
 			if (ImGui::BeginMenu("Tools"))
 			{
+				rpg_draw_project_collection_menu(gridedit_is_writable_project_level(g.projectfilename_s.Get()));
+				ImGui::Separator();
 				if (ImGui::MenuItem("Quest Editor"))
 				{
 					CloseAllOpenTools();
