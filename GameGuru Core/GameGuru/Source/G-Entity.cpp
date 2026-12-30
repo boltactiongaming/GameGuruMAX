@@ -4194,6 +4194,8 @@ void entity_monitorattachments (void)
 		}
 
 		// loot drops 
+		// Raise a fresh loot origin before creating its physics body.
+		constexpr float kLootReleaseClearance = 45.0f;
 		t.tobj = t.entityelement[t.e].obj;
 		if (t.tobj > 0)
 		{
@@ -4246,7 +4248,7 @@ void entity_monitorattachments (void)
 								const int source = t.e, sourceObj = t.tobj, sourceBank = t.entid;
 								const int savedObj = t.obj, savedPhysics = t.tphyobj;
 								const float x = ObjectPositionX(sourceObj);
-								const float y = ObjectPositionY(sourceObj) + 30.0f;
+								const float y = ObjectPositionY(sourceObj) + kLootReleaseClearance;
 								const float z = ObjectPositionZ(sourceObj);
 								const std::string key = PersistentGUIDToString(definition);
 								const int created = SpawnCollectionEntityCore(key.c_str(), x, y, z);
@@ -4257,8 +4259,8 @@ void entity_monitorattachments (void)
 
 								char message[512];
 								snprintf(message, sizeof(message),
-									"IG ENEMY LOOT: %s source=%d entity=%d definition=%s\n",
-									created > 0 ? "created" : "rejected", source, created, key.c_str());
+									"IG ENEMY LOOT: %s source=%d entity=%d definition=%s releaseY=%.3f\n",
+									created > 0 ? "created" : "rejected", source, created, key.c_str(), y);
 								OutputDebugStringA(message);
 								// The authoritative allocator owns physics and deferred Lua activation.
 								// No legacy loot marker, post-registration repositioning or clone fallback.
@@ -4294,18 +4296,35 @@ void entity_monitorattachments (void)
 								float fStoreX = t.entityelement[iLootObjectID].x;
 								float fStoreY = t.entityelement[iLootObjectID].y;
 								float fStoreZ = t.entityelement[iLootObjectID].z;
+								// Apply the clearance before SpawnNewEntityCore initializes physics.
+								// Preserve larger legacy center offsets, without adding a second lift.
+								float clearance = kLootReleaseClearance;
+								const int templateObj = t.entityelement[iLootObjectID].obj;
+								if (templateObj > 0 && ObjectExist(templateObj))
+								{
+									const sObject* pTemplate = g_ObjectList[templateObj];
+									if (pTemplate)
+									{
+										const float legacyClearance = 11.0f + fabs(pTemplate->collision.vecCentre.y);
+										if (legacyClearance > clearance) clearance = legacyClearance;
+									}
+								}
 								t.entityelement[iLootObjectID].x = ObjectPositionX(t.tobj);
-								t.entityelement[iLootObjectID].y = ObjectPositionY(t.tobj);
+								t.entityelement[iLootObjectID].y = ObjectPositionY(t.tobj) + clearance;
 								t.entityelement[iLootObjectID].z = ObjectPositionZ(t.tobj);
 								int iNewEntID = SpawnNewEntityCore(iLootObjectID);
 								t.entityelement[iLootObjectID].x = fStoreX;
 								t.entityelement[iLootObjectID].y = fStoreY;
 								t.entityelement[iLootObjectID].z = fStoreZ;
+								if (iNewEntID <= 0 || iNewEntID >= t.entityelement.size())
+								{
+									t.e = iStoree; t.tobj = iStoreObj;
+									continue;
+								}
 								int tobj = t.entityelement[iNewEntID].obj;
 								sObject* pNewObject = g_ObjectList[tobj];
 								if (pNewObject)
 								{
-									t.entityelement[iNewEntID].y += 1 + fabs(pNewObject->collision.vecCentre.y) + 10.0f;
 									t.entityelement[iNewEntID].rx = t.entityelement[t.e].rx;
 									t.entityelement[iNewEntID].ry = t.entityelement[t.e].ry + Rnd(359);
 									t.entityelement[iNewEntID].rz = t.entityelement[t.e].rz;
